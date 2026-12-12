@@ -1,0 +1,61 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "0D0DB1C5"
+  },
+  "102E44": {
+   "sig": "D768891E"
+  },
+  "103E5C": {
+   "sig": "BAFD3572"
+  },
+  "104890": {
+   "sig": "B5CBDE87"
+  },
+  "10BE6C": {
+   "sig": "A8865F88"
+  },
+  "10DE5C": {
+   "sig": "DB558795"
+  },
+  "10E4E8": {
+   "sig": "DB558795"
+  }
+ },
+ "made": "2026-11-15 14:33:05",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "102E44",
+   "show": "always"
+  },
+  {
+   "gp": "103E5C",
+   "show": "always"
+  },
+  {
+   "gp": "104890",
+   "show": "always"
+  },
+  {
+   "gp": "10BE6C",
+   "show": "always"
+  }
+ ],
+ "room": "908",
+ "scenes": [],
+ "two_sided_tex": [
+  {
+   "clut": "7EB0",
+   "tpage": "0085"
+  }
+ ],
+ "version": 1
+}

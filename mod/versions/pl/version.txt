@@ -1,0 +1,17 @@
+# Dino Crisis ME: a supported game version (tools/make_version.py; setup and its window read this)
+id = pl
+order = 23
+name = Dino Crisis (Polish, fan translation 0.9.0-beta.1)
+name_ru = Dino Crisis (польский, фанатский перевод 0.9.0-beta.1)
+exe = SLUS_009.22
+exe_sha256 = b8beb42fdf78b4035d2662d5c68f54f4f1cd3c12e7a2689db10dd3f451687783
+exe_size = 630784
+entry_pc = 0x8001A1C8
+load_address = 0x80011000
+text_size = 0x000A0800
+runtime_patch = runtime.dcpatch
+hooks_patch = hooks.dcpatch
+exe_unpack = gather_widen
+exe_unpacked_sha256 = c87a7e73ce56d791645d6357663df2410bd6e9d39465d180a12490fba2bb5c03
+seeds = seeds.txt
+recomp_range = 0x80018000 0x8009FA38

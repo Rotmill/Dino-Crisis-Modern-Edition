@@ -1,0 +1,242 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "E9E062AB"
+  },
+  "107B54": {
+   "sig": "6492E857"
+  },
+  "108144": {
+   "sig": "7AFC3881"
+  },
+  "108184": {
+   "sig": "E0EF5F6D"
+  },
+  "1081C4": {
+   "sig": "2F0682E9"
+  },
+  "108204": {
+   "sig": "11DC3CE9"
+  },
+  "108244": {
+   "sig": "017A7B7D"
+  },
+  "108424": {
+   "sig": "CBE185B1"
+  },
+  "1090FC": {
+   "sig": "CBE185B1"
+  },
+  "109DD4": {
+   "sig": "CBE185B1"
+  },
+  "10AAAC": {
+   "sig": "CBE185B1"
+  },
+  "10B784": {
+   "sig": "3F168C65"
+  },
+  "10BDA8": {
+   "sig": "3F168C65"
+  },
+  "10C3CC": {
+   "sig": "3F168C65"
+  },
+  "10C9F0": {
+   "sig": "3F168C65"
+  },
+  "10D014": {
+   "sig": "916F85C4"
+  },
+  "10F3AC": {
+   "sig": "77BBD59D"
+  },
+  "10F3EC": {
+   "sig": "77BBD59D"
+  },
+  "10F42C": {
+   "sig": "77BBD59D"
+  },
+  "10F46C": {
+   "sig": "77BBD59D"
+  },
+  "10F4AC": {
+   "sig": "1920B005"
+  }
+ },
+ "made": "2026-11-30 13:52:56",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [
+  {
+   "gp": "10001C",
+   "i": 60,
+   "mark": "push",
+   "move": [
+    -2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 252,
+   "mark": "push",
+   "move": [
+    0.0,
+    0.0,
+    -2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 315,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 314,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 313,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 316,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 67,
+   "mark": "keep",
+   "t": "q"
+  },
+  {
+   "gp": "10F3EC",
+   "i": 0,
+   "mark": "keep",
+   "t": "q"
+  }
+ ],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "107B54",
+   "show": "always"
+  },
+  {
+   "gp": "108144",
+   "show": "always"
+  },
+  {
+   "gp": "108184",
+   "show": "always"
+  },
+  {
+   "gp": "1081C4",
+   "show": "always"
+  },
+  {
+   "gp": "108204",
+   "show": "always"
+  },
+  {
+   "gp": "108244",
+   "show": "always"
+  },
+  {
+   "gp": "108424",
+   "show": "always"
+  },
+  {
+   "gp": "1090FC",
+   "show": "always"
+  },
+  {
+   "gp": "109DD4",
+   "show": "always"
+  },
+  {
+   "gp": "10AAAC",
+   "show": "always"
+  },
+  {
+   "gp": "10B784",
+   "show": "always"
+  },
+  {
+   "gp": "10BDA8",
+   "show": "always"
+  },
+  {
+   "gp": "10C3CC",
+   "show": "always"
+  },
+  {
+   "gp": "10C9F0",
+   "show": "always"
+  },
+  {
+   "gp": "10F3AC",
+   "show": "always"
+  },
+  {
+   "gp": "10F3EC",
+   "show": "always"
+  },
+  {
+   "gp": "10F42C",
+   "show": "always"
+  },
+  {
+   "gp": "10F46C",
+   "show": "always"
+  },
+  {
+   "gp": "10F4AC",
+   "show": "always"
+  }
+ ],
+ "room": "601",
+ "scenes": [],
+ "version": 1
+}

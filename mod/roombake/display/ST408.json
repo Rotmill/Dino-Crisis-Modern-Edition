@@ -1,0 +1,157 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "56FD0C13"
+  },
+  "100E60": {
+   "sig": "9A69B9E9"
+  },
+  "101074": {
+   "sig": "B44CD30B"
+  },
+  "101EB8": {
+   "sig": "49AC148A"
+  },
+  "102CFC": {
+   "sig": "A3136FC9"
+  },
+  "1032B8": {
+   "sig": "7E977A9E"
+  },
+  "1040FC": {
+   "sig": "7159A991"
+  },
+  "1053B8": {
+   "sig": "0E60C32D"
+  },
+  "105738": {
+   "sig": "38E13BC1"
+  },
+  "105AB8": {
+   "sig": "CB9091AC"
+  },
+  "1065F0": {
+   "sig": "1DD435D8"
+  },
+  "10C298": {
+   "sig": "F65DE1AF"
+  },
+  "10D2B0": {
+   "sig": "E0DD6375"
+  },
+  "10D3F4": {
+   "sig": "FC2AD0D9"
+  },
+  "10DE5C": {
+   "sig": "FC2AD0D9"
+  },
+  "10E8C4": {
+   "sig": "FC2AD0D9"
+  },
+  "10F32C": {
+   "sig": "A094F8C1"
+  },
+  "10FE30": {
+   "sig": "B8820CA1"
+  },
+  "110934": {
+   "sig": "4780430D"
+  },
+  "111438": {
+   "sig": "C3B2AF11"
+  },
+  "111F3C": {
+   "sig": "09E8D059"
+  },
+  "112A40": {
+   "sig": "9D5B8091"
+  },
+  "113544": {
+   "sig": "90471CB5"
+  },
+  "113994": {
+   "sig": "38D2DFF5"
+  },
+  "113E80": {
+   "sig": "FFEDB61D"
+  }
+ },
+ "made": "2026-11-08 02:55:57",
+ "made_by": "DinoCrisisME auto-bake",
+ "marks": [],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "1053B8",
+   "show": "always"
+  },
+  {
+   "gp": "105738",
+   "show": "always"
+  },
+  {
+   "gp": "1065F0",
+   "show": "always"
+  },
+  {
+   "gp": "10C298",
+   "show": "always"
+  },
+  {
+   "gp": "10D2B0",
+   "show": "always"
+  },
+  {
+   "gp": "10D3F4",
+   "show": "always"
+  },
+  {
+   "gp": "10DE5C",
+   "show": "always"
+  },
+  {
+   "gp": "10E8C4",
+   "show": "always"
+  },
+  {
+   "gp": "10F32C",
+   "show": "always"
+  },
+  {
+   "gp": "10FE30",
+   "show": "always"
+  },
+  {
+   "gp": "110934",
+   "show": "always"
+  },
+  {
+   "gp": "111438",
+   "show": "always"
+  },
+  {
+   "gp": "111F3C",
+   "show": "always"
+  },
+  {
+   "gp": "112A40",
+   "show": "always"
+  },
+  {
+   "gp": "113544",
+   "show": "always"
+  },
+  {
+   "gp": "113994",
+   "show": "always"
+  },
+  {
+   "gp": "113E80",
+   "show": "always"
+  }
+ ],
+ "room": "408",
+ "scenes": [],
+ "version": 1
+}

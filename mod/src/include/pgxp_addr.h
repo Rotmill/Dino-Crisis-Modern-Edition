@@ -38,6 +38,8 @@ extern "C" {
                            * with a y of the last one - the word still matches, the point is garbage; the renderer
                            * wants WHOLE */
 #define PX_ACTOR  0x40u   /* the vertex came from the character vertex pool (classification, debug colour) */
+#define PX_GCBEHIND 0x80u /* 11.12.2026: the point lies behind the GAME camera (gte.cpp, DC_PGXP_BEHIND_GAMECAM): precise for
+                           * drawing, but a triangle with it gets no exact NCLIP area (the 2D sign is mirrored) */
 #define PX_XY     (PX_XOK | PX_YOK)
 
 typedef struct PxCell {
@@ -167,6 +169,7 @@ void px_rebuild_from_cache(uint32_t addr, uint32_t v);
 void pgxp_addr_gte_sxy_raw(int reg, uint32_t v);   /* SXY write that bypassed the wrappers */
 int  pgxp_addr_nclip(uint32_t s0, uint32_t s1, uint32_t s2, int32_t* out);
 int  pgxp_addr_sxy_actor(void);   /* any SXY cell from the character pool (stats) */
+int  pgxp_addr_fifo_why(uint32_t s0, uint32_t s1, uint32_t s2);   /* 11.12: per slot 4 bits - no x, no y, word differs, pool */
 /* Signed sub-pixel area of the SXY FIFO triangle (native 320-space pixels); 0 = no trustworthy cells. */
 int  pgxp_addr_area(uint32_t s0, uint32_t s1, uint32_t s2, double* area);
 /* A precise position computed outside the GTE chain, installed for one packet word. */

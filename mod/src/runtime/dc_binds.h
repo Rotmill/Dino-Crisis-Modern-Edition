@@ -36,10 +36,18 @@ enum {
     /* 25.10.2026 ночь (игрок: «нету кнопки O, которую можно переназначить... переключение между режимами оригинальным и
      * modern»): смена типа игры - тоже не кнопка игры, была клавишей O мимо раскладки; делает main.cpp (dc_game_type_toggle) */
     DCB_GAMETYPE,
+    /* 04.11.2026 (GitHub #19, задачи 6-8): быстрые слоты - оружие следующее / предыдущее, слоты 1-4, патроны, перезарядка,
+     * лечение; тоже не кнопки игры - их делает dc_quickslots.c (dc_qslot_request из main.cpp dc_qs_do) */
+    DCB_QW_NEXT, DCB_QW_PREV, DCB_QW_1, DCB_QW_2, DCB_QW_3, DCB_QW_4, DCB_QW_AMMO, DCB_QW_RELOAD, DCB_QW_HEAL,
+    /* 21.11.2026 (игрок: «отдельной кнопкой... на геймпаде это верхняя кнопка, Y или треугольник... чтобы открывалась карта
+     * сразу... Назначь кнопку M на клавиатуре для карты»): карта - не кнопка игры, её делает main.cpp (dc_map_button) */
+    DCB_MAP,
     DCB_COUNT
 };
+#define DCB_PROG_LAST DCB_MAP
 #define DCB_IS_QS(a) ((a) >= DCB_QSAVE && (a) <= DCB_QSLOT_PREV)
-#define DCB_IS_PROG(a) ((a) >= DCB_QSAVE && (a) <= DCB_GAMETYPE)   /* действия программы: быстрые сохранения и тип игры */
+#define DCB_IS_QW(a) ((a) >= DCB_QW_NEXT && (a) <= DCB_QW_HEAL)
+#define DCB_IS_PROG(a) ((a) >= DCB_QSAVE && (a) <= DCB_PROG_LAST)   /* действия программы: быстрые сохранения, тип игры, слоты */
 enum { DCB_KB = 0, DCB_PAD = 1 };                     /* устройство: клавиатура + мышь / геймпад */
 enum { DCB_MODERN = 0, DCB_ORIG = 1 };                /* тип игры: g_dc_orig_mode */
 enum { DCB_TPL_ORIG = 0, DCB_TPL_MODERN = 1, DCB_TPL_CUSTOM = 2 };
@@ -65,6 +73,8 @@ int  dcb_layout_dev(int mode, int dev);               /* DCB_TPL_* */
 void dcb_set_layout_dev(int mode, int dev, int tpl);
 int  dcb_default_tpl(int mode, int dev);              /* шаблон по умолчанию (DC_ORIG_KB_MODERN=0 - клавиатура O: Original) */
 int  dcb_kb_layout_1015(void);                         /* 15.10: шаблоны клавиатуры Original = классическая (DC_KB_LAYOUT_1015=0 - как было) */
+int  dcb_kb_ammo_f(void);                               /* 19.11: F - смена патронов, не действие (DC_KB_AMMO_F=0 - как было) */
+int  dcb_map_button(void);                              /* 21.11: кнопка карты M / Y / △ (DC_MAP_BUTTON=0 - как было) */
 int  dcb_layout(int mode);                            /* = dcb_layout_dev(mode, DCB_KB) */
 void dcb_set_layout(int mode, int tpl);               /* оба устройства */
 /* 10.10: чью раскладку правит меню назначений (строка «Для типа игры»): -1 - текущий тип игры */

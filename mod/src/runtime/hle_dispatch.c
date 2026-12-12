@@ -73,6 +73,17 @@ void psx_dispatch(CPUState* cpu, uint32_t addr) {
     dispatch_impl(cpu, addr, 0);
 }
 
+/* 02.11.2026 (cheat.unseen): dc_cheats.c ставит адрес возврата хода существа из цикла func_8004A41C; вокруг такого
+ * вызова - подмена места Регины и её возврат (0 - выключено, обычный путь) */
+extern volatile uint32_t g_dc_call_wrap_ra;
+extern int  dc_cheats_call_pre(CPUState* cpu, uint32_t addr);
+extern void dc_cheats_call_post(CPUState* cpu);
+
 void psx_dispatch_call(CPUState* cpu, uint32_t addr, uint32_t return_addr) {
+    if (g_dc_call_wrap_ra && return_addr == g_dc_call_wrap_ra && dc_cheats_call_pre(cpu, addr)) {
+        dispatch_impl(cpu, addr, return_addr);
+        dc_cheats_call_post(cpu);
+        return;
+    }
     dispatch_impl(cpu, addr, return_addr);
 }

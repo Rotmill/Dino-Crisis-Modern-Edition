@@ -1,0 +1,27 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "B9D6E265"
+  },
+  "101C98": {
+   "sig": "107AE205"
+  },
+  "104D38": {
+   "sig": "9E2C1205"
+  }
+ },
+ "made": "2026-11-08 02:55:57",
+ "made_by": "DinoCrisisME auto-bake",
+ "marks": [],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "101C98",
+   "show": "always"
+  }
+ ],
+ "room": "409",
+ "scenes": [],
+ "version": 1
+}

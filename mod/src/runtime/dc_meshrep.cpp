@@ -45,6 +45,9 @@
 #include "gpu_sw_renderer.h"
 #include "ufbx.h"
 
+extern "C" int dc_thread_fail(const char* what);   /* main.cpp: 15.11.2026 (E5) - поток не создан: строка журнала; DC_THREAD_GUARD=0 - игра закрывается, как было */
+extern "C" int dc_thread_test_fail(void);          /* main.cpp: дев, DC_TEST_THREAD_FAIL=1 */
+
 extern "C" {
 uint8_t* memory_get_ram_ptr(void);
 const uint8_t* memory_mod_ptr(uint32_t phys, uint32_t len);
@@ -74,6 +77,7 @@ const char* dc_room_name(int room);
 // 06.10.2026: a creature drawn from mods under the crosshair - the depth of its nearest triangle there (pt_renderer.c)
 void dc_aim_modpick_note(uint32_t ctx, float depth);
 int dc_regina_hidden(void);                 // 19.10.2026 вечер: CAMERA -> Hide Regina (memory.c)
+uint64_t gpu_flip_seq(void);                // 16.11.2026: DC_MESH_ROOM_TRACE (gpu.c)
 }
 int gpu_env();                              // 06.10.2026 (2): DC_MESH_GPU (ниже, у gpu_build)
 
@@ -494,6 +498,12 @@ struct Entry {
     // 06.10.2026: модель в видеопамяти (gpu_vk_raster.cpp dcvk_mesh_add): −2 — ещё не пробовали, −1 — нет (путь процессора)
     int gpu = -2;
     float rad = 0.f;                        // наибольшее расстояние вершины от сустава своей кости (рамка и тени по суставам)
+    // 16.11.2026 (the player: on a model from mods the near-camera dissolve starts far earlier than on the game's Regina): the
+    // box of the vertices each bone of the game moves (model coordinates, gpu_prep). Regina's frame on the screen is made of
+    // these boxes (gpu_draw) - as tight as the game's own frame of her triangles; rad around every joint gave a frame about
+    // 3 times wider and taller
+    float blo[64][3] = {}, bhi[64][3] = {};
+    uint8_t bbox[64] = {};
     // 06.10.2026 (2): склеенные вершины и индексы для видеокарты — готовит поток разбора (gpu_prep), после загрузки в
     // видеопамять — пусто. Прежде склейка шла в кадре игры при первом появлении модели: OBJ на 10 млн треугольников держал
     // кадр ~10 с, и сторож зависаний закрывал игру.
@@ -1047,6 +1057,9 @@ void gpu_prep(Entry* e) {
     while (cap < (size_t)nv * 2) cap <<= 1;
     std::vector<uint32_t> tab(cap, UINT32_MAX);
     float rad = 0.f;
+    float bl[64][3], bh[64][3];                    // 16.11.2026: the box of each bone's vertices (Entry::blo)
+    uint8_t bon[64];
+    memset(bon, 0, sizeof bon);
     for (int v = 0; v < nv; v++) {
         const int mi = vmat[(size_t)v];
         if (mi < 0 || !muse[(size_t)mi]) continue;
@@ -1065,6 +1078,13 @@ void gpu_prep(Entry* e) {
             if (m.jw[(size_t)v * 4 + (size_t)k] > m.jw[(size_t)v * 4 + (size_t)best]) best = k;
         }
         if (!(g.w[0] | g.w[1] | g.w[2] | g.w[3])) g.w[best] = 255;
+        for (int k = 0; k < 4; k++) {              // 16.11.2026: into the box of each bone that moves it by a fifth or more
+            if (g.w[k] < 51 && k != best) continue;
+            const int bb = g.j[k];
+            if (bb >= 64) continue;
+            if (!bon[bb]) { bon[bb] = 1; for (int q = 0; q < 3; q++) bl[bb][q] = bh[bb][q] = g.p[q]; }
+            else for (int q = 0; q < 3; q++) { bl[bb][q] = std::min(bl[bb][q], g.p[q]); bh[bb][q] = std::max(bh[bb][q], g.p[q]); }
+        }
         for (int k = 0; k < 3; k++) {
             const float vc = m.col.empty() ? 1.f : m.col[(size_t)v * 4 + (size_t)k];
             const float c = vc * mt.col[k];
@@ -1100,6 +1120,10 @@ void gpu_prep(Entry* e) {
         rad = 0.5f * sqrtf((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2]));
     }
     e->rad = rad;
+    for (int b = 0; b < 64; b++) {                 // 16.11.2026: the boxes before the mark "prepared" (the game's thread reads them)
+        for (int q = 0; q < 3; q++) { e->blo[b][q] = bon[b] ? bl[b][q] : 0.f; e->bhi[b][q] = bon[b] ? bh[b][q] : 0.f; }
+        e->bbox[b] = bon[b];
+    }
     e->gpv = std::move(out);
     e->gpi = std::move(idx);
     e->prepped = true;
@@ -1582,6 +1606,10 @@ struct Inst {
     // рисуется в обходе списка игры на месте своей модели (вход списка 0..1023: ближняя вершина модели игры), а не в его конце
     int slot = 1023;
     bool drawn = false;
+    // 16.11.2026: the parent of each bone (-1 - a root) and "the model goes the share of the way between ticks" (dc_mesh.vert,
+    // dc_meshrep_actor below)
+    std::vector<int> par;
+    int bwarp = 0;
 };
 std::vector<Inst> s_inst[2];
 const uint32_t kOtBase = 0xB5850u;           // списки игры: 0x800B5850 + (байт 0x800B56F4) << 12, по 1024 входа
@@ -1942,7 +1970,7 @@ void rl_start() {
     for (auto& x : s_ent) old->push_back({x->kind, x->key, x->stamp, x->path, x->node, x->only_actor, x->only_room, x.get()});
     s_rl_state = 1;
     const std::string base = s_base;
-    std::thread([old, base] {
+    auto job = [old, base] {
         auto S = std::make_unique<MeshSet>();
         scan_all(base, *S);
         for (auto& x : S->ent) {
@@ -1953,7 +1981,9 @@ void rl_start() {
         }
         s_rl_set = std::move(S);
         s_rl_state = 2;
-    }).detach();
+    };
+    try { if (dc_thread_test_fail()) throw 1; std::thread(job).detach(); }   /* 15.11.2026 (E5): нет потока - список здесь же */
+    catch (...) { dc_thread_fail("the reload of meshes from mods"); job(); }
 }
 
 void rl_swap() {
@@ -2037,12 +2067,14 @@ extern "C" void dc_meshrep_boot(const char* mods) {
     s_actor_room = std::move(S.actor_room);
     // разбор glTF — в своём потоке (картинки отдаются растру потом, из эмуляции). 06.10.2026: по своему списку указателей —
     // подхват на лету меняет s_ent; снятую с подмены запись поток пропускает, освобождается она после него (rl_reap)
-    std::thread([todo] {
+    auto job = [todo] {
         for (Entry* x : todo) {
             if (x->dead.load()) { x->state = -1; continue; }
             load_entry(x);
         }
-    }).detach();
+    };
+    try { if (dc_thread_test_fail()) throw 1; std::thread(job).detach(); }   /* 15.11.2026 (E5): нет потока - разбор здесь же */
+    catch (...) { dc_thread_fail("the meshes from mods"); job(); }
 }
 
 // 06.10.2026: папка mods изменилась (dc_mods.c, поток эмуляции) — список моделей перечитывается в своём потоке
@@ -2182,9 +2214,11 @@ extern "C" int dc_meshrep_actor(CPUState* cpu, uint32_t ctx) {
     in.rt.resize((size_t)in.nb * 9); in.tr.resize((size_t)in.nb * 3);
     in.llm.resize((size_t)in.nb * 9); in.lcm.resize((size_t)in.nb * 9); in.rest.resize((size_t)in.nb * 3);
     uint32_t node = rd32(R + cx + 76);
+    bool in_order = in.player;                   // 16.11.2026: her nodes in the game's order (the bone snapshots, see below)
     for (int f = 0; f < in.nb; f++) {
         const uint8_t* N = node_at(R, node);
         if (!N) return 0;
+        if ((node & 0x1FFFFFu) != 0xB94ECu + (uint32_t)f * 172u) in_order = false;
         mat_from_ram(N, &in.rt[(size_t)f * 9]);
         for (int k = 0; k < 3; k++) in.tr[(size_t)f * 3 + (size_t)k] = (float)(int32_t)rd32(N + 20 + k * 4);
         mat_from_ram(N + 108, &in.llm[(size_t)f * 9]);
@@ -2192,6 +2226,7 @@ extern "C" int dc_meshrep_actor(CPUState* cpu, uint32_t ctx) {
         node = rd32(N + 52);
     }
     int root = -1;
+    in.par.assign((size_t)in.nb, -1);
     for (int f = 0; f < in.nb; f++) {          // покой костей: суммы смещений от корня
         const uint8_t* b = R + hdr + 24 + f * 20;
         const int par = b[6] == 0xFF ? -1 : b[6];
@@ -2199,9 +2234,33 @@ extern "C" int dc_meshrep_actor(CPUState* cpu, uint32_t ctx) {
         for (int k = 0; k < 3; k++)
             in.rest[(size_t)f * 3 + (size_t)k] = (par >= 0 && par < f ? in.rest[(size_t)par * 3 + (size_t)k] : 0.f) + off[k];
         if (par < 0 && root < 0) root = f;
+        in.par[(size_t)f] = (par >= 0 && par < f) ? par : -1;   // as retarget takes it
     }
     in.root = root < 0 ? 0 : root;
     retarget(R, hdr, e->mesh, in.nb, in.rt.data(), in.tr.data(), in.rest.data());
+    // 16.11.2026 (the player, Aya in place of Regina: "the replaced model runs at low FPS for some reason, it lags"; the FPS
+    // counter 164-166). Between the game's ticks the game's Regina moves each of her 15 bones its share of the way from this
+    // tick's pose to the next one (gpu_vk_raster.cpp arm_warp_make, 25.10), a model from mods got only her turn and the pivot:
+    // its arms and legs moved at the tick rate, 30 times a second, next to a smooth camera. The bone snapshots for it are taken
+    // anyway (pt_renderer.c skel_put, in the projector's loop over her nodes, before the builder this function replaces), by
+    // the node's place in her array 0xB94EC + 172 * f; this model's bones go by her chain. When the two orders are the same and
+    // there are no more than 16 bones, the model gets the parents of its bones (gpu_draw: the bone's w of its joint row) and
+    // dc_mesh.vert moves it the same share of the way, with its own joints (the derivation there). DC_MESH_BONE_WARP=0 - at the
+    // tick rate, as before
+    if (in.player) {
+        static int bw = -1;
+        if (bw < 0) { const char* v = getenv("DC_MESH_BONE_WARP"); bw = (v && *v == '0') ? 0 : 1; }
+        in.bwarp = (bw && in_order && in.nb <= 16) ? 1 : 0;
+        static int said = 0;
+        if (said < 2 && (in.bwarp ? 1 : 2) != said) {
+            said = in.bwarp ? 1 : 2;
+            char ps[160]; int o = 0; ps[0] = 0;
+            for (int f = 0; f < in.nb && o < 140; f++) o += snprintf(ps + o, sizeof ps - (size_t)o, "%s%d", f ? "," : "", in.par[(size_t)f]);
+            fprintf(stderr, "mods: %s - the player's model between ticks: %s (bones %d, in the game's order %d, parents %s; DC_MESH_BONE_WARP=%d)%c",
+                    e->rel.c_str(), in.bwarp ? "each bone its share of the way, as the game's Regina" : "at the tick rate",
+                    in.nb, in_order ? 1 : 0, ps, bw, 10);
+        }
+    }
     for (int k = 0; k < 3; k++) in.bk[k] = (float)(int32_t)cpu->gte_ctrl[13 + k] / 4096.f;
     const uint32_t rgbc = rd32(R + cx + 176);
     in.rgbc[0] = (float)(rgbc & 255); in.rgbc[1] = (float)((rgbc >> 8) & 255); in.rgbc[2] = (float)((rgbc >> 16) & 255);
@@ -2460,6 +2519,8 @@ bool gpu_draw(const Inst& in, float H, float OFX, float OFY, float wsx, float do
         }
         if (in.kind == 0 && in.rest.size() >= (size_t)(b + 1) * 3)
             for (int k = 0; k < 3; k++) o[12 + k] = in.rest[(size_t)b * 3 + (size_t)k];
+        // 16.11.2026: 1000 + the parent (999 - a root) - dc_mesh.vert moves the model's bones between ticks (dc_meshrep_actor)
+        if (in.kind == 0 && in.bwarp && in.par.size() >= (size_t)(b + 1)) o[15] = 1000.f + (float)in.par[(size_t)b];
         if (in.llm.size() >= (size_t)(b + 1) * 9 && in.lcm.size() >= (size_t)(b + 1) * 9)
             for (int r = 0; r < 3; r++)
                 for (int c = 0; c < 3; c++) {
@@ -2484,7 +2545,45 @@ bool gpu_draw(const Inst& in, float H, float OFX, float OFY, float wsx, float do
             const float fx[3] = {sx - rs, sx + rs, sx}, fy[3] = {sy + rs, sy + rs, sy - rs}, w[3] = {v[2] * zmul, v[2] * zmul, v[2] * zmul};
             dc_shadow_note_k(fx, fy, w, in.player ? 1 : 2, -1);
         }
-        if (in.player && bx1 > bx0) dc_actor_bbox_note(bx0, by0, bx1, by1);
+        if (in.player) {
+            // 16.11.2026 (the player: "on a replaced model the dither starts far earlier than on the game's Regina"): the
+            // near-camera dissolve goes by the share of the screen Regina's frame takes (gpu_vk_raster.cpp, the coverage gate).
+            // The game's own Regina gives the frame of her triangles; a model from mods gave every joint with rad around it
+            // (the largest distance of a vertex from its joint in the whole model): about 3 times wider and taller, so she
+            // dissolved from far away. Now the box of each bone's vertices (gpu_prep), moved by that bone as the shader moves
+            // them, its 8 corners on the screen. The shadow's size above stays by the joints. DC_MESH_FRAME_TIGHT=0 - as before
+            static int tight = -1;
+            if (tight < 0) { const char* tv = getenv("DC_MESH_FRAME_TIGHT"); tight = (tv && *tv == '0') ? 0 : 1; }
+            float fx0 = 1e30f, fy0 = 1e30f, fx1 = -1e30f, fy1 = -1e30f;
+            if (tight && in.rest.size() >= (size_t)nb * 3 && in.rt.size() >= (size_t)nb * 9 && in.tr.size() >= (size_t)nb * 3)
+                for (int b = 0; b < 64; b++) {
+                    if (!e->bbox[b]) continue;
+                    int bb = b < nb ? b : in.root;         // a bone the game's skeleton has not: its root, as the shader
+                    if (bb < 0 || bb >= nb) bb = 0;
+                    const float* Rb = &in.rt[(size_t)bb * 9];
+                    const float* tb = &in.tr[(size_t)bb * 3];
+                    const float* rp = &in.rest[(size_t)bb * 3];
+                    for (int c = 0; c < 8; c++) {
+                        const float l[3] = {((c & 1) ? e->bhi[b][0] : e->blo[b][0]) - rp[0], ((c & 2) ? e->bhi[b][1] : e->blo[b][1]) - rp[1],
+                                            ((c & 4) ? e->bhi[b][2] : e->blo[b][2]) - rp[2]};
+                        float v[3];
+                        for (int r = 0; r < 3; r++) v[r] = Rb[r * 3] * l[0] + Rb[r * 3 + 1] * l[1] + Rb[r * 3 + 2] * l[2] + tb[r];
+                        if (in.reaim) {
+                            const float a[3] = {v[0], v[1], v[2]};
+                            for (int r = 0; r < 3; r++) v[r] = D[r * 3] * a[0] + D[r * 3 + 1] * a[1] + D[r * 3 + 2] * a[2] + T[r];
+                        }
+                        if (!(v[2] > 32.f)) continue;
+                        const float sx = OFX + dox + H * wsx * v[0] / v[2], sy = OFY + doy + H * v[1] / v[2];
+                        fx0 = std::min(fx0, sx); fx1 = std::max(fx1, sx);
+                        fy0 = std::min(fy0, sy); fy1 = std::max(fy1, sy);
+                    }
+                }
+            if (fx1 > fx0) {
+                dc_actor_bbox_note(fx0, fy0, fx1, fy1);
+                static int said = 0;
+                if (!said) { said = 1; fprintf(stderr, "mods: %s - Regina's frame for the near-camera dissolve by the boxes of each bone's vertices (DC_MESH_FRAME_TIGHT=0 - by the joints with a margin, as before)%c", e->rel.c_str(), 10); }
+            } else if (bx1 > bx0) dc_actor_bbox_note(bx0, by0, bx1, by1);
+        }
     }
     return true;
 }
@@ -2577,8 +2676,21 @@ extern "C" void dc_meshrep_dma(uint32_t ot_mask) {
     draw_list(o, -1);
 }
 
+// 16.11.2026 (dev): DC_MESH_ROOM_TRACE=1 - a line per walk and per room mesh it records (the room from mods does not follow
+// the camera): the flip, the matrices the walk hands over, the path it is drawn by
+#ifndef DCME_RELEASE
+static int mesh_room_trace(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_MESH_ROOM_TRACE"); v = (e && *e == '1') ? 1 : 0; }
+    return v;
+}
+#endif
 // наш обход комнаты: начало
 extern "C" void dc_meshrep_room_walk(void) {
+#ifndef DCME_RELEASE
+    if (mesh_room_trace()) { static int n = 0; if (n < 6000) { n++; fprintf(stderr, "meshroom: walk flip %llu done %d%c",
+                                                                           (unsigned long long)gpu_flip_seq(), (int)s_walk_done.size(), 10); } }
+#endif
     s_walk_done.clear();
     if (!on() || (s_group.empty() && s_group_own.empty())) return;
     room_table(memory_get_ram_ptr());
@@ -2614,10 +2726,20 @@ extern "C" int dc_meshrep_room_rec(const uint8_t* ram, uint32_t rec, const float
     else { const uint32_t q0 = rd32(M + hdr + 4) & 0x1FFFFFu; in.tpage = rd16(M + q0 + 32); in.clut = rd16(M + q0 + 34); }
     static float zb = -1.f;
     if (zb < 0.f) { const char* e2 = getenv("DC_ROOM_ZBIAS"); zb = e2 ? (float)atof(e2) : 1.005f; }
-    if (!gpu_draw(in, h, ofx, ofy, wsx, 0.f, 0.f, (world_space && !is_object) ? zb : 1.f, 1.f)) {   // 06.10.2026: на видеокарте
+    const bool on_gpu = gpu_draw(in, h, ofx, ofy, wsx, 0.f, 0.f, (world_space && !is_object) ? zb : 1.f, 1.f);
+    if (!on_gpu) {   // 06.10.2026: на видеокарте
         transform_inst(in);
         draw_tris(in, h, ofx, ofy, wsx, 0.f, 0.f, true, (world_space && !is_object) ? zb : 1.f, 1.f);
     }
+#ifndef DCME_RELEASE
+    if (mesh_room_trace()) {
+        static int n = 0;
+        if (n < 6000) { n++;
+            fprintf(stderr, "meshroom: rec flip %llu hdr %06X rec %06X gpu %d ws %d obj %d R0 %.4f %.4f %.4f TR %.0f %.0f %.0f "
+                            "D0 %.4f %.4f %.4f T %.1f %.1f %.1f%c", (unsigned long long)gpu_flip_seq(), hdr, a, on_gpu ? 1 : 0,
+                    world_space, is_object, R[0], R[1], R[2], TR[0], TR[1], TR[2], D[0], D[1], D[2], T[0], T[1], T[2], 10); }
+    }
+#endif
     say_once(in.e, "the room mesh is drawn from the mod");
     return 1;
 }

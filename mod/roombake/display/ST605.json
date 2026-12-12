@@ -1,0 +1,8363 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "67B96CF1"
+  },
+  "107DB0": {
+   "sig": "E671DC8B"
+  },
+  "109004": {
+   "sig": "2BF5D111"
+  },
+  "10AD84": {
+   "sig": "4B4764E8"
+  },
+  "10BE6C": {
+   "sig": "C9D16A0D"
+  },
+  "10D3CC": {
+   "sig": "255B2656"
+  },
+  "10D440": {
+   "sig": "DE3CA50E"
+  },
+  "1109EC": {
+   "sig": "F49BCEFF"
+  },
+  "111794": {
+   "sig": "BA46EE69"
+  },
+  "113680": {
+   "sig": "6B80DAF6"
+  },
+  "115948": {
+   "sig": "F2C36359"
+  },
+  "118CE0": {
+   "sig": "9977E50D"
+  },
+  "1196AC": {
+   "sig": "75FE3D6D"
+  },
+  "11A898": {
+   "sig": "5B327671"
+  },
+  "11B438": {
+   "sig": "95AEC515"
+  },
+  "11B57C": {
+   "sig": "E52B6CE5"
+  }
+ },
+ "made": "2026-12-08 19:26:44",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [
+  {
+   "gp": "10001C",
+   "i": 511,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 510,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 4,
+   "mark": "pull",
+   "move": [
+    4.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 4.0
+  },
+  {
+   "gp": "10001C",
+   "i": 5,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 3,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 2,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 1,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 0,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 440,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    -0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 441,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    -0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 442,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 443,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.85,
+    0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 472,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    -0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 473,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 474,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    -0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 475,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    0.76
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10001C",
+   "i": 491,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -18.9
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 18.9
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10001C",
+   "i": 502,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -10.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 10.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 0,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 1,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 2,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.03,
+    1.71
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 3,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 4,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 5,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.93,
+    0.54
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 6,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 9,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 10,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 11,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 12,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 13,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 14,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 15,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.03,
+    1.71
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 16,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 17,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.93,
+    0.54
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 18,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.03,
+    1.71
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 19,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 20,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 21,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.93,
+    0.54
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 22,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.18,
+    1.62,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 23,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 24,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 25,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 26,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 27,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 28,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 29,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 30,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 31,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 32,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 33,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 34,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 35,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 36,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 37,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 38,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 39,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 40,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 41,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 42,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 43,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 44,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 45,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 46,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.18,
+    1.62,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 47,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 48,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 49,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 50,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 51,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 52,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 53,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 54,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 55,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 56,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 57,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 58,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 59,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 60,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 61,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.51,
+    1.32
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 62,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 63,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 64,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 65,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 67,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 68,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 69,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 70,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 71,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 72,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 73,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 74,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 75,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 76,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.79,
+    -0.89,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 77,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 78,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 79,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.89,
+    1.79
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 80,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 81,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10AD84",
+   "i": 82,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 0,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.37,
+    -1.35,
+    -0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 1,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.36,
+    1.35,
+    0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 2,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.36,
+    1.35,
+    0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 3,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.36,
+    -1.35,
+    -0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 4,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 5,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.36,
+    0.56,
+    1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 6,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.36,
+    0.56,
+    1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.37,
+    1.45,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 9,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 10,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 11,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 12,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    -1.41,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 13,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 14,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 15,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    -1.41,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 16,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.37,
+    -1.35,
+    -0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 17,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.36,
+    1.35,
+    0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 18,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.36,
+    1.35,
+    0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 19,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.36,
+    -1.35,
+    -0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 20,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 21,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.36,
+    0.56,
+    1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 22,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.36,
+    0.56,
+    1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 23,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 24,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 25,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 26,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 27,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.37,
+    -1.45,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 28,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.37,
+    -1.45,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 29,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 30,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 31,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.37,
+    1.45,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 32,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    -0.0,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 33,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 34,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -0.0,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 35,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    -1.41,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 36,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -0.0,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 37,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 38,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    -0.0,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 39,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 40,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 41,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 42,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 43,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 44,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 45,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 46,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.89,
+    0.65
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 47,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10BE6C",
+   "i": 48,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -18.5
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 18.5
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 49,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 50,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 51,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 52,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 53,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 54,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 55,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 56,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 57,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 58,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 59,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 60,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.89,
+    0.65
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 61,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 62,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 63,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 64,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 65,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 66,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 67,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 68,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.41,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 69,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -1.94,
+    -0.49
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 70,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 71,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 72,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 73,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.51,
+    1.32
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 74,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 75,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 76,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 77,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 78,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 79,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 80,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 81,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -1.41,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 82,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 83,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 84,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 85,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 86,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 87,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 88,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 89,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 90,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 91,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 92,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 93,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 94,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 95,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 96,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10BE6C",
+   "i": 97,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -18.1
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 18.1
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 98,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10BE6C",
+   "i": 99,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -17.9
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 17.9
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 100,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 101,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 102,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10BE6C",
+   "i": 103,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10BE6C",
+   "i": 104,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -18.2
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 18.2
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 0,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 1,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 2,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 4,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 6,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.73,
+    -1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.73,
+    -1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 10,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.73,
+    -1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 11,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 12,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.73,
+    1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 13,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.73,
+    1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 14,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 15,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 16,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.73,
+    1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 17,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 18,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.73,
+    1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 19,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 20,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 21,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.73,
+    -1.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 22,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 23,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 26,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 27,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 28,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.56,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 29,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 30,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.59,
+    1.21,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 32,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.12,
+    1.23,
+    -1.12
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 34,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.21,
+    -1.59
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 36,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 37,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -0.0,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 38,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.12,
+    1.23,
+    1.12
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 40,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 41,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 42,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    0.0,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 43,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -0.0,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 44,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 45,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 46,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 47,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 48,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -0.0,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 49,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 50,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 51,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 52,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 53,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 54,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 55,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 56,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 57,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 58,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 59,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 60,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 61,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 62,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 63,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 64,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 65,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 66,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 67,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 68,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 69,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 70,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 71,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 72,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 73,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 74,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 75,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 76,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 77,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 78,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 79,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 80,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 81,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 82,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.98,
+    0.25,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 83,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 84,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    0.77
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 86,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 89,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 92,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 93,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.77,
+    -1.85
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 94,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    -0.77
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 97,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.79,
+    -0.31,
+    -0.84
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 98,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.02,
+    0.06
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 102,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.37,
+    -1.46
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 103,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.9,
+    -0.62
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 105,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.97,
+    -0.37
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 106,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.97,
+    0.11,
+    0.31
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 107,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.73,
+    0.94,
+    -0.35
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 108,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.73,
+    -0.94,
+    0.35
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 109,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.88,
+    -0.68
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 116,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.73,
+    0.95,
+    -0.31
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 117,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.73,
+    -0.92,
+    0.38
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 118,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.89,
+    -0.65
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 125,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.74,
+    0.94,
+    -0.3
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 126,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.74,
+    -0.92,
+    0.37
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 127,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.89,
+    -0.65
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 128,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.74,
+    -0.93,
+    0.34
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 129,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.88,
+    -0.68
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 130,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.73,
+    0.94,
+    -0.34
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 131,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.84,
+    -0.79
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 132,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 133,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 134,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 137,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 140,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 141,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    0.77
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 146,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.77,
+    -1.85
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 147,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.85,
+    -0.77
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 148,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 149,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 150,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 151,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 152,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 155,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 157,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 158,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 159,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 161,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 162,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 163,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 164,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 165,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 166,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.95,
+    0.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 167,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.95,
+    0.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 168,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 169,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 170,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 171,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -0.0,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 172,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 174,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.95,
+    0.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 176,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 177,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 178,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.41,
+    -0.0,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 180,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 181,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 182,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 183,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.73,
+    -0.01
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 184,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    -1.23
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 185,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 186,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -0.0,
+    -1.73
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 187,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.99,
+    0.0,
+    1.74
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 190,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -1.23,
+    -1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 191,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 192,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 193,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 194,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.73,
+    -0.01
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 195,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    -1.23
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 196,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 197,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -0.0,
+    -1.73
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 198,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.99,
+    0.0,
+    1.74
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 201,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -1.23,
+    -1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 202,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 203,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 204,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 205,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.73,
+    -0.01
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 206,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    -1.23
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 207,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 208,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -0.0,
+    -1.73
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 209,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.99,
+    0.0,
+    1.74
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 212,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -1.23,
+    -1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 213,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 214,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 215,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 216,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.73,
+    -0.01
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 217,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    -1.23
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 218,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    1.23,
+    1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 219,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -0.0,
+    -1.73
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 223,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.0,
+    -1.23,
+    -1.22
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 224,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.99,
+    -0.15,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 225,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 226,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.99,
+    -0.15,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 228,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.87,
+    -0.72,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 230,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    -1.42
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 231,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 232,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.42,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 236,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 237,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    -1.42
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 238,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 239,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.42,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 243,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 244,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    -1.42
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 245,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 250,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 251,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    -1.42
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 252,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 257,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 258,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.45,
+    -1.95
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 260,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 261,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D440",
+   "i": 262,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.59,
+    -1.91
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 0,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 1,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.13,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 2,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 3,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 4,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.47,
+    1.49,
+    -1.25
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 5,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 6,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.16
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 9,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.47,
+    1.49,
+    -1.25
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 10,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 11,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 12,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.11,
+    -1.62
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 13,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 14,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.91,
+    0.15,
+    -0.56
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 15,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 16,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.07,
+    -1.64
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 17,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.91,
+    0.14,
+    -0.58
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 18,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 19,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.48,
+    1.49,
+    -1.25
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 20,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 21,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 22,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.1,
+    -1.63
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 23,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.46,
+    1.5,
+    -1.24
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 24,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.47,
+    1.49,
+    -1.25
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 25,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 26,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 27,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 28,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.11,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 29,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 30,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 31,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.11,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 32,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 33,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 34,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.5,
+    1.33,
+    -1.4
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 35,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.32,
+    -1.34,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 36,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 37,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 38,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.32,
+    -1.34,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 39,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 40,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 41,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.32,
+    -1.34,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 42,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.5,
+    1.33,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 43,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 44,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 45,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.5,
+    1.33,
+    -1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 46,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 47,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 48,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 49,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 50,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 51,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 52,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 53,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 54,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 55,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.12,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 56,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 57,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 58,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.41,
+    -1.01,
+    -1.68
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 59,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.53
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 60,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.13,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 61,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.56,
+    0.11,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 62,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 63,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.1,
+    1.99,
+    0.15
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 64,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.32,
+    -1.33,
+    -1.46
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 65,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    0.14,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 66,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.92,
+    -0.0,
+    -0.55
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 67,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    1.41,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 69,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 73,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    1.42,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 74,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.42,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 75,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.55,
+    -0.01,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 85,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    1.41,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 88,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.55,
+    -0.0,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 89,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.55,
+    -0.01,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 90,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.42,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 91,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.41,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 92,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    1.41,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 94,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.42,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 98,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.55,
+    0.01,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 101,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 110,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.55,
+    -0.01,
+    -1.92
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 111,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    -1.42,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 115,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 116,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.39,
+    1.41,
+    -1.36
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 121,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.62,
+    1.22,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 124,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.63,
+    -1.22,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 127,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.62,
+    1.22,
+    -1.46
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 128,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.63,
+    -1.22,
+    -1.46
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 129,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.96,
+    1.73,
+    -0.28
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 130,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.48,
+    0.0,
+    -1.94
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 132,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.63,
+    -1.22,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 139,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.62,
+    1.23,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 140,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.96,
+    1.73,
+    -0.28
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 142,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.62,
+    -1.23,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 143,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.49,
+    0.0,
+    -1.94
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 144,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.48,
+    0.0,
+    -1.94
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 145,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.96,
+    1.73,
+    -0.28
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 146,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.48,
+    0.0,
+    -1.94
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 150,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.96,
+    1.73,
+    -0.27
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "111794",
+   "i": 151,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.62,
+    1.23,
+    -1.45
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 59,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -10.5,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 10.5
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 60,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -8.3,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.3
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 61,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -14.3,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 14.3
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 62,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -13.4,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 13.4
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 63,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -7.8,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 7.8
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 64,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -10.3,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 10.3
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 65,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -13.5,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 13.5
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "113680",
+   "i": 66,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -7.8,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 7.8
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 0,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.82,
+    -0.0,
+    0.84
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 1,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.66,
+    1.11
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 2,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 3,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.82,
+    0.0,
+    0.84
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 4,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.82,
+    -0.0,
+    0.84
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 5,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.66,
+    1.11
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 6,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    1.82,
+    0.0,
+    0.84
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.13,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 9,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.22,
+    1.99
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 10,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 11,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 12,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 13,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.13,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 14,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.22,
+    1.99
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 15,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 16,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 17,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 18,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 19,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 20,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 21,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.13,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 22,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.22,
+    1.99
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 23,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 24,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 25,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 26,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 27,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 28,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 29,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    0.13,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 30,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.22,
+    1.99
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 32,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -1.66,
+    -1.11
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 33,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 34,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.95,
+    0.44
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 36,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.05
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 38,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    -1.66,
+    -1.11
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 39,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 40,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -1.95,
+    0.44
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 42,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    0.05
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 43,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.98,
+    0.25,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 44,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.96,
+    -0.42,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 47,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.98,
+    0.25,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 48,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.96,
+    -0.42,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 53,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.98,
+    0.25,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "11A898",
+   "i": 54,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.96,
+    -0.42,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  }
+ ],
+ "orig_cut": [
+  {
+   "cut": [
+    {
+     "gp": "113680",
+     "i": 0,
+     "t": "q"
+    },
+    {
+     "gp": "113680",
+     "i": 1,
+     "t": "q"
+    },
+    {
+     "gp": "113680",
+     "i": 161,
+     "t": "q"
+    },
+    {
+     "gp": "113680",
+     "i": 164,
+     "t": "q"
+    },
+    {
+     "gp": "113680",
+     "i": 167,
+     "t": "q"
+    },
+    {
+     "gp": "113680",
+     "i": 169,
+     "t": "q"
+    }
+   ],
+   "off": "5A460",
+   "shot": 2
+  }
+ ],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "10AD84",
+   "show": "always"
+  },
+  {
+   "gp": "10BE6C",
+   "show": "always"
+  },
+  {
+   "gp": "10D3CC",
+   "show": "always"
+  },
+  {
+   "gp": "10D440",
+   "show": "always"
+  },
+  {
+   "gp": "1109EC",
+   "show": "always"
+  },
+  {
+   "gp": "111794",
+   "show": "always"
+  },
+  {
+   "gp": "113680",
+   "show": "always"
+  },
+  {
+   "gp": "115948",
+   "show": "always"
+  },
+  {
+   "gp": "1196AC",
+   "show": "always"
+  },
+  {
+   "gp": "11A898",
+   "show": "always"
+  },
+  {
+   "gp": "11B438",
+   "show": "always"
+  },
+  {
+   "gp": "11B57C",
+   "show": "always"
+  }
+ ],
+ "room": "605",
+ "scenes": [],
+ "version": 1
+}

@@ -1,0 +1,76 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "04E84309"
+  },
+  "10046C": {
+   "sig": "1A39C531"
+  },
+  "100514": {
+   "sig": "D261F0C0"
+  },
+  "102A4C": {
+   "sig": "EBF98CA2"
+  },
+  "10872C": {
+   "sig": "6B2558A9"
+  },
+  "10A444": {
+   "sig": "B25C6ADB"
+  },
+  "10EEA8": {
+   "sig": "DF449CA9"
+  },
+  "10F25C": {
+   "sig": "DF449CA9"
+  },
+  "10F610": {
+   "sig": "0FFA95E5"
+  },
+  "10F6EC": {
+   "sig": "2F203F9D"
+  }
+ },
+ "made": "2026-11-08 02:55:57",
+ "made_by": "DinoCrisisME auto-bake",
+ "marks": [],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "10046C",
+   "show": "always"
+  },
+  {
+   "gp": "100514",
+   "show": "always"
+  },
+  {
+   "gp": "102A4C",
+   "show": "always"
+  },
+  {
+   "gp": "10872C",
+   "show": "always"
+  },
+  {
+   "gp": "10A444",
+   "show": "always"
+  },
+  {
+   "gp": "10F610",
+   "show": "always"
+  },
+  {
+   "gp": "10F6EC",
+   "show": "always"
+  }
+ ],
+ "room": "500",
+ "scenes": [],
+ "version": 1
+}

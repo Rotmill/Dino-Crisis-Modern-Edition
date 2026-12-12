@@ -1,0 +1,154 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "0DD78D10"
+  },
+  "1039A4": {
+   "sig": "FCFC16AD"
+  },
+  "107A34": {
+   "sig": "EF56B6A1"
+  },
+  "10B5E4": {
+   "sig": "54A17E36"
+  },
+  "10E578": {
+   "sig": "82313A51"
+  },
+  "10FD48": {
+   "sig": "1FB67E72"
+  },
+  "110540": {
+   "sig": "A3336F43"
+  },
+  "113224": {
+   "sig": "70EBA5F7"
+  },
+  "114C64": {
+   "sig": "C8EDC2E8"
+  },
+  "115B10": {
+   "sig": "6E9A4E04"
+  },
+  "115C54": {
+   "sig": "A442F634"
+  },
+  "116B00": {
+   "sig": "71670A73"
+  },
+  "117904": {
+   "sig": "D38557B9"
+  },
+  "118708": {
+   "sig": "8D75E764"
+  },
+  "1196B8": {
+   "sig": "3EB42DC9"
+  },
+  "11A738": {
+   "sig": "A5005C69"
+  },
+  "11BB2C": {
+   "sig": "DC8F19E9"
+  },
+  "11CF20": {
+   "sig": "60A2A8AD"
+  },
+  "11D3A4": {
+   "sig": "2359873C"
+  },
+  "11D810": {
+   "sig": "77D2BC9D"
+  }
+ },
+ "made": "2026-11-08 02:55:57",
+ "made_by": "DinoCrisisME auto-bake",
+ "marks": [],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "1039A4",
+   "show": "always"
+  },
+  {
+   "gp": "107A34",
+   "show": "always"
+  },
+  {
+   "gp": "10B5E4",
+   "show": "always"
+  },
+  {
+   "gp": "10E578",
+   "show": "always"
+  },
+  {
+   "gp": "10FD48",
+   "show": "always"
+  },
+  {
+   "gp": "110540",
+   "show": "always"
+  },
+  {
+   "gp": "113224",
+   "show": "always"
+  },
+  {
+   "gp": "114C64",
+   "show": "always"
+  },
+  {
+   "gp": "115B10",
+   "show": "always"
+  },
+  {
+   "gp": "115C54",
+   "show": "always"
+  },
+  {
+   "gp": "116B00",
+   "show": "always"
+  },
+  {
+   "gp": "117904",
+   "show": "always"
+  },
+  {
+   "gp": "118708",
+   "show": "always"
+  },
+  {
+   "gp": "1196B8",
+   "show": "always"
+  },
+  {
+   "gp": "11A738",
+   "show": "always"
+  },
+  {
+   "gp": "11BB2C",
+   "show": "always"
+  },
+  {
+   "gp": "11CF20",
+   "show": "always"
+  },
+  {
+   "gp": "11D3A4",
+   "show": "always"
+  },
+  {
+   "gp": "11D810",
+   "show": "always"
+  }
+ ],
+ "room": "808",
+ "scenes": [],
+ "version": 1
+}

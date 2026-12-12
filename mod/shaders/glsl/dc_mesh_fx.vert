@@ -1,4 +1,6 @@
 #version 460
+// 03.11.2026: глубина растра = K / w; K задаёт gpu_vk_raster.cpp (dcvk_depth_spec, DC_DEPTH_K), 128 - как было
+layout(constant_id = 40) const float DC_DEPTH_K = 128.0;
 #extension GL_GOOGLE_include_directive : require
 // 06.10.2026: меш из mods в проходах свечения (1) и отражения (2) — как dc_fx.vert; картинка замены — v_rep/v_repuv (6, 7).
 #include "dc_mesh_common.glsl"
@@ -62,11 +64,14 @@ void main() {
     v_rep = int(round(in_slot));
     v_repuv = in_uv;
     vec3 q = p * misc.x;
-    if (q.z < 1.5) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
     const int mode = int(pc.prevMap.w + 0.5);
+    // ⭐ 24.11.2026 (слот 37): в проходе отражения с меткой prevMap.y (DC_REFL_BEHIND) вершины за камерой не выбрасываются - их
+    // отражение в полу перед камерой (лампа над камерой); отражённый треугольник видеокарта режет сама по w = K (z постоянное)
+    const bool behind = mode == 2 && pc.prevMap.y > 0.5;
+    if (!behind && q.z < 1.5) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
     const bool warp = pc.wt.w > 0.5;
     if (mode == 1 && !warp) {
-        gl_Position = vec4(mesh_clip(pr, pc.view, p) * misc.x, min(128.0, q.z * 0.999), q.z);
+        gl_Position = vec4(mesh_clip(pr, pc.view, p) * misc.x, min(DC_DEPTH_K, q.z * 0.999), q.z);
         return;
     }
     const bool actor = (v_info.w & 16) != 0;
@@ -79,5 +84,8 @@ void main() {
         q -= 2.0 * sd * sh.rfp.xyz;
     }
     if (warp && !rigid) q = qrot(pc.wq, q) + pc.wt.xyz;
-    gl_Position = vec4(mesh_clip(pr, pc.view, q), min(128.0, q.z * 0.999), q.z);
+    // 04.11.2026 (игрок, слот 0: у стены в кадрах между тактами стена пропадала целиком): с тонкой камерой (K < 20) вершины
+    // кадра A лежат до плоскости 12 и в кадре B уходят за камеру; min() ломал линейность z - видеокарта резала треугольник
+    // не у камеры, а глубоко в нём. Постоянное z = K режет ровно по w = K. K 128 (DC_CAM_THIN=0) - как было
+    gl_Position = vec4(mesh_clip(pr, pc.view, q), (behind || (warp && DC_DEPTH_K < 20.0)) ? DC_DEPTH_K : min(DC_DEPTH_K, q.z * 0.999), q.z);
 }

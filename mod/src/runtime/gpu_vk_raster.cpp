@@ -16,6 +16,7 @@
 
 #include "ptvk_core.h"
 #include "gpu.h"          /* GpuDisplayInfo: display window for the interface squeeze */
+#include "dc_perfrec.h"   /* 02.11.2026: имена рабочих потоков - отчёт записи скорости */
 #include <vulkan/vulkan.h>
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>   /* 09.10: общая с Direct3D 11 текстура (DC_VK_SHARED) */
@@ -28,6 +29,8 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <cmath>     /* 02.12.2026: std::fabs, std::isnan, std::sqrt for the release Clang (its math.h keeps them out of std) */
+#include <cstdlib>   /* 02.12.2026: std::abs(int) for the release Clang */
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -50,6 +53,8 @@ const unsigned short* dc_facehd_orig_vram(void); /* gpu.c: VRAM с исходн�
 int dc_facehd_stage(unsigned short* rows, int force, int* rect);   /* gpu.c: маска лиц - строки 1024..1535 текстуры VRAM */
 int dcvk_scale(void);
 int dcvk_raster_init(void);
+int dc_thread_fail(const char* what);   /* main.cpp: 15.11.2026 (E5) - поток не создан: строка журнала; DC_THREAD_GUARD=0 - игра закрывается, как было */
+int dc_thread_test_fail(void);          /* main.cpp: дев, DC_TEST_THREAD_FAIL=1 - проба запасных путей */
 }
 
 // ---------------------------------------------------------------- state ----
@@ -149,7 +154,11 @@ static void pc_write_now(void) {
 static void pc_tick(void) {
     if (!s_pcache || !s_pcNew || GetTickCount64() - s_pcLastNew < 2000ull) return;
     s_pcNew = 0;
-    std::thread([] { pc_write_now(); }).detach();
+    try { if (dc_thread_test_fail()) throw 1; std::thread([] { pc_write_now(); }).detach(); }
+    catch (...) {                                    /* 15.11.2026 (E5): нет потока - кэш запишется в следующий раз (через 2 с) */
+        dc_thread_fail("the pipeline cache write");
+        s_pcNew = 1; s_pcLastNew = GetTickCount64();
+    }
 }
 static std::mutex s_vkpMtx;
 static VkResult vkp_create(const VkGraphicsPipelineCreateInfo* gp, VkPipeline* out, const char* what) {
@@ -160,6 +169,7 @@ static VkResult vkp_create(const VkGraphicsPipelineCreateInfo* gp, VkPipeline* o
     const VkResult r = vkCreateGraphicsPipelines(C->device, s_pcache, 1, gp, nullptr, out);
     QueryPerformanceCounter(&b);
     const double ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    dcpr_pipeline_note(ms);                             /* 02.11.2026: запись скорости (пока идёт) - счёт и время сборки */
     if (ms >= 60.0) s_vkpSlowN++;
     static int lg = -1; if (lg < 0) { const char* e = getenv("DC_VK_PIPELOG"); lg = (e && *e == '1') ? 1 : 0; }
     std::lock_guard<std::mutex> lk(s_vkpMtx);           /* sets of pipelines are built on several threads */
@@ -175,7 +185,13 @@ static int vkp_threads_on(void) { static int on = -1; if (on < 0) { const char* 
 template <class F> static void vkp_par(int n, F f) {
     if (!vkp_threads_on() || n <= 1) { for (int i = 0; i < n; i++) f(i); return; }
     std::vector<std::thread> th; th.reserve((size_t)n);
-    for (int i = 0; i < n; i++) th.emplace_back([&f, i] { f(i); });
+    for (int i = 0; i < n; i++) {
+        try { if (dc_thread_test_fail()) throw 1; th.emplace_back([&f, i] { f(i); }); }
+        catch (...) {                                /* 15.11.2026 (E5): нет потока - этот конвейер здесь же */
+            dc_thread_fail("a pipeline of a set");
+            f(i);
+        }
+    }
     for (auto& t : th) t.join();
 }
 
@@ -196,7 +212,15 @@ static VkRenderPass          s_rpResume = VK_NULL_HANDLE;
 /* 18.09 вечер: ламп в кадре несколько — слой карты на каждую, а их данные
  * переехали из констант в блок ShadowUBO. Константы вернулись к 128 байтам
  * (208 не даёт добрая половина устройств, и там тени просто не включались). */
-#define SH_MAX 4
+/* ⭐ 27.11.2026 (игрок, слот 64: «источники освещения должны быть, они тоже статичны сейчас, и все динамические объекты сразу
+ * же на них они действуют. В зависимости от дальности своей, конечно же»). СЛОЁВ КАРТЫ 8: у каждой лампы комнаты свой слой
+ * (в ST403 их шесть, слоёв было 3 - сильная лампа ждала, пока чужой слой погаснет, и её тень въезжала рывком). Слои 0..3 -
+ * прежние поля блока, 4..7 - хвост за 16 КБ (SH_UBO_L4); устройство, которому блок больше 16 КБ не дать, - 4 слоя, как было
+ * (s_shLayersMax). Сколько слоёв берёт кадр - решает pt_renderer.c (DC_SHADOW_ALL_LAMPS). */
+#define SH_MAX 8
+static int             s_shLayersMax = SH_MAX;     /* слоёв, которые этому устройству можно дать (блок UBO в его предел) */
+static VkDeviceSize    s_shUboRange  = VK_WHOLE_SIZE;   /* размер блока в дескрипторах (явный - не больше maxUniformBufferRange) */
+static int             s_shCubeOk    = 0;   /* 29.11.2026 (слот 64): блок вмещает и грани кубических карт ламп (SH_UBO_CVP..) */
 static VkImage         s_shImg  = VK_NULL_HANDLE;
 static VkDeviceMemory  s_shMem  = VK_NULL_HANDLE;
 static VkImageView     s_shView = VK_NULL_HANDLE;          /* массив слоёв — для чтения */
@@ -247,7 +271,7 @@ static float*          s_shUboMap = nullptr;
  * 27.09 вечер ШЕРОХОВАТЫЙ МЕТАЛЛ (dc_raster.frag): 436..439 mrg = шероховатость, сила рельефа из текстуры, матовость
  * ржавчины и грязи, зерно (все 0 — металл как был);
  * 28.09 (6) ПЕЛЕНА ИГРЫ ПОВЕРХ ДЫМКИ (dc_vol_common.glsl, см. «ПЕЛЕНА ИГРЫ» у veil_collect): 284 (vspare.x) = число полос,
- * 440..455 veilV[4] = полоса во всю ширину: строка от, строка до (точки цели), множитель, вычитание; 456..459 glint (блеск предметов), 460..463 - запас
+ * 440..455 veilV[4] = полоса во всю ширину: строка от, строка до (точки цели), множитель, вычитание; 456..459 glint (блеск предметов), 460 rfx.x - отсечение пола проходом отражения (04.11.2026), 461 rfx.y - тени разных ламп умножаются (DC_SHADOW_MUL, 20.11.2026), 462 rfx.z - блики материалов под пеленой игры (DC_SPEC_VEIL, 08.12.2026), 463 - запас
  * 19.10.2026 СВЕТ СВЕТЯЩИХСЯ ТЕКСТУР, ИСТОЧНИКИ 9..16 (dc_raster.frag): 143 (spare.w) = сколько их, 464..495 glp2[8] = точка вида +
  * радиус, 496..527 glc2[8] = цвет × сила + обтекание (первые 8 — по-прежнему 140, 144..207; дымка и пыль берут только их)
  * 19.10.2026 вечер ЕЁ ДОВОРОТ В КАДРАХ МЕЖДУ ТАКТАМИ (warp_pc_make, dc_raster.vert): 528..531 hq = кватернион её поворота в виде
@@ -276,9 +300,60 @@ static_assert((ACTW_ROWS + PIECEW_ROWS) * 8 <= PAIR_MAX * 12, "piece rows must f
  * в снимок кадра A - s_wsnap.amask). actor_warp_make берёт только их: актёр без таких вершин (за камерой, сетка из mods, чужой
  * вид) кадр не меняет, и повтор в Fixed остаётся повтором. s_awLive = 1 - кадр A под DC_HZ: маска его живого потока. */
 static unsigned s_awDrawn = 0;
+/* 06.12.2026: шкалы здоровья (dcvk_hpbars_dma ниже): тела этой сборки игры (hb_note в dcvk_push_tri_raw), шкала уже стоит, читы,
+ * свой пуш, шкала Регины */
+static unsigned s_hbHave = 0, s_hbDone = 0; static int s_hbOn = 0, s_hbPush = 0, s_hbRegDone = 0;
+static void hb_note(const float* q, int row, uint32_t pair);
 static int s_awLive = 0;
 #define SH_UBO_GL3 (668 + PAIR_MAX * 12)
-#define SH_UBO_FLOATS (SH_UBO_GL3 + 160)
+/* 09.11.2026 ВСЕ ЛАМПЫ КОМНАТЫ ДЛЯ БЛИКОВ (pt_renderer.c dc_spec_frame, dc_raster.frag spp2/spc2): SH_UBO_SPEC.. spp2[12] = лампы
+ * 5..16 (точка вида кадра A + радиус блика), +48.. spc2[12] = их цвет × сила; первые 4 - по-прежнему 216..247, сколько всего - 142.
+ * Блок остаётся меньше 16 КБ (наименьший maxUniformBufferRange, который Vulkan обещает) */
+#define SH_UBO_SPEC (SH_UBO_GL3 + 160)
+#define SPEC_LAMPS_MAX 16
+/* 09.11.2026 ЗАПЕЧЁННЫЙ СВЕТ ЛАМП В МОДЕЛИ КОМНАТЫ (lm_*, dc_raster.frag / dc_raster.vert): SH_UBO_LM.. lmc = (x > 0.5 - карта
+ * этого кадра, y - множитель силы запечённого света, z - сколько поправок, w - доля карты, новая входит за 0.5 с), +4.. lmb (uvec4: x - биты мест 0..31 с
+ * запечённым светом, их растр у полигонов карты пропускает), +8.. lmdp[LM_DMAX] = поправка лампы (точка вида кадра A + радиус),
+ * +8 + 4 * LM_DMAX.. lmdc[LM_DMAX] = её цвет (сейчас минус запечённое) + номер бита в маске видимости */
+#define SH_UBO_LM (SH_UBO_SPEC + (SPEC_LAMPS_MAX - 4) * 8)
+#define LM_DMAX 8
+/* 09.11.2026 ФОРМА ЛАМП ИЗ lights.json СТУДИИ (pt_renderer.c dc_spec_frame, lj_*; dc_raster.frag spa): SH_UBO_SPA.. spa[SPEC_CAPS_MAX] =
+ * половина оси капсулы в виде кадра A; номер оси + 1 лежит в w цвета лампы блика (× 65536, остаток - радиус сферы источника).
+ * Блок теперь ровно 16 КБ */
+#define SH_UBO_SPA (SH_UBO_LM + 8 + LM_DMAX * 8)
+#define SPEC_CAPS_MAX 7
+/* ⭐ 27.11.2026 (слот 64): СЛОИ КАРТЫ 4..7 - хвост блока за первыми 16 КБ (SH_UBO_L4..): +0.. vp4[4] = матрицы ламп, +64.. par4[4],
+ * +80.. lpos4[4], +96.. lsh4[4] = эллипс мягкости, +112.. skA4[4] = полуоси полутени, +128..131 spw4 = сила света лампы слоя.
+ * Слои 0..3 - на прежних местах (0.., 64.., 80.., 352.., 380.., 372..) - помощники sh_off_* */
+#define SH_UBO_L4 (SH_UBO_SPA + SPEC_CAPS_MAX * 4)
+static_assert(SH_UBO_L4 * 4 == 16384, "layers 0..3 and the rest of the block - exactly the first 16 KB");
+#define SH_UBO_L4END (SH_UBO_L4 + 132)
+/* ⭐ 29.11.2026 (игрок, слот 64: «С тенями на стенах ты не решил. Они также пропадают, также супер обрезанные бывают и мигают.
+ * Просто свет на сцене, у него есть радиус его действия, угасания... Свет просто светит. Тень распространяется на полигоны. Все.»):
+ * (29.11.2026, окна граней по группам: cvp, cskA - по ЧЕТВЕРТЯМ слоёв, ctile[грань] = первая четверть + 64 * сколько их, -1 - нет)
+ * КУБИЧЕСКИЕ КАРТЫ ЛАМП (pt_renderer.c DC_SHADOW_CUBE) - хвост блока за слоями 4..7: SH_UBO_CVP.. cvp[48] = матрица грани (лампа
+ * слота L, грань L * 6 + f, f: +X -X +Y -Y +Z -Z комнаты), SH_UBO_CSKA.. cskA[48] = полуоси полутени в плоскости грани (UV грани
+ * · расстояние), SH_UBO_CTILE.. ctile[48] (vec4[12]) = четверть слоя карты под грань (слой * 4 + четверть, -1 - грани нет),
+ * SH_UBO_CC.. cC[24] = три строки «вид кадра A -> комната минус точка карты» на лампу, SH_UBO_CCFG: x > 0.5 - кубический режим,
+ * y - предел уровня пирамиды, zw - A и B глубины (общие у всех граней). Раскладка - та же в dc_raster.frag, dc_shadow.vert,
+ * dc_mesh_sh.vert, dc_vol_common.glsl */
+#define SH_CUBE_FACES (SH_MAX * 6)
+#define SH_UBO_CVP   SH_UBO_L4END
+#define SH_UBO_CSKA  (SH_UBO_CVP + SH_CUBE_FACES * 16)
+#define SH_UBO_CTILE (SH_UBO_CSKA + SH_CUBE_FACES * 4)
+#define SH_UBO_CC    (SH_UBO_CTILE + SH_CUBE_FACES)
+#define SH_UBO_CCFG  (SH_UBO_CC + SH_MAX * 12)
+#define SH_UBO_FLOATS (SH_UBO_CCFG + 4)
+static_assert(SH_UBO_CVP == 4228 && SH_UBO_FLOATS == 5336, "the cube tail must match the shaders (pad4160_[17], vpad4176_[13])");
+static int   s_cubeOn = 0;                    /* раскладка граней этого кадра A - в памяти процессора (sh_layers_record) */
+static float s_cubeTile[SH_CUBE_FACES];
+static inline int sh_off_vp(int i)   { return i < 4 ? i * 16      : SH_UBO_L4 + (i - 4) * 16; }
+static inline int sh_off_par(int i)  { return i < 4 ? 64 + i * 4  : SH_UBO_L4 + 64 + (i - 4) * 4; }
+static inline int sh_off_lpos(int i) { return i < 4 ? 80 + i * 4  : SH_UBO_L4 + 80 + (i - 4) * 4; }
+static inline int sh_off_lsh(int i)  { return i < 4 ? 352 + i * 4 : SH_UBO_L4 + 96 + (i - 4) * 4; }
+static inline int sh_off_skA(int i)  { return i < 4 ? 380 + i * 4 : SH_UBO_L4 + 112 + (i - 4) * 4; }
+static inline int sh_off_spw(int i)  { return i < 4 ? 372 + i     : SH_UBO_L4 + 128 + (i - 4); }
+extern "C" int dcvk_shadow_layers_max(void) { return s_shLayersMax; }
 
 static float s_shWp[4] = { 0.f, 0.f, 0.f, 0.f };   /* ox, oy, H, H * сжатие */
 
@@ -286,13 +361,13 @@ extern "C" void dcvk_shadow_set(const float* vp, const float* par, const float* 
                                 int n, float bias, float dbg, float self_shadow, float rsel_k,
                                 float spread_k) {
     if (!s_shOk || !s_shUboMap) return;
-    if (n > SH_MAX) n = SH_MAX;
+    if (n > s_shLayersMax) n = s_shLayersMax;      /* 27.11.2026 (слот 64): до 8 слоёв, 4..7 - в хвосте блока */
     if (n < 0) n = 0;
     for (int i = 0; i < n; i++) {
-        for (int k = 0; k < 16; k++) s_shUboMap[i * 16 + k] = vp[i * 16 + k];
+        for (int k = 0; k < 16; k++) s_shUboMap[sh_off_vp(i) + k] = vp[i * 16 + k];
         for (int k = 0; k < 4; k++) {
-            s_shUboMap[64 + i * 4 + k] = par[i * 4 + k];
-            s_shUboMap[80 + i * 4 + k] = lpos[i * 4 + k];
+            s_shUboMap[sh_off_par(i) + k] = par[i * 4 + k];
+            s_shUboMap[sh_off_lpos(i) + k] = lpos[i * 4 + k];
         }
     }
     s_shUboMap[96] = (float)n;
@@ -308,49 +383,64 @@ extern "C" void dcvk_shadow_set(const float* vp, const float* par, const float* 
 /* 27.09 (2): тени без зерна — хочет ли кадр новый путь и каким слоям строить пирамиду (dcvk_shadow_v2) */
 static int s_spfWant = 0, s_spfMask = 0;
 extern "C" void dcvk_shadow_clear(void) {
-    s_shN = 0; s_spfWant = 0; s_spfMask = 0;
-    if (s_shUboMap) { s_shUboMap[96] = 0.f; s_shUboMap[115] = -1.f; s_shUboMap[368] = 0.f; }
+    s_shN = 0; s_spfWant = 0; s_spfMask = 0; s_cubeOn = 0;
+    if (s_shUboMap) { s_shUboMap[96] = 0.f; s_shUboMap[115] = -1.f; s_shUboMap[368] = 0.f; s_shUboMap[SH_UBO_CCFG] = 0.f; }
 }
 /* 27.09 (2): ТЕНИ БЕЗ ЗЕРНА И ДОЛЯ СВЕТА (pt_renderer.c dc_shadow_draw, новый путь). amb — доля общего (запечённого) света
  * комнаты, bias/tw — смещение и ширина перехода по глубине (ед.), wrap — обтекание граней; на слой — сила света лампы (pow4) и
  * полуоси полутени в плоскости карты (ax16: длинная xy, короткая zw; UV · расстояние); лампы без своей тени, только в долю света:
  * lp32 — точка вида + радиус, lw8 — сила, nlo <= 8; mask — слои ламп, которым строить пирамиду. on = 0 — прежний путь. Сам
- * новый путь (spf.x) включает кадр — когда пирамида этого кадра построена (см. «ТЕНИ БЕЗ ЗЕРНА»). */
-extern "C" void dcvk_shadow_v2(int on, float amb, float bias, float tw, float wrap, const float* pow4, const float* ax16,
+ * новый путь (spf.x) включает кадр — когда пирамида этого кадра построена (см. «ТЕНИ БЕЗ ЗЕРНА»).
+ * 27.11.2026 (слот 64): pow8 / ax32 - на все SH_MAX слоёв (слои 4..7 - в хвосте блока), mask - биты 0..7 */
+extern "C" void dcvk_shadow_v2(int on, float amb, float bias, float tw, float wrap, const float* pow8, const float* ax32,
                                int mask, const float* lp32, const float* lw8, int nlo) {
     if (!s_shUboMap) return;
     s_spfWant = on ? 1 : 0;
-    s_spfMask = on ? (mask & 15) : 0;
+    s_spfMask = on ? (mask & ((1 << s_shLayersMax) - 1)) : 0;
     if (nlo < 0) nlo = 0;
     if (nlo > 8) nlo = 8;
     s_shUboMap[368] = 0.f;
     s_shUboMap[369] = amb; s_shUboMap[370] = bias; s_shUboMap[371] = tw;
-    for (int i = 0; i < 4; i++) s_shUboMap[372 + i] = pow4 ? pow4[i] : 0.f;
+    for (int i = 0; i < SH_MAX; i++) s_shUboMap[sh_off_spw(i)] = pow8 ? pow8[i] : 0.f;
     s_shUboMap[376] = (float)nlo; s_shUboMap[377] = wrap; s_shUboMap[378] = 0.f; s_shUboMap[379] = 0.f;
-    for (int i = 0; i < 16; i++) s_shUboMap[380 + i] = ax16 ? ax16[i] : 0.f;
+    for (int i = 0; i < SH_MAX; i++)
+        for (int k = 0; k < 4; k++) s_shUboMap[sh_off_skA(i) + k] = ax32 ? ax32[i * 4 + k] : 0.f;
     for (int i = 0; i < 32; i++) s_shUboMap[396 + i] = (lp32 && i < nlo * 4) ? lp32[i] : 0.f;
     for (int i = 0; i < 8; i++)  s_shUboMap[428 + i] = (lw8 && i < nlo) ? lw8[i] : 0.f;
 }
 /* 27.09: форма мягкости тени на слой карты (pt_renderer.c, лампы-текстуры): e16 — по 4 числа на слой (столбцы эллипса),
- * слоям >= n и без e16 — круг */
+ * слоям >= n и без e16 — круг. 27.11.2026 (слот 64): e16 - на n <= SH_MAX слоёв (4 числа на слой), 4..7 - в хвосте блока */
 extern "C" void dcvk_shadow_shape(const float* e16, int n) {
     if (!s_shUboMap) return;
     for (int i = 0; i < SH_MAX; i++) {
         const bool ok = e16 && i < n;
-        s_shUboMap[352 + i * 4 + 0] = ok ? e16[i * 4 + 0] : 1.f;
-        s_shUboMap[352 + i * 4 + 1] = ok ? e16[i * 4 + 1] : 0.f;
-        s_shUboMap[352 + i * 4 + 2] = ok ? e16[i * 4 + 2] : 0.f;
-        s_shUboMap[352 + i * 4 + 3] = ok ? e16[i * 4 + 3] : 1.f;
+        const int o = sh_off_lsh(i);
+        s_shUboMap[o + 0] = ok ? e16[i * 4 + 0] : 1.f;
+        s_shUboMap[o + 1] = ok ? e16[i * 4 + 1] : 0.f;
+        s_shUboMap[o + 2] = ok ? e16[i * 4 + 2] : 0.f;
+        s_shUboMap[o + 3] = ok ? e16[i * 4 + 3] : 1.f;
     }
 }
 /* 25.09 ночь: лампы игры для бликов материалов (pt_renderer.c dc_spec_frame, кадр A): pos4 — точка в видовом пространстве +
- * радиус, col4 — цвет × сила; n <= 4 */
+ * радиус, col4 — цвет × сила; n <= 4. 09.11.2026: n <= SPEC_LAMPS_MAX (16) - лампы 5..16 в SH_UBO_SPEC */
+extern "C" int dcvk_spec_lamps_max(void) { return SPEC_LAMPS_MAX; }
 extern "C" void dcvk_spec_lamps(const float* pos4, const float* col4, int n) {
     if (!s_shUboMap) return;
     if (n < 0 || !pos4 || !col4) n = 0;
-    if (n > 4) n = 4;
-    for (int i = 0; i < n * 4; i++) { s_shUboMap[216 + i] = pos4[i]; s_shUboMap[232 + i] = col4[i]; }
+    if (n > SPEC_LAMPS_MAX) n = SPEC_LAMPS_MAX;
+    for (int j = 0; j < n; j++)
+        for (int k = 0; k < 4; k++) {
+            if (j < 4) { s_shUboMap[216 + j * 4 + k] = pos4[j * 4 + k]; s_shUboMap[232 + j * 4 + k] = col4[j * 4 + k]; }
+            else { s_shUboMap[SH_UBO_SPEC + (j - 4) * 4 + k] = pos4[j * 4 + k]; s_shUboMap[SH_UBO_SPEC + 48 + (j - 4) * 4 + k] = col4[j * 4 + k]; }
+        }
     s_shUboMap[142] = (float)n;
+}
+/* 09.11.2026: оси капсул ламп блика (lights.json студии): ax4 - половина оси в виде кадра A, n <= SPEC_CAPS_MAX */
+extern "C" void dcvk_spec_caps(const float* ax4, int n) {
+    if (!s_shUboMap) return;
+    if (n < 0 || !ax4) n = 0;
+    if (n > SPEC_CAPS_MAX) n = SPEC_CAPS_MAX;
+    for (int i = 0; i < n * 4; i++) s_shUboMap[SH_UBO_SPA + i] = ax4[i];
 }
 /* 27.09: ОБЪЁМНЫЙ СВЕТ У ЛАМП (pt_renderer.c dc_vol_frame, кадр A): лампы игры для дымки — pos4 = точка вида + радиус, col4 =
  * цвет + слой карты теней (-1 — нет), n <= 8; v2r12/r2v12 — «вид -> комната» и «комната -> вид» (3 строки: xyz + перенос).
@@ -422,12 +512,65 @@ static VkDescriptorSet       s_dset  = VK_NULL_HANDLE;
  * text. They belong UNDER the frame, not on top of it: the draw loop runs them
  * first. */
 extern "C" int g_dcvk_room_pass = 0;
+/* 05.11.2026 вечер (слот 8, «третья энергия»): треугольник нашей комнаты, который консоль рисует ПОСЛЕ копий кадра (слот его
+ * таблицы порядка меньше слота копий, pt_renderer.c) - свой draw, в порядке вывода встаёт за последней ячейкой (DC_SCENE_CAPTURE_NEAR) */
+extern "C" int g_dcvk_room_near = 0;
+/* ...меньший слот таблицы порядка игры, в котором стоят копии кадра этого кадра (-1 - копий нет); комната выводится в конце
+ * кадра, после потока игры, так что к её обходу он уже известен */
+extern "C" int g_dc_scap_k = -1;
+/* 04.11.2026 (dev, DC_ROOM_REUSE_STAT - pt_renderer.c rr_stat_begin): a hash of every triangle the room walk pushes */
+extern "C" { int g_rr_stat = 0; unsigned long long g_rr_hash = 0; long g_rr_tris = 0; }
+#include <vector>
+static std::vector<float> s_rr_cur, s_rr_prev, s_rr_prev2;   /* what the walk pushed (3 vertices x 13 floats a triangle): this one,
+                                                               * the one before and the one before that (the same frame buffer) */
+extern "C" void dcvk_rr_begin(void) { s_rr_cur.clear(); }
+/* the walk that just ended against the one TWO before (the same frame buffer of the game; same triangle count only): per field
+ * group (0 pos, 1 uv, 2 color, 3 info, 4 w) the triangles where it changed and the largest change; returns 1 if compared */
+extern "C" int dcvk_rr_diff(long* ntri, long* nchg, long grp[5], float gmax[5]) {
+    static const int G[13] = { 0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4 };
+    int ok = 0;
+    *ntri = 0; *nchg = 0; for (int g = 0; g < 5; g++) { grp[g] = 0; gmax[g] = 0.f; }
+    if (!s_rr_cur.empty() && s_rr_cur.size() == s_rr_prev2.size()) {
+        ok = 1;
+        const size_t nt = s_rr_cur.size() / (3 * 13);
+        *ntri = (long)nt;
+        for (size_t t = 0; t < nt; t++) {
+            const float* a = &s_rr_cur[t * 39]; const float* b = &s_rr_prev2[t * 39];
+            int any = 0, hit[5] = { 0, 0, 0, 0, 0 };
+            for (int i = 0; i < 39; i++) {
+                const float d = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+                if (d != 0.f || a[i] != b[i]) { const int g = G[i % 13]; hit[g] = 1; any = 1; if (d > gmax[g]) gmax[g] = d; }
+            }
+            if (any) (*nchg)++;
+            for (int g = 0; g < 5; g++) grp[g] += hit[g];
+        }
+    }
+    s_rr_prev2.swap(s_rr_prev); s_rr_prev.swap(s_rr_cur);   /* prev2 <- prev <- cur (cur gets the old prev2, cleared at the next begin) */
+    return ok;
+}
 /* Draw the next triangles as EDGES over the finished picture, whatever the
  * pipeline they would otherwise use. The camera-collision overlay rides this:
  * the shapes are invisible in the world, so the only way to check they sit
  * where the walls are is to see them drawn on top of the walls. */
 extern "C" int g_dcvk_wire_pass = 0;
-static VkPipeline s_pipes[13] = {};   /* 06.10.2026: 12 — меш из mods (dc_mesh.vert, см. dcvk_mesh_add) */   /* 10 = wireframe overlay; 11 = стекло (01.10 вечер: альфа по Френелю, предумноженная) */
+/* ⭐ 15.11.2026 - «СНАЧАЛА ГЛУБИНА» (игрок о слабых ПК: «попробуй третий» - перерисовка; замысел 01.11). Порядок PS1 - от дальнего
+ * к ближнему, комната рисуется вся: каждый закрытый слой получал полный шейдер. Теперь перед рисованием кадра непрозрачные draw
+ * (конвейер 0) идут проходом одной глубины (RP_ZPRE: тот же вершинный шейдер и та же растеризация, фрагментный dc_raster*_zpre -
+ * те же отбрасывания и маска выборок, цвет не пишется), а в самом кадре - конвейером RP_ZEQ (вариант 0 с проверкой EQUAL без
+ * записи глубины): цвет считается только там, где глубина - его. Итог тот же бит в бит: и раньше в точке оставался последний из
+ * фрагментов с наибольшей глубиной, всё нарисованное до него он закрывал; полупрозрачное после него сверяется с той же глубиной.
+ * Прочие (меш из mods, плоское, полупрозрачное) идут как шли. Кадры с очисткой глубины посреди кадра (загадка на мониторе) и с
+ * ячейками захвата - прежним путём. DC_ZFIRST: 0 - как было, 1 - все непрозрачные draw, 2 - только наша комната.
+ * Нет файла dc_raster*_zpre.frag.spv под шейдер набора или последний безопасный уровень (только тексель) - прежним путём.
+ * Замер 15.11 (RTX 4080 на полной частоте, 1200p, DC_BENCH_WARP x2000): основной проход «всё выключено» 0.189 -> 0.164 мс,
+ * набор High 0.647 -> 0.431 мс; кадры побайтно те же (tools\fcheck.py + WORK_2026-11-15_REVIEW\tests\zcmp.py). */
+enum { RP_N = 15, RP_ZPRE = 13, RP_ZEQ = 14 };
+static int zfirst_mode(void) {
+    static int m = -1;
+    if (m < 0) { const char* e = getenv("DC_ZFIRST"); m = e ? atoi(e) : 1; if (m < 0 || m > 2) m = 0; }
+    return m;
+}
+static VkPipeline s_pipes[RP_N] = {};   /* 06.10.2026: 12 — меш из mods (dc_mesh.vert, см. dcvk_mesh_add) */   /* 10 = wireframe overlay; 11 = стекло (01.10 вечер: альфа по Френелю, предумноженная) */
 static VkPipeline s_bgPipe = VK_NULL_HANDLE;   // fullscreen VRAM background
 static int s_flat_frame = 0;   /* плоский экран (нет 3D): 2D-примитивы сжаты к 4:3,
                                 * фоновый проход VRAM сжимаем так же — иначе ролик/меню
@@ -493,13 +636,70 @@ static const VkSpecializationInfo s_repSpec = { 1, &s_repSpecMap, sizeof(int32_t
  * тексель читается раз на пиксель, а не на каждую выборку (там все выборки в одной точке текстуры). 0 - как было. */
 /* 30.10.2026: flRelief - константа 4 (DC_F_FLASH_RELIEF): VK_FALSE - без рельефа металла у вспышки (бит 4 опций, набор
  * s_pipesNF ниже, у raster_feat_sync) */
-struct RasterSpec { int32_t repN; VkBool32 shadow, mater; int32_t msFull; VkBool32 flRelief; };
-static const VkSpecializationMapEntry s_rspecMap[5] = {
+/* 15.11.2026 (игрок о слабых ПК: «пиксель дороже. Так сделаем, чтобы было, как в старой игре»): lights - константа 5
+ * (DC_F_LIGHTS): VK_FALSE - без света вспышки и своего света комнаты (relight) в шейдере (бит 8 опций, набор s_pipesNF) */
+/* 15.11.2026 (игрок: «Тени только на динамических объектах... Вся статика ... с запеченным светом»): occ1 - константа 6
+ * (DC_F_OCC1): тень лампы сначала спрашивает карты теней, долю света ламп считает только там, где есть заслонивший.
+ * DC_SHADOW_OCC_FIRST=0 - прежний порядок (доля света у каждой точки комнаты) */
+/* 15.11.2026 (игрок: «как в старой игре, 1-2 чтения»): lmvs - константа 7 (DC_F_LMVS): место в карте света даёт вершинная
+ * ступень (dc_raster.vert lmVertex), пиксель читает карту один раз. DC_LM_VERTEX=0 - таблицу полигона читает каждая точка */
+/* 17.11.2026 (игрок, слот 7, ST109: «на полу ... очень тонкие зазоры ... В студии этого нет»): msEdge - константа 8
+ * (DC_MS_EDGE): число выборок MSAA у шейдера раз на пиксель (dc_raster.frag, sshade 0 - «MSAA texture smoothing» выключено).
+ * Пиксель на краю полигона брал UV в своём центре, а центр уже вне полигона: у плиток с зеркальной текстурой читался тексель
+ * соседней плитки - светлые точки и тёмные штрихи вдоль швов пола и стен. С константой UV краевого пикселя - в середине
+ * покрытых выборок. DC_MS_EDGE_UV=0 - как было */
+struct RasterSpec { int32_t repN; VkBool32 shadow, mater; int32_t msFull; VkBool32 flRelief; VkBool32 lights; VkBool32 occ1; VkBool32 lmvs; int32_t msEdge;
+                    VkBool32 matHd; };   /* 08.12.2026: + рельеф и зерно металла по HD-картинке паков (dc_raster.frag DC_MAT_HD) */
+static const VkSpecializationMapEntry s_rspecMap[10] = {
     { 0, (uint32_t)offsetof(RasterSpec, repN), sizeof(int32_t) },
     { 1, (uint32_t)offsetof(RasterSpec, shadow), sizeof(VkBool32) },
     { 2, (uint32_t)offsetof(RasterSpec, mater), sizeof(VkBool32) },
     { 3, (uint32_t)offsetof(RasterSpec, msFull), sizeof(int32_t) },
-    { 4, (uint32_t)offsetof(RasterSpec, flRelief), sizeof(VkBool32) } };
+    { 4, (uint32_t)offsetof(RasterSpec, flRelief), sizeof(VkBool32) },
+    { 5, (uint32_t)offsetof(RasterSpec, lights), sizeof(VkBool32) },
+    { 6, (uint32_t)offsetof(RasterSpec, occ1), sizeof(VkBool32) },
+    { 7, (uint32_t)offsetof(RasterSpec, lmvs), sizeof(VkBool32) },
+    { 8, (uint32_t)offsetof(RasterSpec, msEdge), sizeof(int32_t) },
+    { 9, (uint32_t)offsetof(RasterSpec, matHd), sizeof(VkBool32) } };
+/* 08.12.2026 (игрок: «Спекулер, там, это вот все, что есть, когда материалы включаешь, опции материалов» - тоже из HD): у текстуры
+ * из паков рельеф металла (высоты - яркость соседей) и зерно блеска считаются по самой HD-картинке, а не по текселям игры под ней
+ * (dc_raster.frag metalRelief). Ржавчина, грязь и цвет отражения на металле и так шли от её цвета. DC_MAT_HD=0 - как было */
+static int mat_hd_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_MAT_HD"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "raster: metal relief and grain of texture pack pictures come from the HD picture itself - %s (DC_MAT_HD)%c",
+                     v ? "on" : "off, from the game's texels under it as before", 10);
+    }
+    return v;
+}
+static int ms_edge_uv_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_MS_EDGE_UV"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "raster: MSAA edge pixels take the texel inside their own polygon (the middle of the covered samples) - %s (DC_MS_EDGE_UV)%c",
+                     v ? "on" : "off, the pixel centre as before", 10);
+    }
+    return v;
+}
+static int lm_vertex_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_LM_VERTEX"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "raster: the place in the baked light map comes from the vertex, a pixel reads the map once - %s (DC_LM_VERTEX)%c",
+                     v ? "on" : "off, every point reads the polygon table as before", 10);
+    }
+    return v;
+}
+static int shadow_occ1_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_SHADOW_OCC_FIRST"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "raster: the shadow of a lamp asks the shadow maps first, the share of light is computed only where somebody stands in the way - %s (DC_SHADOW_OCC_FIRST)%c",
+                     v ? "on" : "off, the share of light at every point as before", 10);
+    }
+    return v;
+}
 extern "C" int g_dc_gfx_shadows;                       /* pt_renderer.c: GRAPHICS -> Shadows */
 static int raster_feat_want(void) {
     static int on = -1;
@@ -563,6 +763,144 @@ static void occ_note(const float* v, int nv) {
         for (int k = 0; k < 3; k++) { const float* q = tv + k * 13; s_occCpu.insert(s_occCpu.end(), { q[0], q[1], q[2], q[12], q[11] }); }
     }
 }
+/* ⭐ 01.12.2026 ночь (DC_BLOOD_ON_FLOOR; игрок, слот 108 = ST50E, сцена ST50F: «в кассцене ... когда Регина за Гейлом приходит, и он
+ * лежит подбитый, раненый. Под ним нету крови. Кровь ниже стоит»). Замер dump_prims (скретчпад r1201n: rt_s108_galedp g2 и
+ * rt_s108_galenat n2): лужа под Гейлом - полупрозрачный квад игры (страница эффектов 1E, палитра 768,503, проход крови), и игра
+ * кладёт его НИЖЕ пола: в трёх точках лужи w крови / w пола = 1.044 (это после общего подъёма декалей DC_DECAL_LIFT, без него
+ * около 1.08). Отношение одно - плоскости параллельны, лужа лежит под полом. Пол нашего обхода и пол самой игры
+ * (DC_ORIG_NATIVE_DRAW=1, n2) совпадают (4228 и 4226 в точке 200,420), так что это место лужи у самой игры: консоль рисует её по
+ * таблице порядка ПОСЛЕ пола, и лужа видна, а у нас проход крови с тестом глубины прятал её под полом (видна была только ближняя
+ * к камере часть - «ниже»). Теперь общее правило: треугольник крови игры (проход крови, не наш обход) в конце кадра смотрит, какая
+ * непрозрачная поверхность нашей комнаты лежит в той же точке экрана под каждой его вершиной (ближайшая по глубине в окне
+ * DC_BLOOD_ON_FLOOR_TOL: 10 % впереди, 5 % позади), и если этот пол впереди, вершина уходит по лучу глаза на пол (w x отношение,
+ * на 0.25 % к глазу). Место на экране и текстура не меняются, меняется только глубина: лужа ложится на пол, а Гейл на ней и всё,
+ * что стоит на полу, остаются впереди. Вершина без поверхности комнаты под ней и лужа над полом - как было. Ящик рядом с лужей её
+ * не забирает: пол под лужей ближе по глубине. DC_BLOOD_ON_FLOOR=0 - как было. */
+static std::vector<float> s_bfRoom;   /* непрозрачные треугольники нашей комнаты в кадре: x, y, w каждой вершины (9 чисел) */
+static std::vector<int>   s_bfTris;   /* треугольники крови игры в кадре: первая вершина в s_vmap */
+static float s_bfTolF = 0.10f, s_bfTolB = 0.05f;
+/* ⭐ 02.12.2026 (игрок, слот 108, та же лужа: «Не надо там ей глубину как-то химичить и прочее. Ты именно подними над полом плашку
+ * этой крови»): правило выше - подгонка глубины, игрок его отверг. По умолчанию ВЫКЛЮЧЕНО (DC_BLOOD_ON_FLOOR=1 - включить, как было
+ * 01.12); лужу теперь поднимает над полом в мире gpu.c dc_blood_pool_up, и с поднятой лужи g_dc_blood_pool_up снимает все подгонки. */
+extern "C" int g_dc_blood_pool_up;
+static int bf_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("DC_BLOOD_ON_FLOOR"); on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        const char* t = getenv("DC_BLOOD_ON_FLOOR_TOL");
+        float a = 0.f, b = 0.f;
+        if (t && std::sscanf(t, "%f,%f", &a, &b) == 2 && a > 0.f && a < 0.5f && b >= 0.f && b < 0.5f) { s_bfTolF = a; s_bfTolB = b; }
+        std::fprintf(stderr, "blood: a game blood polygon lying under the floor of our room is put on that floor by depth only (the same place on "
+                             "screen; the floor within %.0f%% in front, %.0f%% behind) - %s (DC_BLOOD_ON_FLOOR=1 - on; off by default since "
+                             "02.12, the pool is lifted in the world instead, gpu.c bloodpool)%c",
+                     s_bfTolF * 100.f, s_bfTolB * 100.f, on ? "on" : "off", 10);
+    }
+    return on;
+}
+static void bf_note_room(const float* v) {         /* dcvk_push_tri_raw: непрозрачный треугольник прохода комнаты с глубиной */
+    for (int k = 0; k < 3; k++) { const float* q = v + (size_t)k * VERT_FLOATS; s_bfRoom.insert(s_bfRoom.end(), { q[0], q[1], q[12] }); }
+}
+/* конец кадра (dcvk_render, все треугольники кадра уже пришли): вершины крови - на пол комнаты под ними.
+ * Вершины крови один раз читаются из памяти вершин в свой список; треугольники комнаты, задевающие рамку этих вершин, ложатся
+ * по сетке 32x32 на эту рамку, и вершина смотрит только свою клетку: в бою брызг крови десятки, а треугольников комнаты тысячи -
+ * перебор всех на каждую вершину стоил бы миллисекунды. Всё это - только в кадре, где кровь есть. */
+static std::vector<int> s_bfCell, s_bfIdx, s_bfFill;
+static std::vector<float> s_bfVert;
+static void bf_frame(float* vmap) {
+    if (s_bfTris.empty() || !vmap || s_bfRoom.empty()) { s_bfTris.clear(); s_bfRoom.clear(); return; }
+    const size_t nr = s_bfRoom.size() / 9, nb = s_bfTris.size();
+    static long nmoved = 0;
+    static double tmax = 0.0;
+    LARGE_INTEGER tq0, tq1, tqf; QueryPerformanceCounter(&tq0);
+    enum { G = 32 };
+    s_bfVert.resize(nb * 9);
+    float gx0 = 1e30f, gy0 = 1e30f, gx1 = -1e30f, gy1 = -1e30f;
+    for (size_t i = 0; i < nb; i++) {
+        const float* d = vmap + (size_t)s_bfTris[i] * VERT_FLOATS;
+        for (int k = 0; k < 3; k++) {
+            float* o = &s_bfVert[i * 9 + (size_t)k * 3];
+            o[0] = d[k * VERT_FLOATS]; o[1] = d[k * VERT_FLOATS + 1]; o[2] = d[k * VERT_FLOATS + 12];
+            if (!(o[2] > 1.5f) || !(std::fabs(o[0]) < 1e6f) || !(std::fabs(o[1]) < 1e6f)) { o[2] = 0.f; continue; }
+            gx0 = std::min(gx0, o[0]); gx1 = std::max(gx1, o[0]); gy0 = std::min(gy0, o[1]); gy1 = std::max(gy1, o[1]);
+        }
+    }
+    if (!(gx1 >= gx0)) { s_bfTris.clear(); s_bfRoom.clear(); return; }
+    const float gsx = (gx1 > gx0) ? (float)G / (gx1 - gx0) : 0.f, gsy = (gy1 > gy0) ? (float)G / (gy1 - gy0) : 0.f;
+    auto gcx = [&](float x) { int c = (int)((x - gx0) * gsx); return c < 0 ? 0 : (c >= G ? G - 1 : c); };
+    auto gcy = [&](float y) { int c = (int)((y - gy0) * gsy); return c < 0 ? 0 : (c >= G ? G - 1 : c); };
+    auto room_in = [&](const float* r) {          /* все вершины перед глазом, рамка задевает рамку крови */
+        if (!(r[2] > 1.5f && r[5] > 1.5f && r[8] > 1.5f)) return false;
+        const float xa = std::min(r[0], std::min(r[3], r[6])), xb = std::max(r[0], std::max(r[3], r[6]));
+        const float ya = std::min(r[1], std::min(r[4], r[7])), yb = std::max(r[1], std::max(r[4], r[7]));
+        return xb >= gx0 && xa <= gx1 && yb >= gy0 && ya <= gy1; };
+    s_bfCell.assign(G * G + 1, 0);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            int sum = 0; for (int c = 0; c <= G * G; c++) { const int n = s_bfCell[c]; s_bfCell[c] = sum; sum += n; }
+            s_bfIdx.resize((size_t)sum); s_bfFill.assign(s_bfCell.begin(), s_bfCell.end());
+        }
+        for (size_t t = 0; t < nr; t++) {
+            const float* r = &s_bfRoom[t * 9];
+            if (!room_in(r)) continue;
+            const int cx0 = gcx(std::min(r[0], std::min(r[3], r[6]))), cx1 = gcx(std::max(r[0], std::max(r[3], r[6])));
+            const int cy0 = gcy(std::min(r[1], std::min(r[4], r[7]))), cy1 = gcy(std::max(r[1], std::max(r[4], r[7])));
+            for (int cy = cy0; cy <= cy1; cy++)
+                for (int cx = cx0; cx <= cx1; cx++) {
+                    const int c = cy * G + cx;
+                    if (pass == 0) s_bfCell[c]++; else s_bfIdx[(size_t)s_bfFill[c]++] = (int)t;
+                }
+        }
+    }
+    float fmin = 1.f, fmax = 0.f; int moved = 0;
+    for (size_t i = 0; i < nb; i++) {
+        float f[3] = { 1.f, 1.f, 1.f }; int any = 0;
+        for (int k = 0; k < 3; k++) {
+            const float* o = &s_bfVert[i * 9 + (size_t)k * 3];
+            const float px = o[0], py = o[1], pw = o[2];
+            if (!(pw > 1.5f)) continue;
+            const int cell = gcy(py) * G + gcx(px);
+            float best = -1.f, bd = 1e30f;
+            for (int ci = s_bfCell[cell]; ci < s_bfCell[cell + 1]; ci++) {
+                const float* r = &s_bfRoom[(size_t)s_bfIdx[(size_t)ci] * 9];
+                const float x0 = r[0], y0 = r[1], x1 = r[3], y1 = r[4], x2 = r[6], y2 = r[7];
+                if ((px < x0 && px < x1 && px < x2) || (px > x0 && px > x1 && px > x2) ||
+                    (py < y0 && py < y1 && py < y2) || (py > y0 && py > y1 && py > y2)) continue;
+                const float den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+                if (std::fabs(den) < 1e-6f) continue;
+                const float l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / den;
+                const float l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / den;
+                const float l2 = 1.f - l0 - l1;
+                if (l0 < -1e-4f || l1 < -1e-4f || l2 < -1e-4f) continue;
+                const float iw = l0 / r[2] + l1 / r[5] + l2 / r[8];
+                if (!(iw > 0.f)) continue;
+                const float q = (1.f / iw) / pw;                    /* w пола / w крови в этой точке экрана */
+                if (q < 1.f - s_bfTolF || q > 1.f + s_bfTolB) continue;
+                const float dd = std::fabs(q - 1.f);                /* ближайшая по глубине - та, на которой лужа лежит */
+                if (dd < bd) { bd = dd; best = q; }
+            }
+            if (best > 0.f) { const float fk = best * 0.9975f; if (fk < 1.f) { f[k] = fk; any = 1; } }
+        }
+        if (!any) continue;
+        float* d = vmap + (size_t)s_bfTris[i] * VERT_FLOATS;
+        for (int k = 0; k < 3; k++)
+            if (f[k] < 1.f) { d[k * VERT_FLOATS + 12] = s_bfVert[i * 9 + (size_t)k * 3 + 2] * f[k]; if (f[k] < fmin) fmin = f[k]; if (f[k] > fmax) fmax = f[k]; }
+        moved++;
+    }
+    QueryPerformanceCounter(&tq1); QueryPerformanceFrequency(&tqf);
+    const double ms = (double)(tq1.QuadPart - tq0.QuadPart) * 1000.0 / (double)tqf.QuadPart;
+    static double trep = 0.25;                          /* журнал: самый долгий кадр правила, когда он заметно растёт */
+    if (ms > tmax) tmax = ms;
+    if (ms > trep) {
+        trep = ms * 2.0;
+        std::fprintf(stderr, "blood on floor: the longest frame of the rule so far %.3f ms (%zu blood triangles, %zu room triangles)%c", ms, nb, nr, 10);
+    }
+    if (moved && (nmoved == 0 || (nmoved + moved) / 2000 != nmoved / 2000))
+        std::fprintf(stderr, "blood on floor: %d game blood triangles of this frame put on the floor of our room (depth x%.3f..x%.3f, "
+                             "%zu blood triangles, %zu room triangles, %.3f ms, the longest frame so far %.3f ms; %ld so far)%c",
+                     moved, fmin, fmax, nb, nr, ms, tmax, nmoved + moved, 10);
+    nmoved += moved;
+    s_bfTris.clear(); s_bfRoom.clear();
+}
 static int s_prim_seq = 0;   /* per-triangle submit order (painter tiebreak) */
 /* THE ROOM WE INJECT MUST NEVER WIN A TIE.
  * The tiebreaker nudges a primitive toward the camera in proportion to its
@@ -579,6 +917,7 @@ static int s_prim_seq = 0;   /* per-triangle submit order (painter tiebreak) */
 #define ROOM_SEQ_BASE (-4000)
 static int s_room_seq = 0;
 extern "C" int g_dcvk_room_seq_mode = 0;   /* 16.09: замер Z-fight, см. штамп порядка ниже */
+extern "C" int g_dcvk_room_seq_side = 0;   /* ⭐ 11.12.2026 вечер (pt_renderer.c bk_order_side_on): треугольник полигона со сдвигом запекания студии - номер порядка на стороне сдвига: 1 - к глазу (как последний треугольник комнаты, ROOM_SEQ_BASE + 3900), -1 - от глаза (как первый, ROOM_SEQ_BASE); 0 - по порядку рисования, как было. Разница номеров больше не идёт против сдвига студии, а полигоны без сдвигов (версии одного места в одной плоскости) по-прежнему разводит порядок */
 
 struct Draw { int first, count, kind, pass; int room; int wire;
               int late; /* translucent-last pair: composited after the world */
@@ -591,7 +930,8 @@ struct Draw { int first, count, kind, pass; int room; int wire;
               int mesh = -1, inst = 0, half = 0;   /* 06.10.2026: меш из mods на видеокарте (dcvk_mesh_draw): пул, экземпляр, половина буферов */
               int mocc = 0;               /* ...и он отбрасывает тень (персонаж) */
               int pdim = 0;               /* 10.10: наша ровная плита паузы - между миром и надписями (dcvk_render) */
-              int mref = -1;              /* 25.10: в снимке кадра A (WarpSnap) - номер меша в его mrefs */ };
+              int mref = -1;              /* 25.10: в снимке кадра A (WarpSnap) - номер меша в его mrefs */
+              int rnear = 0;              /* 05.11 вечер: кусок нашей комнаты, который консоль рисует после копий кадра (g_dcvk_room_near) */ };
 /* 25.10.2026: меш снимка кадра A - буферы блока пула и диапазоны на момент снимка. Кадры между тактами рисует поток показа
  * (main.cpp DC_PRESENT_THREAD), пока эмуляция может дописать модель в s_mesh / s_mblk (векторы переезжают в памяти), - меш
  * он берёт отсюда. Буферы блоков пула не освобождаются. */
@@ -610,6 +950,7 @@ static int s_lastUiDraws = -1;         /* 27.09 вечер: примитивов
 extern "C" int dc_tex_is_danger(int tpage, const float* v, int stride);
 static int s_topNow = 0;
 extern "C" int dc_room_owed(void);     /* 23.09: pt_renderer.c — таблица в потоке из прохода, где комнату игры забрали мы (+1) */
+extern "C" int dc_door_act_now(void);  /* 28.11.2026: pt_renderer.c - идёт сцена двери ST506/ST609 под нашей камерой (DC_DOOR_OURS) */
 /* ⭐ 21.09.2026 вечер — ЗАХВАТ СЦЕНЫ ПОСРЕДИ КАДРА (игрок, слот 6, сцена в Experiment Simulation Room: «шейдер "третья
  * энергия" сломан. Совершенно не такой, как в оригинале — там это как дисторшн, искажение пространства»).
  * Замер (кольцо GP0 кадра сцены): игра 8 раз за кадр делает одно и то же — GP0 0x80 копирует кусок 64x64 ТЕКУЩЕГО кадра
@@ -631,13 +972,21 @@ struct Scap { int sx, sy, dx, dy, w, h;
               int ax = 0, ay = 0;         /* ...начало области рисования кадра (буфер y 0 / 256): след ячейки — в координатах кадра */
               int sid = -1;               /* ...номер копии в потоке кадра (порядок ячеек у игры постоянный) */
               int ab = 0;                 /* ...0 — во всех показах, 1 — только кадр A, 2 — только кадр B */
-              float uDx = 0.f, uDy = 0.f; /* ...сдвиг центра, с которым нарисован квад (журнал DC_SCENE_CAPTURE_LOG) */ };
+              float uDx = 0.f, uDy = 0.f; /* ...сдвиг центра, с которым нарисован квад (журнал DC_SCENE_CAPTURE_LOG) */
+              int ot = -1;                /* 05.11.2026: слот таблицы порядка игры, где стоит копия (dma.c g_dc_ot_slot) */
+              int vq = -1;                /* 29.11.2026 (dc_scap_alpha): первая из 6 вершин квада ячейки в потоке кадра (-1 - не подряд) */
+              int pa = 0;                 /* ...у квада B: индекс+1 его квада A (начало пути), 0 - квад B без доли пути */
+              int vo = -1;                /* ...в снимке кадра: начало вершин квада B и его квада A в WarpSnap::scapV (-1 - нет) */ };
 static std::vector<Scap> s_scaps;      /* захваты этого кадра, по порядку потока */
 static int s_scapNow = 0;              /* индекс+1 для ближайших dcvk_push_tri_raw */
 static int s_scapTris = 0;
 static uint64_t s_prim_frame_seq = 1;  /* 30.09: номер кадра растра (dcvk_frame_reset) */
 static uint64_t s_scapSeenSeq = 0;     /* 30.09: кадр последнего принятого захвата (эффект идёт) */
 static int s_scapStream = 0;           /* 01.10 вечер: копий-кандидатов в этом кадре (и отвергнутых) — номер ячейки в потоке */
+static int s_scapMissN = 0;            /* 29.11.2026: отладка слота 79 (DC_SCENE_CAPTURE_LOG=1) - треугольников ячеек без захвата в кадре */
+static int s_scapRejN = 0;             /* ...копий-кандидатов, отвергнутых в этом кадре */
+static int dc_scap_log(void);          /* ниже */
+static unsigned long long scap_ws_frame(void);   /* ниже, после s_wsnap: номер снимка кадра такта (wf кольца) */
 
 /* ОБЛАСТЬ РИСОВАНИЯ ИГРЫ (15.09.2026, игрок: «доктор в брифинге не обрезан рамкой окна»).
  * Зеркало софт-растра сообщает область текущего примитива (dcvk_set_prim_clip), вершины
@@ -1055,6 +1404,135 @@ static void dx_release(void) {
     if (s_dxMem) { vkFreeMemory(C->device, s_dxMem, nullptr); s_dxMem = VK_NULL_HANDLE; }
     s_dxW = s_dxH = 0;
 }
+/* ⭐ 17.11.2026 (dev, DC_RING_GPU; игрок: «Кольцо записи? Но оно включается только по нажатию на B или на Home» - нет: кольцо
+ * держит последние 600 кадров всегда, B / Home только пишут их на диск). Кольцо выключало общую текстуру: каждый кадр шёл через
+ * память процессора целиком и заливался в текстуру SDL - замер на сейве игрока (2133x1200, Frame Rate 1000), ходьба: 289 показов
+ * в секунду, кадр потока показа 3.3 мс; без кольца 773-813 и 1.15 мс. Теперь кадр идёт на экран общей текстурой, а для кольца ТА ЖЕ
+ * отправка делает копию в малую кэшируемую память: блит с прореживанием в s_rgImg (ближайший пиксель - середина клетки f x f, у
+ * чтения процессором был её левый верхний пиксель) и копия в s_rgBuf, или кусок DC_RING_CROP целиком. dcvk_copy_last_small /
+ * dcvk_copy_last_crop берут её, если последний кадр ушёл в общую текстуру с такой копией, иначе - прежнее чтение кадра целиком.
+ * Нет кэшируемой памяти - прежний путь (чтение некэшируемой - десятки мс). DC_RING_GPU=0 - как было (main.cpp ring_init). */
+#define RG_IMG_W 2048                 /* малый кадр с прореживанием от 2 - вывод до 4096x2304 */
+#define RG_IMG_H 1152
+static int            s_rgF = 0, s_rgCap = 0, s_rgCrop[4] = { 0, 0, 0, 0 };   /* s_rgF 0 - выключено */
+static int            s_rgFail = 0;   /* память не дали - прежний путь */
+static VkImage        s_rgImg = VK_NULL_HANDLE;
+static VkDeviceMemory s_rgImgMem = VK_NULL_HANDLE;
+static VkBuffer       s_rgBuf = VK_NULL_HANDLE;
+static VkDeviceMemory s_rgMem = VK_NULL_HANDLE;
+static void*          s_rgMap = nullptr;
+static int            s_rgRecW = 0, s_rgRecH = 0;   /* копия записана в буфер команд этого кадра */
+static int            s_rgW = 0, s_rgH = 0;         /* копия последнего отданного кадра (0 - нет) */
+static volatile int   s_rgAct = 0;                  /* кольцо пишет (main.cpp: всегда или, по кнопке, на время записи) */
+extern "C" void dcvk_ring_gpu_active(int on) { s_rgAct = on ? 1 : 0; }
+extern "C" int dcvk_ring_gpu_setup(int f, int cap, int cx, int cy, int cw, int ch) {
+    if (cap <= 0 || f < 1) { s_rgF = 0; return 0; }
+    s_rgF = f; s_rgCap = cap;
+    s_rgCrop[0] = cx; s_rgCrop[1] = cy; s_rgCrop[2] = cw > 0 && ch > 0 ? cw : 0; s_rgCrop[3] = cw > 0 && ch > 0 ? ch : 0;
+    return 1;
+}
+static bool rg_alloc(void) {
+    if (s_rgFail) return false;
+    if (s_rgBuf && s_rgMap && (s_rgImg || s_rgF < 2 || s_rgCrop[2] > 0)) return true;
+    auto fail = [](const char* why) {
+        rlog("[VKR] ring copy on the graphics card: %s - every frame of the ring through memory, as before\n", why);
+        s_rgFail = 1;
+        return false;
+    };
+    if (!s_rgBuf) {
+        if (!makeBuf((VkDeviceSize)s_rgCap * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                     &s_rgBuf, &s_rgMem, &s_rgMap) || !s_rgMap) {
+            if (s_rgBuf) { vkDestroyBuffer(C->device, s_rgBuf, nullptr); s_rgBuf = VK_NULL_HANDLE; }
+            if (s_rgMem) { vkFreeMemory(C->device, s_rgMem, nullptr); s_rgMem = VK_NULL_HANDLE; }
+            s_rgMap = nullptr;
+            return fail("no cached host memory");
+        }
+    }
+    if (!s_rgImg && s_rgF >= 2 && s_rgCrop[2] <= 0) {
+        VkImageCreateInfo ici{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ici.imageType = VK_IMAGE_TYPE_2D; ici.format = VK_FORMAT_R8G8B8A8_UNORM;   /* как s_colImg: байты кольца те же */
+        ici.extent = { RG_IMG_W, RG_IMG_H, 1 };
+        ici.mipLevels = 1; ici.arrayLayers = 1; ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(C->device, &ici, nullptr, &s_rgImg) != VK_SUCCESS) { s_rgImg = VK_NULL_HANDLE; return fail("no small image"); }
+        VkMemoryRequirements mr; vkGetImageMemoryRequirements(C->device, s_rgImg, &mr);
+        VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = memType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(C->device, &mai, nullptr, &s_rgImgMem) != VK_SUCCESS) {
+            vkDestroyImage(C->device, s_rgImg, nullptr); s_rgImg = VK_NULL_HANDLE; s_rgImgMem = VK_NULL_HANDLE;
+            return fail("no memory for the small image");
+        }
+        vkBindImageMemory(C->device, s_rgImg, s_rgImgMem, 0);
+    }
+    rlog("[VKR] ring copy on the graphics card: %s, buffer %d px (DC_RING_GPU)\n",
+         s_rgCrop[2] > 0 ? "a full-size crop" : (s_rgF >= 2 ? "a decimated blit" : "the whole frame"), s_rgCap);
+    return true;
+}
+/* в конце записи кадра, который уходит в общую текстуру (dx_record): s_colImg в TRANSFER_SRC_OPTIMAL */
+static void rg_record(int w, int h) {
+    s_rgRecW = s_rgRecH = 0;
+    if (s_rgF <= 0 || !s_rgAct || !rg_alloc()) return;
+    int rw = 0, rh = 0;
+    if (s_rgCrop[2] > 0 || s_rgF == 1) {               /* кусок целиком (обрезка как у dcvk_copy_last_crop) или кадр целиком */
+        int x0 = 0, y0 = 0, cw = w, ch = h;
+        if (s_rgCrop[2] > 0) {
+            x0 = s_rgCrop[0] < 0 ? 0 : s_rgCrop[0]; y0 = s_rgCrop[1] < 0 ? 0 : s_rgCrop[1];
+            cw = s_rgCrop[2]; ch = s_rgCrop[3];
+            if (x0 + cw > w) cw = w - x0;
+            if (y0 + ch > h) ch = h - y0;
+        }
+        if (cw < 1 || ch < 1 || cw * ch > s_rgCap) return;
+        VkBufferImageCopy c{};
+        c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        c.imageOffset = { x0, y0, 0 };
+        c.imageExtent = { (uint32_t)cw, (uint32_t)ch, 1 };
+        vkCmdCopyImageToBuffer(s_cmd, s_colImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_rgBuf, 1, &c);
+        rw = cw; rh = ch;
+    } else {                                           /* прореживание: f - как у dcvk_copy_last_small (сильнее, если не влез) */
+        int f = s_rgF;
+        rw = w / f; rh = h / f;
+        while (rw * rh > s_rgCap && f < 16) { f++; rw = w / f; rh = h / f; }
+        if (rw < 1 || rh < 1 || rw * rh > s_rgCap || rw > RG_IMG_W || rh > RG_IMG_H) return;
+        VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;        /* малый кадр перезаписывается; прошлая копия из него - до этого */
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcAccessMask = 0; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.image = s_rgImg;
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        VkImageBlit bl{};
+        bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bl.srcOffsets[1] = { rw * f, rh * f, 1 };
+        bl.dstOffsets[1] = { rw, rh, 1 };
+        vkCmdBlitImage(s_cmd, s_colImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_rgImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
+                       VK_FILTER_NEAREST);
+        VkImageMemoryBarrier r = b;
+        r.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; r.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        r.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; r.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &r);
+        VkBufferImageCopy c{};
+        c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        c.imageExtent = { (uint32_t)rw, (uint32_t)rh, 1 };
+        vkCmdCopyImageToBuffer(s_cmd, s_rgImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_rgBuf, 1, &c);
+    }
+    VkBufferMemoryBarrier hb{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };   /* копию читает процессор после забора */
+    hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    hb.srcQueueFamilyIndex = hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    hb.buffer = s_rgBuf; hb.offset = 0; hb.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hb, 0, nullptr);
+    s_rgRecW = rw; s_rgRecH = rh;
+}
+/* после отправки кадра (там же, где s_lastShared): копия для кольца - у этого кадра или её нет */
+static void rg_frame_done(bool shared) {
+    if (shared && s_rgRecW > 0) { s_rgW = s_rgRecW; s_rgH = s_rgRecH; }
+    else s_rgW = s_rgH = 0;
+    s_rgRecW = s_rgRecH = 0;
+}
 /* кадр w x h из s_colImg (в TRANSFER_SRC_OPTIMAL): блит в общую текстуру + строки яркости в s_rbBuf */
 static bool dx_record(int w, int h) {
     if (!s_dxUse || !s_dxImg || w != s_dxW || h != s_dxH) return false;
@@ -1089,6 +1567,7 @@ static bool dx_record(int w, int h) {
         c.imageExtent = { (uint32_t)w, 1, 1 };
     }
     if (nr) vkCmdCopyImageToBuffer(s_cmd, s_colImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_rbBuf, (uint32_t)nr, rows);
+    rg_record(w, h);                                   /* 17.11.2026 (dev, DC_RING_GPU): копия для кольца записи */
     s_kmPending = 1;
     return true;
 }
@@ -1191,6 +1670,8 @@ static void test_gpu_slow(int extra, uint64_t ser = 0) {
 }
 /* 29.10.2026 (async): отправка s_cmd без ожидания; frame = 1 - кадр A или B: тень UBO - в отображённый блок прямо перед отправкой
  * (поток показа при 120+ - тоже кадр B). Забор ждёт cmdWaitPending (или поток задания показа, dcvk_fence_wait_serial) */
+static int s_subKindDbg = 0;   /* 28.11.2026 (dev, DC_UBO_DIFF): 1 - отправляется кадр A, 2 - кадр между тактами */
+extern "C" uint64_t s_frame_count;   /* debug_server.c */
 static bool cmdSubmitAsync(int frame) {
     vkEndCommandBuffer(s_cmd);
     while (s_fenceWaiters.load() > 0) YieldProcessor();   /* поток задания ещё в ожидании прошлого забора (он уже пришёл) */
@@ -1206,6 +1687,25 @@ static bool cmdSubmitAsync(int frame) {
         si.pNext = &km;
     }
     s_kmPending = 0;
+    /* 28.11.2026 (dev, слот 66 ST60F: на кадре такта пятно лампы на полу ярче, чем на кадрах между тактами): DC_UBO_DIFF=<от>,<до> -
+     * на отправке кадра A и кадра между тактами в этих развёртках - какие поля блока теней и света изменились с прошлой отправки */
+    if (frame) { static int ud = -1, umin = 0; static unsigned long long u0 = 0, u1 = 0; static float prevU[SH_UBO_FLOATS]; static int havePrev = 0;
+        if (ud < 0) { const char* e = getenv("DC_UBO_DIFF"); ud = 0;
+                      if (e && *e) { unsigned long long a = 0, b = 0; int m = 0; if (sscanf(e, "%llu,%llu,%d", &a, &b, &m) >= 2) { u0 = a; u1 = b; ud = 1; umin = m; } } }
+        if (ud) {
+            if (s_frame_count >= u0 && s_frame_count <= u1) {
+                char buf[1400]; int o = 0, nd = 0;
+                for (int i = 0; i < SH_UBO_FLOATS && o < 1300; i++)
+                    if (!havePrev || prevU[i] != s_shUboShadow[i]) {
+                        nd++;
+                        if ((i >= 666 && i < SH_UBO_GL3) || i < umin) continue;   /* матрицы пар и поля до третьего числа - только в счёте */
+                        if (havePrev && o < 1250) o += snprintf(buf + o, sizeof buf - o, " %d:%.4g>%.4g", i, prevU[i], s_shUboShadow[i]);
+                    }
+                buf[o] = 0;
+                std::fprintf(stderr, "ubodiff: f=%llu %c %d fields changed:%s%c", (unsigned long long)s_frame_count, s_subKindDbg == 2 ? 'W' : 'A',
+                             nd, havePrev ? buf : " (first)", 10);
+            }
+            memcpy(prevU, s_shUboShadow, sizeof prevU); havePrev = 1; } }
     if (frame && s_shUboGpu) memcpy(s_shUboGpu, s_shUboShadow, sizeof s_shUboShadow);   /* 29.10.2026 (async), 30.10 (пункт 11): UBO кадра */
     LARGE_INTEGER tq0, tq1; QueryPerformanceCounter(&tq0);
     const VkResult sr = vkQueueSubmit(C->queue, 1, &si, s_fence);
@@ -1740,7 +2240,8 @@ extern "C" int dcvk_async_ok(void) {
     if (st < 0) { const char* e = getenv("DC_VK_STAGES"); st = (e && *e == '1') ? 1 : 0; }
     return s_asyncMode && !st && !ptvk_lost();
 }
-extern "C" void dcvk_async_frame(int on) { s_asyncFrame = (on && s_asyncMode) ? 1 : 0; }   /* ближайший кадр A или B - без ожидания */
+/* 03.11.2026 (DC_MENU_JOB): on = 2 - и кадр через память (кадр меню игры без общей текстуры, main.cpp pj_frame_ok) */
+extern "C" void dcvk_async_frame(int on) { s_asyncFrame = s_asyncMode ? (on == 2 ? 2 : (on ? 1 : 0)) : 0; }   /* ближайший кадр A или B - без ожидания */
 extern "C" int dcvk_pending(void) { return vk_pending(); }                                   /* отправка в полёте */
 extern "C" unsigned long long dcvk_submit_serial(void) { return s_subSerial.load(); }
 extern "C" int dcvk_serial_done(unsigned long long ser) { return s_subDone.load() >= ser; }
@@ -1925,10 +2426,57 @@ static void rp_keep_dep_ro(int msN) {
     else s_layDep = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 }
 
+/* ⭐ 03.11.2026 (камера, ChrisLP / Discord: сфера коллизии камеры гораздо меньше; memory.c dc_cam_thin): глубина растра = K / w,
+ * всё ближе w = K - одна глубина 0.999 и порядок рисования (dc_raster.vert). Камера с малой сферой подходит к стенам ближе 128,
+ * так что K - константа специализации 40 у вершинных шейдеров растра, свечения и мешей и у прохода глубины SSAO (dc_ssao_z*.frag):
+ * 8 у тонкой камеры, DC_DEPTH_K - своё, DC_CAM_THIN=0 - 128, как было. Точность D32 от K не зависит (масштаб). */
+extern "C" int dc_cam_thin(void);
+/* ⭐ 01.12.2026 (слот 87, ST506, игрок: «Надо, чтобы все было как в студии со статикой»): во сколько раз дальше по глубине теста стоит
+ * полигон комнаты, проигравший двойнику в запекании студии (twin_lose; twz_seq ниже, DC_ROOM_DUP_PUSH, 1.002 - как студия S45). */
+static float twz_k(void) {
+    static float k = -1.f;
+    if (k < 0.f) { const char* e = getenv("DC_ROOM_DUP_PUSH"); k = e ? (float)atof(e) : 1.002f; if (k < 1.f) k = 1.f; }
+    return k;
+}
+/* ⭐ 01.12.2026 (слот 87): затенение углов (SSAO) восстанавливает w из глубины теста, и у краёв такого полигона видело ступеньку
+ * 0,2 % к соседке в той же плоскости - тёмная полоса ~8 px у шва (замер на копии 87: отладка SSAO 216-222 против 255; через порт
+ * pi,ssao,0 полосы нет). Метка: dc_raster.vert ставит бит 25 флагов (константа 41), dc_raster.frag aoMaskOut пишет в альфу цели кадра
+ * 254 / 64..126 (бит 2048 params.w), dc_ssao_z*.frag делит w обратно (константа 41). DC_TWZ_AO=0 - как было (полоса). */
+extern "C" int dc_bk_twin_depth_on(void);   /* pt_renderer.c: DC_ROOM_BAKE_TWIN_DEPTH */
+static int twz_ao_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_TWZ_AO");
+        v = (e && *e == '0') ? 0 : (dc_bk_twin_depth_on() && twz_k() > 1.f) ? 1 : 0;
+        fprintf(stderr, "raster: SSAO depth takes back the depth push of a twin that loses (twin_lose, x %.4f), marked in the frame alpha - %s (DC_TWZ_AO)%c",
+                twz_k(), v ? "on" : "off, SSAO sees the step as before", 10);
+    }
+    return v;
+}
+static const VkSpecializationInfo* dcvk_depth_spec(void) {
+    struct DS { float k, twz, cap; };   /* 01.12.2026: + константа 41 - K отступа twin_lose для метки SSAO (0 - нет) */
+    /* 06.12.2026 ночь: + константа 42 - DC_DEPTH_CAP (dc_raster.vert: поправка порядка не выводит глубину за 1, слот 41) */
+    static const DS ds = [] {
+        const char* e = getenv("DC_DEPTH_K");
+        float v = e ? (float)atof(e) : (dc_cam_thin() ? 8.f : 128.f);
+        if (!(v > 0.f)) v = 128.f;
+        fprintf(stderr, "[VKR] depth K = %.1f (DC_DEPTH_K; DC_CAM_THIN=0 - 128)%c", v, 10);
+        const char* ce = getenv("DC_DEPTH_CAP");
+        const float cap = (ce && *ce == '0') ? 0.f : 1.f;
+        fprintf(stderr, "raster: the painter tiebreak never pushes a primitive past depth 1 (z <= w), so flat menus, text "
+                        "and HUD late in a busy frame are not clipped away whole by the video card - %s "
+                        "(DC_DEPTH_CAP=0 - as before)%c", cap > 0.5f ? "on" : "off", 10);
+        return DS{ v, twz_ao_on() ? twz_k() : 0.f, cap }; }();
+    static const VkSpecializationMapEntry me[3] = { { 40, 0, sizeof(float) }, { 41, (uint32_t)sizeof(float), sizeof(float) },
+                                                    { 42, (uint32_t)(2 * sizeof(float)), sizeof(float) } };
+    static const VkSpecializationInfo si = { 3, me, sizeof(DS), &ds };
+    return &si;
+}
+
 /* ---- конвейеры растра: 11 вариантов + фон под проход rp и число выборок ns. Текст — тот же, что был в buildFixed ---- */
 static bool mkRasterPipesImpl(VkRenderPass rp, VkSampleCountFlagBits ns, VkShaderModule vs, VkShaderModule fs,
                               VkShaderModule bvs, VkShaderModule bfs, VkPipeline* pipes, VkPipeline* bgOut,
-                              const VkSpecializationInfo* spec) {
+                              const VkSpecializationInfo* spec, VkShaderModule zfs) {
 
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
@@ -1936,6 +2484,7 @@ static bool mkRasterPipesImpl(VkRenderPass rp, VkSampleCountFlagBits ns, VkShade
     st[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
     st[1].pSpecializationInfo = spec;                  /* 25.10.2026: размер массива и опции (RasterSpec) */
+    st[0].pSpecializationInfo = dcvk_depth_spec();     /* 03.11.2026: K глубины (dc_raster.vert) */
 
     /* 05.10: привязка 1 — второй буфер вершин s_rvBuf (текстура PNG из mods: номер и место в картинке, TEXREP) */
     /* 26.10.2026: привязка 2 - метка куска s_pvBuf (пары кусков) */
@@ -1984,7 +2533,7 @@ static bool mkRasterPipesImpl(VkRenderPass rp, VkSampleCountFlagBits ns, VkShade
     VkPipelineDepthStencilStateCreateInfo  dsA[12];
     VkPipelineColorBlendAttachmentState    baA[12];
     VkPipelineColorBlendStateCreateInfo    cbA[12];
-    VkGraphicsPipelineCreateInfo           gpA[13];
+    VkGraphicsPipelineCreateInfo           gpA[15];
     for (int k = 0; k < 12; k++) {
         /* k == 10 is the wireframe overlay: lines, no depth at all (edges
          * behind other surfaces are exactly what one wants to see), no blend. */
@@ -2082,14 +2631,36 @@ static bool mkRasterPipesImpl(VkRenderPass rp, VkSampleCountFlagBits ns, VkShade
     bgp.pColorBlendState = &bcb; bgp.pDynamicState = &dst;
     bgp.layout = s_plLay; bgp.renderPass = rp; bgp.subpass = 0;
 
-    VkPipeline outA[13] = {};
-    VkResult resA[13];
+    VkPipeline outA[15] = {};
+    VkResult resA[15];
     /* two waves: the driver compiles the shader of k = 0..3 (and the background) and gives the other 8 variants out of
      * what it already compiled (measured with an empty driver cache: k = 4..11 took 0.0 ms one after another; all 13 at
      * once compiled every one of them - three times the work for a processor with few cores) */
     static const int wave1[5] = { 0, 1, 2, 3, 12 }, wave2[8] = { 4, 5, 6, 7, 8, 9, 10, 11 };
     vkp_par(5, [&](int j) { const int i = wave1[j]; resA[i] = vkp_create(&gpA[i], &outA[i], i < 12 ? "raster" : "raster bg"); });
     vkp_par(8, [&](int j) { const int i = wave2[j]; resA[i] = vkp_create(&gpA[i], &outA[i], "raster"); });
+    /* 15.11.2026 (DC_ZFIRST): the two pipelines of the depth-first path come from the description of variant 0 - the vertex
+     * stage, the rasterizer state and the sample count are the same by construction (the depth has to match bit for bit) */
+    VkPipelineShaderStageCreateInfo zst[2] = { st[0], st[1] };
+    VkPipelineDepthStencilStateCreateInfo zdsEq = dsA[0];
+    VkPipelineColorBlendAttachmentState zba = baA[0];
+    VkPipelineColorBlendStateCreateInfo zcb = cbA[0];
+    if (zfs) {
+        zst[1].module = zfs;
+        zba.colorWriteMask = 0; zcb.pAttachments = &zba;
+        gpA[13] = gpA[0]; gpA[13].pStages = zst; gpA[13].pColorBlendState = &zcb;      /* depth only: the same test and write */
+        zdsEq.depthWriteEnable = VK_FALSE; zdsEq.depthCompareOp = VK_COMPARE_OP_EQUAL;
+        gpA[14] = gpA[0]; gpA[14].pDepthStencilState = &zdsEq;                         /* colour where the depth is its own */
+        resA[13] = resA[14] = VK_NOT_READY;
+        vkp_par(2, [&](int j) { const int i = 13 + j; resA[i] = vkp_create(&gpA[i], &outA[i], "raster depth first"); });
+        if (resA[13] != VK_SUCCESS || resA[14] != VK_SUCCESS) {
+            for (int i = 13; i < 15; i++)
+                if (resA[i] == VK_SUCCESS && outA[i]) vkDestroyPipeline(C->device, outA[i], nullptr);
+            outA[13] = outA[14] = VK_NULL_HANDLE;
+            rlog("[VKR] depth-first pipelines FAILED - frames go the usual way\n");
+        }
+    }
+    pipes[RP_ZPRE] = outA[13]; pipes[RP_ZEQ] = outA[14];
     bool ok = true;
     for (int k = 0; k < 12; k++) {
         if (resA[k] != VK_SUCCESS) {
@@ -2104,6 +2675,92 @@ static bool mkRasterPipesImpl(VkRenderPass rp, VkSampleCountFlagBits ns, VkShade
     return ok;                                          /* on a failure the caller destroys what was built */
 }
 
+/* 15.11.2026 (DC_ZFIRST): the fragment stage of the depth pass for this kind of set; no file - no depth-first pipelines */
+static VkShaderModule zfirst_fs(int sshade) {
+    if (!zfirst_mode() || s_rasterSafe >= 2) return VK_NULL_HANDLE;      /* the last safe level: the texel alone, nothing to save */
+    const char* n = s_rasterSafe
+        ? (sshade == 2 ? "shaders\\dc_raster_sl_safe_zpre.frag.spv" : sshade ? "shaders\\dc_raster_ss_safe_zpre.frag.spv"
+                                                                             : "shaders\\dc_raster_safe_zpre.frag.spv")
+        : (sshade == 2 ? "shaders\\dc_raster_sl_zpre.frag.spv" : sshade ? "shaders\\dc_raster_ss_zpre.frag.spv"
+                                                                       : "shaders\\dc_raster_zpre.frag.spv");
+    FILE* f = fopen(n, "rb");
+    if (!f) {
+        static int said = 0;
+        if (!said) { said = 1; std::fprintf(stderr, "raster: depth first - no %s, frames go the usual way%c", n, 10); }
+        return VK_NULL_HANDLE;
+    }
+    fclose(f);
+    return loadSpv(n);
+}
+/* a draw that goes depth first: opaque with the depth write, not an overlay, not a mesh, not a capture cell */
+static inline int zfirst_draw(const Draw& d, int mode) {
+    return d.kind == 0 && !d.wire && d.mesh < 0 && d.scap <= 0 && d.count > 0 && (mode == 1 || d.room);
+}
+/* the mode of this frame (0 - the usual way): the set has both pipelines and the frame has nothing against it */
+static int zfirst_frame(VkPipeline* const P, int off) {
+    const int m = zfirst_mode();
+    if (!m) return 0;
+    static int said = 0;
+    if (!P[RP_ZPRE] || !P[RP_ZEQ]) {
+        if (!(said & 2)) { said |= 2; std::fprintf(stderr, "raster: depth first - this set has no pipelines for it, frames go the usual way%c", 10); }
+        return 0;
+    }
+    if (off) return 0;
+    if (!(said & 1)) { said |= 1;
+        std::fprintf(stderr, "raster: depth first on - %s get their depth before the frame, their colour only where it shows "
+                     "(DC_ZFIRST=%d; 0 - as before)%c", m == 2 ? "the opaque draws of our room" : "all opaque draws", m, 10); }
+    return m;
+}
+/* the scissor of a draw with the game's drawing area, as the frame loops count it; 0 - the draw is all outside */
+static int zfirst_scissor(const Draw& d, int clipEn, int w, int h, int dispX, int dispY, int dispW, int dispH,
+                          const VkRect2D& full, VkRect2D* out) {
+    *out = full;
+    if (!(d.clip && clipEn && !d.wire)) return 1;
+    const float kx = (float)w / (float)dispW, ky = (float)h / (float)dispH;
+    int x0 = (int)floorf((d.cr[0] - (float)dispX) * kx + 0.5f);
+    int x1 = (int)floorf((d.cr[2] - (float)dispX) * kx + 0.5f);
+    int y0 = (int)floorf((d.cr[1] - (float)dispY) * ky + 0.5f);
+    int y1 = (int)floorf((d.cr[3] - (float)dispY) * ky + 0.5f);
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w; if (y1 > h) y1 = h;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    out->offset = { x0, y0 };
+    out->extent = { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) };
+    return 1;
+}
+/* the depth pass: every such draw of the order, with its own scissor and constants; the scissor is left full */
+static int zfirst_pass(VkPipeline* const P, int mode, const std::vector<Draw>& draws, const std::vector<size_t>& order,
+                       float* pc, float pc7, int clipEn, int w, int h, int dispX, int dispY, int dispW, int dispH,
+                       const VkRect2D& full) {
+    int n = 0;
+    VkRect2D cur = full;
+    vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, P[RP_ZPRE]);
+    for (size_t oi = 0; oi < order.size(); oi++) {
+        if (order[oi] >= draws.size()) continue;
+        const Draw& d = draws[order[oi]];
+        if (!zfirst_draw(d, mode)) continue;
+        VkRect2D want;
+        if (!zfirst_scissor(d, clipEn, w, h, dispX, dispY, dispW, dispH, full, &want)) continue;
+        if (want.offset.x != cur.offset.x || want.offset.y != cur.offset.y ||
+            want.extent.width != cur.extent.width || want.extent.height != cur.extent.height) {
+            vkCmdSetScissor(s_cmd, 0, 1, &want); cur = want;
+        }
+        pc[7] = pc7;
+        pc[4] = (float)d.pass;
+        vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+        vkCmdDraw(s_cmd, (uint32_t)d.count, 1, (uint32_t)d.first, 0);
+        n++;
+    }
+    if (cur.offset.x != full.offset.x || cur.offset.y != full.offset.y ||
+        cur.extent.width != full.extent.width || cur.extent.height != full.extent.height)
+        vkCmdSetScissor(s_cmd, 0, 1, &full);
+    { static int dbg = -1; static long k = 0;
+      if (dbg < 0) { const char* e = getenv("DC_ZFIRST_DBG"); dbg = (e && *e == '1') ? 1 : 0; }
+      if (dbg && (k++ % 300) == 0)
+          std::fprintf(stderr, "zfirst: %d of %d draws of the order went depth first%c", n, (int)order.size(), 10); }
+    return n;
+}
+
 static VkPipeline mesh_main_pipe(VkRenderPass rp, VkSampleCountFlagBits ns, VkShaderModule fs,
                                  const VkSpecializationInfo* spec);   /* 06.10.2026, ниже */
 /* sshade: 0 — шейдер на пиксель, 1 — на каждую выборку (dc_raster_ss), 2 — 09.10: свет на пиксель, тексель на выборку (dc_raster_sl);
@@ -2111,28 +2768,39 @@ static VkPipeline mesh_main_pipe(VkRenderPass rp, VkSampleCountFlagBits ns, VkSh
 static bool mkRasterPipes(VkRenderPass rp, VkSampleCountFlagBits ns, int sshade, VkPipeline* pipes, VkPipeline* bgOut, int feat) {
     const RasterSpec rsd = { s_trepCap, (feat & 1) ? VK_TRUE : VK_FALSE, (feat & 2) ? VK_TRUE : VK_FALSE,
                              (sshade == 2 && s_ppMsFast && ns > VK_SAMPLE_COUNT_1_BIT) ? (1 << (int)ns) - 1 : 0,
-                             (feat & 4) ? VK_FALSE : VK_TRUE };
-    const VkSpecializationInfo rsi = { 5, s_rspecMap, sizeof(RasterSpec), &rsd };
+                             (feat & 4) ? VK_FALSE : VK_TRUE, (feat & 8) ? VK_FALSE : VK_TRUE,
+                             shadow_occ1_on() ? VK_TRUE : VK_FALSE, lm_vertex_on() ? VK_TRUE : VK_FALSE,
+                             /* 17.11.2026: край MSAA у шейдера раз на пиксель (RasterSpec msEdge выше) */
+                             (sshade == 0 && (ns == VK_SAMPLE_COUNT_2_BIT || ns == VK_SAMPLE_COUNT_4_BIT || ns == VK_SAMPLE_COUNT_8_BIT)
+                              && ms_edge_uv_on()) ? (int32_t)ns : 0,
+                             mat_hd_on() ? VK_TRUE : VK_FALSE };   /* 08.12.2026: рельеф металла по HD-картинке (DC_MAT_HD) */
+    const VkSpecializationInfo rsi = { 10, s_rspecMap, sizeof(RasterSpec), &rsd };
     VkShaderModule vs  = loadSpv("dc_raster.vert.spv");
     VkShaderModule fs  = loadSpv(raster_fs_name(sshade));   /* 25.10.2026: безопасные шейдеры (s_rasterSafe) */
     VkShaderModule bvs = loadSpv("dc_bg.vert.spv");
     VkShaderModule bfs = loadSpv("dc_bg.frag.spv");
-    for (int k = 0; k < 13; k++) pipes[k] = VK_NULL_HANDLE;
+    for (int k = 0; k < RP_N; k++) pipes[k] = VK_NULL_HANDLE;
     *bgOut = VK_NULL_HANDLE;
     bool ok = vs && fs && bvs && bfs && !(s_rasterSafe >= 2 && ns != VK_SAMPLE_COUNT_1_BIT);   /* уровень 2 - без MSAA */
     if (ok) {
         /* 06.10.2026: меш из mods (нет — прежний путь процессора); 11.10: собирается рядом с набором растра */
         VkPipeline meshp = VK_NULL_HANDLE;
         std::thread mt;
-        if (vkp_threads_on()) mt = std::thread([&meshp, &rsi, rp, ns, fs] { meshp = mesh_main_pipe(rp, ns, fs, &rsi); });
-        ok = mkRasterPipesImpl(rp, ns, vs, fs, bvs, bfs, pipes, bgOut, &rsi);
+        if (vkp_threads_on()) {
+            try { if (dc_thread_test_fail()) throw 1;
+                  mt = std::thread([&meshp, &rsi, rp, ns, fs] { dcpr_thread_name(L"dc_pipeline_build"); meshp = mesh_main_pipe(rp, ns, fs, &rsi); }); }
+            catch (...) { dc_thread_fail("the mesh pipeline"); }   /* 15.11.2026 (E5): соберётся ниже, в этом потоке */
+        }
+        VkShaderModule zfs = zfirst_fs(sshade);        /* 15.11.2026 (DC_ZFIRST) */
+        ok = mkRasterPipesImpl(rp, ns, vs, fs, bvs, bfs, pipes, bgOut, &rsi, zfs);
+        if (zfs) vkDestroyShaderModule(C->device, zfs, nullptr);
         if (mt.joinable()) mt.join();
         else if (ok) meshp = mesh_main_pipe(rp, ns, fs, &rsi);
         if (ok) pipes[12] = meshp;
         else if (meshp) vkDestroyPipeline(C->device, meshp, nullptr);
     }
     if (!ok) {
-        for (int k = 0; k < 13; k++) if (pipes[k]) { vkDestroyPipeline(C->device, pipes[k], nullptr); pipes[k] = VK_NULL_HANDLE; }
+        for (int k = 0; k < RP_N; k++) if (pipes[k]) { vkDestroyPipeline(C->device, pipes[k], nullptr); pipes[k] = VK_NULL_HANDLE; }
         if (*bgOut) { vkDestroyPipeline(C->device, *bgOut, nullptr); *bgOut = VK_NULL_HANDLE; }
     }
     if (vs)  vkDestroyShaderModule(C->device, vs, nullptr);
@@ -2145,7 +2813,7 @@ static bool mkRasterPipes(VkRenderPass rp, VkSampleCountFlagBits ns, int sshade,
 /* ---- MSAA: цели на N выборок, проходы (обычный / с сохранением / продолжение), кадровый буфер, конвейеры ---- */
 static int            s_msN = 1, s_msSS = 0;      /* выборок у собранных объектов (1 — не собраны) и «по выборкам» */
 static VkRenderPass   s_rpMS = VK_NULL_HANDLE, s_rpMSFirst = VK_NULL_HANDLE, s_rpMSResume = VK_NULL_HANDLE;
-static VkPipeline     s_pipesMS[13] = {};
+static VkPipeline     s_pipesMS[RP_N] = {};
 static VkPipeline     s_bgPipeMS = VK_NULL_HANDLE;
 static VkImage        s_msColImg = VK_NULL_HANDLE, s_msDepImg = VK_NULL_HANDLE;
 static VkDeviceMemory s_msColMem = VK_NULL_HANDLE, s_msDepMem = VK_NULL_HANDLE;
@@ -2173,7 +2841,7 @@ static VkRenderPass rp_keep_main(VkRenderPass rp, int msN) {
     return k ? k : rp;
 }
 static void msaaFree(void) {
-    for (int k = 0; k < 13; k++) if (s_pipesMS[k]) { vkDestroyPipeline(C->device, s_pipesMS[k], nullptr); s_pipesMS[k] = VK_NULL_HANDLE; }
+    for (int k = 0; k < RP_N; k++) if (s_pipesMS[k]) { vkDestroyPipeline(C->device, s_pipesMS[k], nullptr); s_pipesMS[k] = VK_NULL_HANDLE; }
     if (s_bgPipeMS) { vkDestroyPipeline(C->device, s_bgPipeMS, nullptr); s_bgPipeMS = VK_NULL_HANDLE; }
     if (s_fbMS) { vkDestroyFramebuffer(C->device, s_fbMS, nullptr); s_fbMS = VK_NULL_HANDLE; }
     pp_freeImage(&s_msColImg, &s_msColMem, &s_msColView);
@@ -2191,8 +2859,9 @@ static void msaaFree(void) {
 /* 11.10.2026: images and framebuffer of the MSAA pass for the current target size (s_rpMS must exist).
  * 24.10.2026: W x H - by the frames with 3D (msaaEnsure), not the whole target (resolve into s_colImg - it is bigger or the same) */
 static bool msaaTargets(VkSampleCountFlagBits ns, int W, int H) {
-    bool ok = pp_mkImage(VK_FORMAT_R8G8B8A8_UNORM, ns, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                         W, H, &s_msColImg, &s_msColMem, &s_msColView);
+    /* 01.12.2026: + SAMPLED при метке twin_lose - проход 1 SSAO читает альфу выборки 0 (s_zPipeT) */
+    bool ok = pp_mkImage(VK_FORMAT_R8G8B8A8_UNORM, ns, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (twz_ao_on() ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
+                         VK_IMAGE_ASPECT_COLOR_BIT, W, H, &s_msColImg, &s_msColMem, &s_msColView);
     ok = ok && pp_mkImage(VK_FORMAT_D32_SFLOAT, ns, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                           VK_IMAGE_ASPECT_DEPTH_BIT, W, H, &s_msDepImg, &s_msDepMem, &s_msDepView);
     if (ok) {
@@ -2268,8 +2937,8 @@ static bool msaaBuild(int n, int ss, int W, int H) {
     a[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     if (scap_resume_sync_on()) a[2].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;   /* 29.10: барьер в scap_switch */
     ok = ok && vkCreateRenderPass(C->device, &rci, nullptr, &s_rpMSResume) == VK_SUCCESS;
-    ok = ok && pp_mkImage(VK_FORMAT_R8G8B8A8_UNORM, ns, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                          W, H, &s_msColImg, &s_msColMem, &s_msColView);
+    ok = ok && pp_mkImage(VK_FORMAT_R8G8B8A8_UNORM, ns, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (twz_ao_on() ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
+                          VK_IMAGE_ASPECT_COLOR_BIT, W, H, &s_msColImg, &s_msColMem, &s_msColView);   /* 01.12.2026: SAMPLED - s_zPipeT */
     ok = ok && pp_mkImage(VK_FORMAT_D32_SFLOAT, ns, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                           VK_IMAGE_ASPECT_DEPTH_BIT, W, H, &s_msDepImg, &s_msDepMem, &s_msDepView);
     if (ok) {
@@ -2334,9 +3003,9 @@ static void msaaPrewarm(int n, int ss, int feat) {   /* feat - 25.10.2026: оп�
     VkRenderPass rp = VK_NULL_HANDLE;
     LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
     if (vkCreateRenderPass(C->device, &rci, nullptr, &rp) == VK_SUCCESS) {
-        VkPipeline p[13] = {}, bg = VK_NULL_HANDLE;
+        VkPipeline p[RP_N] = {}, bg = VK_NULL_HANDLE;
         if (mkRasterPipes(rp, ns, ss, p, &bg, feat)) {
-            for (int k = 0; k < 13; k++) if (p[k]) vkDestroyPipeline(C->device, p[k], nullptr);
+            for (int k = 0; k < RP_N; k++) if (p[k]) vkDestroyPipeline(C->device, p[k], nullptr);
             if (bg) vkDestroyPipeline(C->device, bg, nullptr);
         }
         vkDestroyRenderPass(C->device, rp, nullptr);
@@ -2354,9 +3023,9 @@ static std::atomic<int> s_featPrep{ 0 };             /* 0 нет, 1 строит
 static int s_featPrepMask = -1, s_featBad = -1;
 static void feat_prewarm(int feat, int n, int ss) {
     LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
-    VkPipeline p[13] = {}, bg = VK_NULL_HANDLE;
+    VkPipeline p[RP_N] = {}, bg = VK_NULL_HANDLE;
     if (mkRasterPipes(s_rp, VK_SAMPLE_COUNT_1_BIT, 0, p, &bg, feat)) {
-        for (int k = 0; k < 13; k++) if (p[k]) vkDestroyPipeline(C->device, p[k], nullptr);
+        for (int k = 0; k < RP_N; k++) if (p[k]) vkDestroyPipeline(C->device, p[k], nullptr);
         if (bg) vkDestroyPipeline(C->device, bg, nullptr);
     }
     if (n > 1) msaaPrewarm(n, ss, feat);
@@ -2374,7 +3043,7 @@ static void feat_prewarm(int feat, int n, int ss) {
  * при его отправке (cmdSubmitAsync) - выбор набора и вспышка в блоке одного кадра. Кадры со вспышкой - обычным набором (s_pipes).
  * Набор строится в фоне, когда опции устоялись, и сразу идёт в дело; пока его нет - обычный. Только 1x: в низком пресете MSAA
  * нет. Сброс - при смене опций (raster_feat_sync, после простоя GPU). DC_RASTER_NOFLASH=0 - как было (один набор). */
-static VkPipeline       s_pipesNF[13] = {};
+static VkPipeline       s_pipesNF[RP_N] = {};
 static std::mutex       s_nfMx;
 static std::atomic<int> s_nfReady{ 0 };              /* 1 - s_pipesNF собран под опции s_nfFeat */
 static int s_nfFeat = -1, s_nfBusy = 0, s_nfBad = -1;
@@ -2384,11 +3053,31 @@ static int nf_want(void) {
     if (on < 0) { const char* e = getenv("DC_RASTER_NOFLASH"); on = (e && *e == '0') ? 0 : 1; }
     return on;
 }
+/* ⭐ 15.11.2026 - ЛЁГКИЙ ПИКСЕЛЬ (игрок о слабых ПК: «пиксель дороже. Так сделаем, чтобы было, как в старой игре, 1-2 чтения»).
+ * Чтений текстуры у пикселя и так одно-два (тексель и палитра) - дорог был не разбор текстуры, а то, что шейдер носит с собой:
+ * замер 15.11 (RTX 4080 на полной частоте, 1200p, всё выключено) - основной проход 0.189 мс, шейдер «только тексель»
+ * (dc_raster_min) 0.155. Без теней и материалов в шейдере оставались свет вспышки выстрела и свой свет комнаты (relight):
+ * ветки не идут, но держат входы и регистры. Набор s_pipesNF теперь собран и без них (dc_raster.frag DC_F_LIGHTS = false) и
+ * идёт в кадрах, где нет ни вспышки (s_flOn), ни карты relight в блоке света этого кадра (raster_frame_relit); кадр со вспышкой
+ * или со своим светом комнаты - обычным набором. Картинка та же бит в бит. DC_RASTER_LEAN=0 - набор только без рельефа вспышки,
+ * как было. */
+static int nf_lean_bit(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DC_RASTER_LEAN"); on = (e && *e == '0') ? 0 : 1; }
+    return on ? 8 : 0;
+}
+/* в блоке света кадра, который сейчас пишется, - свой свет комнаты (relight: lmc.x > 0.5 и lmb.y != 0, dc_raster.frag) */
+static int raster_frame_relit(void) {
+    if (!s_shUboMap || !(s_shUboMap[SH_UBO_LM] > 0.5f)) return 0;
+    uint32_t y = 0;
+    memcpy(&y, s_shUboMap + SH_UBO_LM + 5, sizeof y);
+    return y != 0u;
+}
 /* фоновый поток: набор под опции feat без рельефа вспышки */
 static void nf_build(int feat, unsigned gen) {
     LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
-    VkPipeline p[13] = {}, bg = VK_NULL_HANDLE;
-    const bool ok = mkRasterPipes(s_rp, VK_SAMPLE_COUNT_1_BIT, 0, p, &bg, feat | 4);
+    VkPipeline p[RP_N] = {}, bg = VK_NULL_HANDLE;
+    const bool ok = mkRasterPipes(s_rp, VK_SAMPLE_COUNT_1_BIT, 0, p, &bg, feat | 4 | nf_lean_bit());
     if (bg) vkDestroyPipeline(C->device, bg, nullptr);        /* фон - общий s_bgPipe */
     QueryPerformanceCounter(&t1);
     bool used = false, stale = false;
@@ -2398,18 +3087,20 @@ static void nf_build(int feat, unsigned gen) {
         if (!stale) {
             s_nfBusy = 0;
             if (ok) {
-                for (int k = 0; k < 13; k++) s_pipesNF[k] = p[k];
+                for (int k = 0; k < RP_N; k++) s_pipesNF[k] = p[k];
                 s_nfFeat = feat;
                 s_nfReady.store(1, std::memory_order_release);
                 used = true;
             } else s_nfBad = feat;
         }
     }
-    if (!used) for (int k = 0; k < 13; k++) if (p[k]) vkDestroyPipeline(C->device, p[k], nullptr);
+    if (!used) for (int k = 0; k < RP_N; k++) if (p[k]) vkDestroyPipeline(C->device, p[k], nullptr);
     if (stale) return;
-    if (ok) std::fprintf(stderr, "raster: pipelines without the flash relief (frames without a flash, shadows %s, materials off) built "
-                         "in the background in %.0f ms (DC_RASTER_NOFLASH=1)%c", (feat & 1) ? "on" : "off",
-                         (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart, 10);
+    if (ok) std::fprintf(stderr, "raster: pipelines without the flash relief%s (frames without a flash, shadows %s, materials off) built "
+                         "in the background in %.0f ms (DC_RASTER_NOFLASH=1%s)%c",
+                         nf_lean_bit() ? " and without the flash and room light code" : "", (feat & 1) ? "on" : "off",
+                         (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart,
+                         nf_lean_bit() ? ", DC_RASTER_LEAN=1" : "", 10);
     else std::fprintf(stderr, "raster: pipelines without the flash relief failed to build - frames use the usual ones%c", 10);
 }
 /* при смене опций, GPU простаивает (raster_feat_sync): набор под прежние опции - в сторону */
@@ -2418,7 +3109,7 @@ static void nf_drop(void) {
     s_nfGen++; s_nfBusy = 0;
     if (!s_nfReady.load(std::memory_order_relaxed)) return;
     s_nfReady.store(0, std::memory_order_relaxed);
-    for (int k = 0; k < 13; k++) if (s_pipesNF[k]) { vkDestroyPipeline(C->device, s_pipesNF[k], nullptr); s_pipesNF[k] = VK_NULL_HANDLE; }
+    for (int k = 0; k < RP_N; k++) if (s_pipesNF[k]) { vkDestroyPipeline(C->device, s_pipesNF[k], nullptr); s_pipesNF[k] = VK_NULL_HANDLE; }
     s_nfFeat = -1;
 }
 /* перед кадром, после raster_feat_sync: опции устоялись, Materials off, набора нет - строить в фоне */
@@ -2432,13 +3123,18 @@ static void raster_nf_sync(void) {
     if (s_nfBusy || s_nfBad == feat) return;
     s_nfBusy = 1;
     const unsigned gen = s_nfGen;
-    std::thread([feat, gen] { nf_build(feat, gen); }).detach();
+    try { if (dc_thread_test_fail()) throw 1;
+          std::thread([feat, gen] { dcpr_thread_name(L"dc_pipeline_build"); nf_build(feat, gen); }).detach(); }
+    catch (...) {                                    /* 15.11.2026 (E5): нет потока - кадры идут обычным набором */
+        dc_thread_fail("the pipelines without the flash relief");
+        s_nfBusy = 0; s_nfBad = feat;
+    }
 }
 /* набор 1x для записи кадра: без вспышки - без её рельефа, если готов (строки журнала - по разу на переход в каждую сторону) */
 static VkPipeline* raster_pipes_1x(void) {
     if (!s_nfReady.load(std::memory_order_acquire) || s_nfFeat != s_featPipes) return s_pipes;
     static int said = 0;                              /* под замком растра, как и весь кадр */
-    if (!s_flOn) {
+    if (!s_flOn && !(nf_lean_bit() && raster_frame_relit())) {   /* 15.11.2026: и без своего света комнаты в этом кадре */
         if (!(said & 1)) { said |= 1; std::fprintf(stderr, "raster: frames without a flash - pipelines without its relief%c", 10); }
         return s_pipesNF;
     }
@@ -2456,19 +3152,24 @@ static void raster_feat_sync(void) {
         else if (st != 1) {
             s_featPrep = 1;
             const int n = s_msN, ss = s_msSS;
-            std::thread([want, n, ss] { feat_prewarm(want, n, ss); }).detach();
+            try { if (dc_thread_test_fail()) throw 1;
+                  std::thread([want, n, ss] { dcpr_thread_name(L"dc_shader_prewarm"); feat_prewarm(want, n, ss); }).detach(); }
+            catch (...) {                            /* 15.11.2026 (E5): нет потока - как без кэша: набор соберёт этот кадр */
+                dc_thread_fail("the shaders of the new options");
+                s_featGoal = want; s_featPrep = 0;
+            }
         }
     }
     if (s_featPipes == s_featGoal) return;
     vkDeviceWaitIdle(C->device);
     LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
-    VkPipeline np[13] = {}, nbg = VK_NULL_HANDLE;
+    VkPipeline np[RP_N] = {}, nbg = VK_NULL_HANDLE;
     if (!mkRasterPipes(s_rp, VK_SAMPLE_COUNT_1_BIT, 0, np, &nbg, s_featGoal)) {
         std::fprintf(stderr, "raster: pipelines for the new options failed to build - the previous ones stay%c", 10);
         s_featBad = s_featGoal; s_featGoal = s_featPipes;
         return;
     }
-    for (int k = 0; k < 13; k++) { if (s_pipes[k]) vkDestroyPipeline(C->device, s_pipes[k], nullptr); s_pipes[k] = np[k]; }
+    for (int k = 0; k < RP_N; k++) { if (s_pipes[k]) vkDestroyPipeline(C->device, s_pipes[k], nullptr); s_pipes[k] = np[k]; }
     if (s_bgPipe) vkDestroyPipeline(C->device, s_bgPipe, nullptr);
     s_bgPipe = nbg;
     s_featPipes = s_featGoal;
@@ -2496,7 +3197,12 @@ static int msaaEnsure(int fw, int fh, int has3d) {
       if (pw < 0) { const char* e = getenv("DC_MSAA_PREWARM"); pw = (e && *e == '0') ? 0 : 1; }
       if (pw && s_pcache && s_msN <= 1) {
           if (s_msPrewarm.load() == 0) { s_msPrewarm = 1; const int feat = raster_feat_goal();
-                                         std::thread([want, ss, feat] { msaaPrewarm(want, ss, feat); }).detach(); }
+                                         try { if (dc_thread_test_fail()) throw 1;
+                                               std::thread([want, ss, feat] { dcpr_thread_name(L"dc_shader_prewarm"); msaaPrewarm(want, ss, feat); }).detach(); }
+                                         catch (...) {   /* 15.11.2026 (E5): нет потока - набор MSAA соберёт этот кадр */
+                                             dc_thread_fail("the MSAA shader set");
+                                             s_msPrewarm = 2;
+                                         } }
           if (s_msPrewarm.load() == 1) return 1;
       } }
     static int fit = -1;
@@ -2567,6 +3273,16 @@ static VkImageView           s_mView = VK_NULL_HANDLE;
 static VkDescriptorSet       s_pdset2 = VK_NULL_HANDLE;           /* проход 3: 1 маска, 2 затенение, 3 глубина */
 static VkPipeline            s_zPipe2[2] = {};
 static VkPipeline            s_compPipe2 = VK_NULL_HANDLE, s_compDbgPipe2 = VK_NULL_HANDLE;
+/* ⭐ 01.12.2026 (слот 87, второй заход): с MSAA проход 1 берёт глубину выборки 0, а метку twin_lose (twz_ao_on) читал из сведённого
+ * кадра - среднего выборок. У краёв такого полигона среднее 254 и 255 ставило метку не той точке: пунктир затенения вдоль краёв
+ * (копия 87, MSAA 4x: точки через ~30 px). Вариант прохода 1 dc_ssao_zt_ms / dc_ssao_z2t_ms (-DDC_MS -DDC_TWZ) читает альфу
+ * выборки 0 самой цели MSAA (binding 2 своего набора s_pdsetT: 0 - глубина MSAA, 1 - кадр, 2 - цвет MSAA). Цель MSAA для этого
+ * собирается с SAMPLED (только при twz_ao_on), на время прохода 1 - в SHADER_READ_ONLY и сразу обратно. Без метки - как было. */
+static VkPipeline            s_zPipeT = VK_NULL_HANDLE, s_zPipe2T = VK_NULL_HANDLE;
+static VkDescriptorSet       s_pdsetT = VK_NULL_HANDLE;
+static int                   s_zTok = 0;                          /* 1 - вариант собран */
+static VkImageView           s_ptDep = VK_NULL_HANDLE, s_ptCol = VK_NULL_HANDLE, s_ptMsCol = VK_NULL_HANDLE;   /* что в s_pdsetT */
+static unsigned              s_ptDepGen = 0, s_ptColGen = 0;
 /* ⭐ 30.10.2026 (игрок: «сделай SSAO в низком пресете дешевле»; замер низкого пресета: SSAO - около 0.30 из 0.82 мс видеокарты
  * на картинку): затенение в ЧЕТВЕРТЬ разрешения - точек в 4 раза меньше (dc_ssao_q.frag), размытие на самой сетке отдельным
  * проходом во вторую цель s_ao2Img (dc_ssao_qblur.frag), кадр берёт 2x2 ближайших клетки с весами (dc_ssao_comp2_q.frag).
@@ -2608,6 +3324,7 @@ static bool pp_mkPipeN(VkShaderModule vsm, const char* fsPath, int multiply, VkR
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vsm; st[0].pName = "main";
     st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fsm; st[1].pName = "main";
+    st[1].pSpecializationInfo = dcvk_depth_spec();     /* 03.11.2026: K глубины у прохода глубины SSAO (dc_ssao_z*.frag); прочим - без дела */
     VkPipelineVertexInputStateCreateInfo vin{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2701,9 +3418,9 @@ static int postObjects(void) {
         VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         plci.setLayoutCount = 1; plci.pSetLayouts = &s_pdsl; plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pr;
         if (vkCreatePipelineLayout(C->device, &plci, nullptr, &s_pplLay) != VK_SUCCESS) return 0;
-        VkDescriptorPoolSize psz{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12 };    /* 29.10: + s_pdset2; 30.10: + s_pdset3 */
+        VkDescriptorPoolSize psz{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 };    /* 29.10: + s_pdset2; 30.10: + s_pdset3; 01.12: + s_pdsetT */
         VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dpci.maxSets = 3; dpci.poolSizeCount = 1; dpci.pPoolSizes = &psz;
+        dpci.maxSets = 4; dpci.poolSizeCount = 1; dpci.pPoolSizes = &psz;
         if (vkCreateDescriptorPool(C->device, &dpci, nullptr, &s_pdpool) != VK_SUCCESS) return 0;
         VkDescriptorSetAllocateInfo dsa{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
         dsa.descriptorPool = s_pdpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &s_pdsl;
@@ -2757,6 +3474,15 @@ static int postObjects(void) {
                     if (!s_aoQok) std::fprintf(stderr, "post: SSAO at quarter resolution not built - half resolution only%c", 10);
                 }
             }
+        }
+        if (ok && twz_ao_on()) {   /* ⭐ 01.12.2026: проход 1 с MSAA - метка twin_lose из выборки 0 цели MSAA (s_zPipeT) */
+            VkDescriptorSetAllocateInfo dsaT{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+            dsaT.descriptorPool = s_pdpool; dsaT.descriptorSetCount = 1; dsaT.pSetLayouts = &s_pdsl;
+            s_zTok = (vkAllocateDescriptorSets(C->device, &dsaT, &s_pdsetT) == VK_SUCCESS
+                      && (s_zsplit ? pp_mkPipeN(pvs, "shaders\\dc_ssao_z2t_ms.frag.spv", 0, s_rpZ2, 2, &s_zPipe2T)
+                                   : pp_mkPipe(pvs, "shaders\\dc_ssao_zt_ms.frag.spv", 0, s_rpZ, &s_zPipeT))) ? 1 : 0;
+            std::fprintf(stderr, "post: SSAO depth with MSAA takes the twin_lose mark from sample 0 of the MSAA color, the depth's own sample - %s%c",
+                         s_zTok ? "ready" : "NOT built, the mark comes from the resolved frame (dots along such edges)", 10);
         }
         vkDestroyShaderModule(C->device, pvs, nullptr);
         if (!ok) { std::fprintf(stderr, "post: SSAO pipelines failed to build - no SSAO%c", 10); return 0; }
@@ -2872,6 +3598,43 @@ static int postEnsure(void) {
     }
     return 1;
 }
+/* ⭐ 01.12.2026 (слот 87, второй заход): проход 1 этого кадра - вариант с меткой twin_lose из выборки 0 цели MSAA (s_zPipeT)?
+ * 1 - да, набор s_pdsetT готов (0 - глубина MSAA, 1 - кадр, 2 - цвет MSAA). Цель MSAA в этот момент - после прохода кадра с
+ * сохранением (s_rpMSFirst / продолжение: STORE, COLOR_ATTACHMENT_OPTIMAL). */
+static int pp_twz_ms(int msN, VkImageView depView) {
+    if (msN <= 1 || !s_zTok || !s_msColImg || !s_msColView) return 0;
+    if (s_ptDep != depView || s_ptDepGen != s_msDepGen || s_ptCol != s_colView || s_ptColGen != s_colGen || s_ptMsCol != s_msColView) {
+        VkDescriptorImageInfo ii[3] = { { s_pSamp, depView,     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
+                                        { s_pSamp, s_colView,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                        { s_pSamp, s_msColView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+        VkWriteDescriptorSet wd[3]{};
+        for (int i = 0; i < 3; i++) {
+            wd[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wd[i].dstSet = s_pdsetT; wd[i].dstBinding = (uint32_t)i;
+            wd[i].descriptorCount = 1; wd[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wd[i].pImageInfo = &ii[i];
+        }
+        vkUpdateDescriptorSets(C->device, 3, wd, 0, nullptr);
+        s_ptDep = depView; s_ptDepGen = s_msDepGen; s_ptCol = s_colView; s_ptColGen = s_colGen; s_ptMsCol = s_msColView;
+    }
+    return 1;
+}
+/* цель MSAA: 1 - в SHADER_READ_ONLY на проход 1, 0 - обратно в COLOR_ATTACHMENT (раскладка, которую ждут проходы кадра) */
+static void pp_twz_ms_layout(int toRead) {
+    VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = s_msColImg; b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    if (toRead) {
+        b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &b);
+    } else {
+        b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &b);
+    }
+}
 /* после прохода кадра: s_colImg в TRANSFER_SRC, глубина в DEPTH_STENCIL_ATTACHMENT (проход с сохранением глубины) */
 static void pp_run(int w, int h, int msN, const float* view, const float* wp) {
     const VkImage     depImg  = (msN > 1) ? s_msDepImg  : s_depImg;
@@ -2919,8 +3682,11 @@ static void pp_run(int w, int h, int msN, const float* view, const float* wp) {
     };
     const int zi = (msN > 1) ? 1 : 0;                              /* 1: линейная глубина + маска (29.10: s_zsplit - две цели) */
     rp_keep_dep_ro(msN);   /* 30.10.2026: глубина кадра - в READ_ONLY (барьер выше); s_zImg, s_aoImg - с прошлого раза */
+    const int tz = pp_twz_ms(msN, depView);                        /* ⭐ 01.12.2026: метка twin_lose из выборки 0 цели MSAA */
+    if (tz) pp_twz_ms_layout(1);
     pass(s_zsplit ? rp_keep_pick(s_rpZ2, s_rpZ2k, s_zUsed) : rp_keep_pick(s_rpZ, s_rpZk, s_zUsed), s_fbZ, w, h,
-         s_zsplit ? s_zPipe2[zi] : s_zPipe[zi], s_pdset);
+         tz ? (s_zsplit ? s_zPipe2T : s_zPipeT) : (s_zsplit ? s_zPipe2[zi] : s_zPipe[zi]), tz ? s_pdsetT : s_pdset);
+    if (tz) pp_twz_ms_layout(0);
     s_zUsed = rp_keep_on();
     pp_ts(10);                                                     /* 09.10 (2): DC_VK_STAGES */
     pass(rp_keep_pick(s_rpAO, s_rpAOk, s_aoUsed), s_fbAO, hw, hh, q ? s_aoPipeQ : s_aoPipe, s_pdset); s_aoUsed = rp_keep_on();   /* 2: затенение, половинная сетка (или четверть) */
@@ -2974,14 +3740,18 @@ static void pp_zonly(int w, int h, int msN, const float* view, const float* wp) 
     const VkRect2D sc{ { 0, 0 }, { (uint32_t)w, (uint32_t)h } };
     VkRenderPassBeginInfo rb{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
     rp_keep_dep_ro(msN);   /* 30.10.2026: глубина кадра - в READ_ONLY (барьер выше) */
+    const int tz = pp_twz_ms(msN, depView);                        /* ⭐ 01.12.2026: метка twin_lose из выборки 0 цели MSAA */
+    if (tz) pp_twz_ms_layout(1);
     rb.renderPass = s_zsplit ? rp_keep_pick(s_rpZ2, s_rpZ2k, s_zUsed) : rp_keep_pick(s_rpZ, s_rpZk, s_zUsed); s_zUsed = rp_keep_on(); rb.framebuffer = s_fbZ; rb.renderArea = sc;   /* 29.10: s_zsplit */
     vkCmdBeginRenderPass(s_cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdSetViewport(s_cmd, 0, 1, &vpt); vkCmdSetScissor(s_cmd, 0, 1, &sc);
-    vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_zsplit ? s_zPipe2[(msN > 1) ? 1 : 0] : s_zPipe[(msN > 1) ? 1 : 0]);
-    vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pplLay, 0, 1, &s_pdset, 0, nullptr);
+    vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      tz ? (s_zsplit ? s_zPipe2T : s_zPipeT) : (s_zsplit ? s_zPipe2[(msN > 1) ? 1 : 0] : s_zPipe[(msN > 1) ? 1 : 0]));
+    vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pplLay, 0, 1, tz ? &s_pdsetT : &s_pdset, 0, nullptr);
     vkCmdPushConstants(s_cmd, s_pplLay, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pcs, pcs);
     vkCmdDraw(s_cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(s_cmd);
+    if (tz) pp_twz_ms_layout(0);
     VkImageMemoryBarrier c{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
     c.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; c.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     c.srcAccessMask = VK_ACCESS_SHADER_READ_BIT; c.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
@@ -3243,7 +4013,31 @@ extern "C" void dcvk_refl_plane(const float* n, float d, int ok) {
     s_rfPlaneOk = (ok && n) ? 1 : 0;
     if (s_rfPlaneOk) { s_rfPlane[0] = n[0]; s_rfPlane[1] = n[1]; s_rfPlane[2] = n[2]; s_rfPlane[3] = d; }
 }
+/* 04.11.2026 (слот 23): до скольких единиц над плоскостью проход отражения отбрасывает пол (блок теней 460, dc_raster.frag
+ * sh.rfx.x; 3 - как было всегда). pt_renderer.c dc_refl_frame: в сцене плоскость - по ступне персонажа, там шире */
+static float                 s_rfCull = 3.f;
+extern "C" void dcvk_refl_cull(float c) { s_rfCull = c > 0.f ? c : 3.f; }
 extern "C" void dcvk_fx_stats(int* glow, int* refl, int* ok) { *glow = s_fxGlowFrame; *refl = s_fxReflFrame; *ok = s_fxOk; }
+/* 08.12.2026 (игрок: «reflections остаются типа старые отражения и их разрешение типа по старым картинкам. А можно как-то автоматом
+ * конвертить заодно и reflections?»): проходы отражения пола и свечения рисовали стены, вещи и персонажей старыми картинками игры
+ * (dc_fx.vert ставил -1, второго буфера вершин у прохода не было). Теперь у прохода привязка 2 - s_rvBuf (у кадра между тактами - его
+ * копия, как у основного прохода), и dc_fx.vert берёт ту же HD-картинку паков, что видна в кадре (константа 43). DC_FX_HD=0 - как было */
+static int fx_hd_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_FX_HD"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "fx: floor reflections and glow take the HD pictures of texture packs, as the frame does - %s (DC_FX_HD)%c",
+                     v ? "on" : "off, the game's own pictures as before", 10);
+    }
+    return v;
+}
+static const VkSpecializationInfo* fx_vert_spec(void) {
+    struct FS { float k, hd; };
+    static const FS fs = { *(const float*)dcvk_depth_spec()->pData, fx_hd_on() ? 1.f : 0.f };   /* K - тот же, что у растра */
+    static const VkSpecializationMapEntry me[2] = { { 40, 0, sizeof(float) }, { 43, (uint32_t)sizeof(float), sizeof(float) } };
+    static const VkSpecializationInfo si = { 2, me, sizeof(FS), &fs };
+    return &si;
+}
 
 static bool fx_mkGeomPipe(VkShaderModule vs, VkShaderModule fs, int additive, VkPipeline* out) {
     VkPipelineShaderStageCreateInfo st[2]{};
@@ -3252,20 +4046,24 @@ static bool fx_mkGeomPipe(VkShaderModule vs, VkShaderModule fs, int additive, Vk
     st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
     st[1].pSpecializationInfo = &s_repSpec;
+    st[0].pSpecializationInfo = fx_vert_spec();        /* 03.11.2026: K глубины (dc_fx.vert); 08.12.2026: и HD-картинки паков */
     /* 26.10.2026: привязка 1 - метка куска s_pvBuf (пары кусков, dc_fx.vert) */
-    VkVertexInputBindingDescription vb[2]{ { 0, VERT_FLOATS * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX },
-                                           { 1, sizeof(uint32_t), VK_VERTEX_INPUT_RATE_VERTEX } };
-    VkVertexInputAttributeDescription va[6]{
+    /* 08.12.2026: привязка 2 - второй буфер вершин s_rvBuf (HD-картинка паков, location 5 - как у основного прохода) */
+    VkVertexInputBindingDescription vb[3]{ { 0, VERT_FLOATS * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX },
+                                           { 1, sizeof(uint32_t), VK_VERTEX_INPUT_RATE_VERTEX },
+                                           { 2, 4 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX } };
+    VkVertexInputAttributeDescription va[7]{
         { 0, 0, VK_FORMAT_R32G32_SFLOAT,       0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       8 },
         { 2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16 },
         { 3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32 },
         { 4, 0, VK_FORMAT_R32_SFLOAT,          48 },
+        { 5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 6, 1, VK_FORMAT_R32_UINT,            0 },
     };
     VkPipelineVertexInputStateCreateInfo vin{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    vin.vertexBindingDescriptionCount = 2; vin.pVertexBindingDescriptions = vb;
-    vin.vertexAttributeDescriptionCount = 6; vin.pVertexAttributeDescriptions = va;
+    vin.vertexBindingDescriptionCount = 3; vin.pVertexBindingDescriptions = vb;
+    vin.vertexAttributeDescriptionCount = 7; vin.pVertexAttributeDescriptions = va;
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
@@ -3517,13 +4315,33 @@ static void fx_init_layouts(void) {
                              0, 0, nullptr, 0, nullptr, 1, &d);
     }
 }
+/* ⭐ 02.11.2026 - ФИЛЬТР ТЕКСТУР ИЗ МЕНЮ (игрок: «добавь еще сглаживание линейное, то есть, ну, чтобы не пиксельно было, а
+ * мыльно»): пункт GRAPHICS «Texture Filtering» (main.cpp opt_gfx_texfilter_*) - Off / Bilinear: билинейно после палитры, как
+ * у DuckStation (dc_raster.frag, ветка tex_filter). Только 3D: плоские полигоны (меню, текст, HUD; бит 24 из dc_raster.vert)
+ * - точками. Начало - DC_TEX_FILTER (1 - вкл), потом пункт меню из dc_user.cfg. DC_TEX_FILTER_2D=1 - и плоские, как до 02.11. */
+/* 05.11.2026 (игрок: «texture filtering несколько видов... сделай понятнее»): режим 0 Nearest Neighbor, 1 Bilinear, 2 Sharp
+ * Bilinear - бит 1024 params.w: квадратные тексели, переход между соседними - в один пиксель экрана (dc_raster.frag P_TEXSHARP);
+ * вдали, где тексель меньше пикселя, - как Bilinear. DC_TEX_FILTER=2 - с него. DC_TEX_FILTER_SHARP=0 - Sharp как Bilinear. */
+static int s_texFilt = -1, s_texFilt2d = 0, s_texSharp = 1;
+static int tex_filt_now(void) {
+    if (s_texFilt < 0) { const char* e = getenv("DC_TEX_FILTER"); s_texFilt = (e && (*e == '1' || *e == '2')) ? *e - '0' : 0;
+                         e = getenv("DC_TEX_FILTER_2D"); s_texFilt2d = (e && *e == '1') ? 1 : 0;
+                         e = getenv("DC_TEX_FILTER_SHARP"); s_texSharp = (e && *e == '0') ? 0 : 1; }
+    return s_texFilt;
+}
+static float tex_filt_bits(void) {
+    const int m = tex_filt_now();
+    return m ? (float)(2 + 512 * s_texFilt2d + ((m == 2 && s_texSharp) ? 1024 : 0)) : 0.f;
+}
+extern "C" int  dcvk_tex_filter(void)       { return tex_filt_now(); }
+extern "C" void dcvk_tex_filter_set(int m)  { tex_filt_now(); s_texFilt = (m == 1 || m == 2) ? m : 0; }
+extern "C" int dc_refl_behind_on(void);   /* 24.11.2026: pt_renderer.c - хвост отражения (куски за ближней плоскостью обхода) */
 /* флаги растра (истинный цвет, фильтр, округление UV) — те же, что у основного прохода */
 static float fx_pc7(void) {
-    static int tc = -1, tf = -1, us = -1;
+    static int tc = -1, us = -1;
     if (tc < 0) { const char* e = getenv("DC_TRUE_COLOR"); tc = (e && *e == '0') ? 0 : 1;
-                  e = getenv("DC_TEX_FILTER"); tf = (e && *e == '1') ? 1 : 0;
                   e = getenv("DC_UV_SNAP"); us = (e && *e == '0') ? 0 : 1; }
-    return (float)(tc + 2 * tf + 64 * us);
+    return (float)(tc + 64 * us) + tex_filt_bits();
 }
 /* проход свечения (mode 1) или отражения (mode 2) по draw кадра — до основного прохода.
  * ord == nullptr — draws по порядку с from (кадр A: порядок основного прохода здесь ещё не собран — для непрозрачного с
@@ -3531,10 +4349,13 @@ static float fx_pc7(void) {
 static void fx_geom_pass(int mode, const std::vector<Draw>& draws, const std::vector<size_t>* ord, size_t from,
                          int w, int h, int dispX, int dispY, int dispW, int dispH, const float* warp16,
                          VkBuffer vb = VK_NULL_HANDLE, const std::vector<MeshRef>* mrefs = nullptr,   /* 25.10: снимок - копия вершин и меши */
-                         VkBuffer pv = VK_NULL_HANDLE) {                                              /* 26.10: и меток кусков */
+                         VkBuffer pv = VK_NULL_HANDLE,                                                /* 26.10: и меток кусков */
+                         int rfxFirst = -1, const int* rfxN = nullptr,                                /* 24.11: хвост отражения */
+                         VkBuffer rv = VK_NULL_HANDLE) {                                              /* 08.12: второй буфер (HD) */
     if (vb == VK_NULL_HANDLE) vb = s_vbuf;
     if (pv == VK_NULL_HANDLE) pv = s_pvBuf;
-    const VkBuffer vbp[2] = { vb, pv }; const VkDeviceSize vbo[2] = { 0, 0 };
+    if (rv == VK_NULL_HANDLE) rv = s_rvBuf;                            /* 08.12.2026: HD-картинки паков (fx_vert_spec) */
+    const VkBuffer vbp[3] = { vb, pv, rv }; const VkDeviceSize vbo[3] = { 0, 0, 0 };
     const int hw = (w + 1) / 2, hh = (h + 1) / 2;
     VkClearValue cl[2]{}; cl[0].color = { { 0.f, 0.f, 0.f, 0.f } }; cl[1].depthStencil = { 0.f, 0 };
     VkRenderPassBeginInfo rb{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -3545,7 +4366,7 @@ static void fx_geom_pass(int mode, const std::vector<Draw>& draws, const std::ve
     const VkViewport vpt{ 0.f, 0.f, (float)hw, (float)hh, 0.f, 1.f };
     const VkRect2D scFull{ { 0, 0 }, { (uint32_t)hw, (uint32_t)hh } };
     vkCmdSetViewport(s_cmd, 0, 1, &vpt); vkCmdSetScissor(s_cmd, 0, 1, &scFull);
-    vkCmdBindVertexBuffers(s_cmd, 0, 2, vbp, vbo);
+    vkCmdBindVertexBuffers(s_cmd, 0, 3, vbp, vbo);
     vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_plLay, 0, 1, &s_dset, 0, nullptr);
     vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 64, 64, warp16);
     float pc[16] = { (float)dispX, (float)dispY, (float)dispW, (float)dispH, 0.f, 1.f, 1.f, fx_pc7(),
@@ -3567,10 +4388,12 @@ static void fx_geom_pass(int mode, const std::vector<Draw>& draws, const std::ve
                     vkCmdSetScissor(s_cmd, 0, 1, &scFull); scCur = scFull;
                 }
                 pc[4] = 0.f; pc[8] = mode == 1 ? s_pp[PP_GL_ADD] : 1.f; pc[12] = 0.f;
+                pc[13] = (mode == 2 && dc_refl_behind_on()) ? 1.f : 0.f;   /* 24.11: dc_mesh_fx.vert - вершины за камерой не выбрасывать */
                 vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64, pc);
+                pc[13] = 0.f;
                 medx_record(s_cmd, mp, d, mrefs ? mesh_ref_of(d, *mrefs) : nullptr);
                 bound = -1;
-                vkCmdBindVertexBuffers(s_cmd, 0, 2, vbp, vbo);
+                vkCmdBindVertexBuffers(s_cmd, 0, 3, vbp, vbo);
                 nd++;
             }
             continue;
@@ -3601,10 +4424,33 @@ static void fx_geom_pass(int mode, const std::vector<Draw>& draws, const std::ve
         vkCmdDraw(s_cmd, (uint32_t)d.count, 1, (uint32_t)d.first, 0);
         nd++;
     }
+    /* ⭐ 24.11.2026 (слот 37, ST107: отражение лампы в полу обрезалось, когда камера смотрит круче вниз): хвост отражения - куски
+     * комнаты за ближней плоскостью обхода (pt_renderer.c rfx_add), вершины - уже точки вида кадра A (dc_fx.vert: prevMap.y = 1);
+     * проход 0 - все (непрозрачные тексели), проход 1 - «сложение» (первая группа) и B+F/4 (вторая) */
+    long nrfx = 0;
+    if (mode == 2 && rfxFirst >= 0 && rfxN && rfxN[0] + rfxN[1] + rfxN[2] >= 3) {
+        if (scCur.offset.x != scFull.offset.x || scCur.offset.y != scFull.offset.y ||
+            scCur.extent.width != scFull.extent.width || scCur.extent.height != scFull.extent.height) {
+            vkCmdSetScissor(s_cmd, 0, 1, &scFull); scCur = scFull;
+        }
+        const int part[3][4] = { { 0, 0, rfxN[0] + rfxN[1] + rfxN[2], 0 },      /* конвейер, проход, вершин, начало от rfxFirst */
+                                 { 1, 1, rfxN[0], 0 }, { 1, 1, rfxN[1], rfxN[0] } };
+        for (int q = 0; q < 3; q++) {
+            if (part[q][2] < 3) continue;
+            const int pipe = part[q][0];
+            if (pipe != bound) { vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_fxPipe[pipe]); bound = pipe; }
+            pc[4] = (float)part[q][1]; pc[8] = q == 2 ? 0.25f : 1.f; pc[12] = 0.f; pc[13] = 1.f;
+            vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64, pc);
+            vkCmdDraw(s_cmd, (uint32_t)part[q][2], 1, (uint32_t)(rfxFirst + part[q][3]), 0);
+            nrfx += part[q][2] / 3;
+        }
+        pc[13] = 0.f;
+    }
     vkCmdEndRenderPass(s_cmd);
     { static int dbg = -1; static long k = 0;
       if (dbg < 0) { const char* e = getenv("DC_FX_LOG"); dbg = (e && *e == '1') ? 1 : 0; }
-      if (dbg && (++k % 120) == 1) std::fprintf(stderr, "fx: %s pass - draw %ld%c", mode == 1 ? "glow" : "reflection", nd, 10); }
+      if (dbg && (++k % 120) == 1) std::fprintf(stderr, "fx: %s pass - draw %ld, behind-the-camera tail %ld triangles%c",
+                                                mode == 1 ? "glow" : "reflection", nd, nrfx, 10); }
 }
 /* ===== ПЕЛЕНА ИГРЫ ПОВЕРХ ДЫМКИ И СВЕЧЕНИЯ (28.09.2026 (6)) ==============================================================
  * Игрок (слот 14, вход в комнату; слот 16, сцена): «дымка видна всегда и не сразу появляется/затухает… так же видна в сценах
@@ -3622,6 +4468,20 @@ static int  s_veilN = 0;
 static int veil_on(void) {
     static int v = -1;
     if (v < 0) { const char* e = getenv("DC_POST_VEIL"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+/* ===== БЛИКИ ПОД ПЕЛЕНОЙ ИГРЫ (08.12.2026 ночь, DC_SPEC_VEIL) ===========================================================
+ * Игрок (слот 33, шахта большого лифта ST60F): «пока они едут, спускаются на этом лифте, там есть движок, когда свет
+ * включается, движок текстур или полигонов, стен». Свет в шахте игра включает затемнением: полноэкранный квад «вычитание»
+ * (B - F) с серостью 224 -> 8 за 36 кадров поверх кадра. Основа пола под ним чёрная, а пиксель с бликом материала (до 255) - нет: блики
+ * проступали на чёрном раньше пола. Теперь тот же список полос (veil_collect) идёт и в блок бликов растра (rfx.z, dc_raster.frag
+ * «БЛИКИ ПОД ПЕЛЕНОЙ ИГРЫ»): под полосой добавка материала гаснет в той же доле, что основа пикселя; поэтому список собирается
+ * и в кадре без дымки и свечения. DC_SPEC_VEIL=0 - как было. */
+static int spec_veil_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_SPEC_VEIL"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "spec veil: under the game's fade and full-width bands the materials' highlights fade with the pixel's"
+                             " own colour - %s (DC_SPEC_VEIL=0 - they stay as before)%c", v ? "on" : "off", 10); }
     return v;
 }
 static void veil_collect(const std::vector<Draw>& draws, const std::vector<size_t>& order, int w, int h,
@@ -3662,10 +4522,10 @@ static void veil_collect(const std::vector<Draw>& draws, const std::vector<size_
     { static int dbg = -1; static long k = 0; static int lastN = -1;
       if (dbg < 0) { const char* e = getenv("DC_POST_VEIL_LOG"); dbg = (e && *e == '1') ? 1 : 0; }
       if ((dbg && (++k % 30) == 1) || (s_veilN != lastN && (s_veilN == 0 || lastN <= 0))) {
-          std::fprintf(stderr, "veil: %d band(s) over the world this frame%s", s_veilN, s_veilN ? ":" : "");
+          std::fprintf(stderr, "veil: f=%llu %d band(s) over the world this frame%s", (unsigned long long)s_frame_count, s_veilN, s_veilN ? ":" : "");
           for (int q = 0; q < s_veilN; q++) std::fprintf(stderr, " [rows %.0f..%.0f of %d, x%.2f -%.2f]", s_veil[q].y0, s_veil[q].y1, h, s_veil[q].mul, s_veil[q].sub);
           if (dropped) std::fprintf(stderr, " (%d more not taken)", dropped);
-          std::fprintf(stderr, " - haze and glow go under them%c", 10);
+          std::fprintf(stderr, " - haze, glow and the materials' highlights go under them%c", 10);
       }
       lastN = s_veilN; }
 }
@@ -3874,7 +4734,7 @@ static int volEnsure(void) {
         VkDescriptorImageInfo ii[3] = { { s_pSamp,  s_zView,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                         { s_shSamp, s_shView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                         { s_pSamp,  s_vView,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
-        VkDescriptorBufferInfo ub{ s_shUbo, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo ub{ s_shUbo, 0, s_shUboRange };   /* 27.11.2026: явный размер - не больше предела устройства */
         VkWriteDescriptorSet wd[4]{};
         const int bind[4] = { 0, 1, 2, 3 };
         for (int i = 0; i < 4; i++) {
@@ -4244,10 +5104,44 @@ struct GlRTrack {
     float fade;        /* доля света без лампы в потоке (немигавшая гаснет за 0.15 с) */
     float pw;          /* доля присутствия: светильник рисует обход, группа видна (0..1) */
     float lw;          /* доля света в месте (0..1, за 0.4 с), дымка - по ней же */
+    int outp;          /* 09.11: светильник ушёл в GPU прошлым кадром A (запас 1.2, когда до кадра достаёт больше 32) */
 };
-struct GlRTri { float col[3], n[3], p0[3], area; int fix; unsigned char ok, two; };
+/* 09.11.2026 dm - с каких из 26 сторон (оси, рёбра и углы куба) треугольник виден лицом (двусторонний - со всех) */
+struct GlRTri { float col[3], n[3], p0[3], area; int fix; unsigned char ok, two; unsigned dm; };
+/* 09.11.2026 СВЕТ СВЕТИЛЬНИКА ОДИН НА КОМНАТУ. Игрок: «на локациях куски больше не подгружаются ... можешь улучшить, упростить
+ * само освещение». Цвет и размер света светильника брались каждый кадр по его треугольникам, обращённым к камере: коробка
+ * лампы с одного угла - одна грань, с другого - три, и на ходу свет лампы дышал (сила и радиус - корень площади); 32 места
+ * делились по важности с видом, место переходило к лампе за 0.4 с. Теперь (DC_GLOW_ROOM_FIXED, по умолчанию): цвет - по всем
+ * нарисованным треугольникам светильника, размер - наибольшая площадь «лицом» из 26 сторон, вид камеры их не меняет;
+ * светильник места не делит - светит, пока он есть в комнате (вход и уход - присутствие и тёмная фаза мигающей лампы, как
+ * было); места с плавным входом - только группам видимого (не из меша). До GPU - 32 источника, достающих до кадра:
+ * светильники первыми. Живое осталось живым: мигание, тёмная фаза, доля потока glow_light_flick. DC_GLOW_ROOM_FIXED=0 - как было */
+static int gl_room_fixed_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_GLOW_ROOM_FIXED"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "glowroom: light of the room's fixtures - %s (DC_GLOW_ROOM_FIXED)%c",
+                     v ? "color and size from the whole fixture mesh, the same from any view, always lit without shared places"
+                       : "by the triangles facing the camera, 32 shared places (as before)", 10);
+    }
+    return v;
+}
+static float s_glrDir[26][3];
+static void gl_room_dirs(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    int k = 0;
+    for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) {
+        if (!x && !y && !z) continue;
+        const float l = sqrtf((float)(x * x + y * y + z * z));
+        s_glrDir[k][0] = (float)x / l; s_glrDir[k][1] = (float)y / l; s_glrDir[k][2] = (float)z / l; k++;
+    }
+}
 static GlRTrack s_glr[GLR_N];
 static GlRTri   s_glrT[GLR_TRI];
+static float    s_glrV9[GLR_TRI][9];               /* 09.11 (пункт 3): вершины треугольников светильников в комнате - точки ламп для теней */
+static int      s_glOutT[GLR_OUT];                 /* 09.11 (пункт 3): след каждого источника UBO этого кадра */
 static int      s_glrSlot[GLR_OUT];                /* место -> след, -1 - пусто */
 static int      s_glrTn = 0, s_glrOn = 0, s_glrInst = 0, s_glrNextId = 1, s_glrHave = 0;
 static unsigned s_glrGen = 0;
@@ -4323,7 +5217,17 @@ static void gl_room_mesh(const unsigned short* vr, unsigned gen) {
             const float e1[3] = { v9[3] - v9[0], v9[4] - v9[1], v9[5] - v9[2] }, e2[3] = { v9[6] - v9[0], v9[7] - v9[1], v9[8] - v9[2] };
             M.n[0] = e1[1] * e2[2] - e1[2] * e2[1]; M.n[1] = e1[2] * e2[0] - e1[0] * e2[2]; M.n[2] = e1[0] * e2[1] - e1[1] * e2[0];
             for (int q = 0; q < 3; q++) { M.p0[q] = v9[q]; M.col[q] = ok ? col[q] : 0.f; }
+            for (int q = 0; q < 9; q++) s_glrV9[i][q] = v9[q];
             M.area = area; M.fix = fix; M.ok = (unsigned char)(ok ? 1 : 0); M.two = (unsigned char)(two ? 1 : 0);
+            M.dm = 0;
+            if (two) M.dm = (1u << 26) - 1u;
+            else {                                                       /* 09.11: лицом к стороне - косинус больше 0.05 */
+                gl_room_dirs();
+                const float nl = sqrtf(M.n[0] * M.n[0] + M.n[1] * M.n[1] + M.n[2] * M.n[2]);
+                if (nl > 1e-6f)
+                    for (int k = 0; k < 26; k++)
+                        if ((M.n[0] * s_glrDir[k][0] + M.n[1] * s_glrDir[k][1] + M.n[2] * s_glrDir[k][2]) > 0.05f * nl) M.dm |= 1u << k;
+            }
             s_glrTn = i + 1;
         } else if (ok && (!M.ok || gl_max3(col) > gl_max3(M.col))) {
             M.ok = 1;
@@ -4350,6 +5254,3292 @@ static void gl_room_kill(int t) {
     GlRTrack& T = s_glr[t];
     if (T.slot >= 0 && T.slot < GLR_OUT && s_glrSlot[T.slot] == t) s_glrSlot[T.slot] = -1;
     T.slot = -1; T.alive = 0;
+}
+/* ===== ⭐ 09.11.2026 ЗАПЕЧЁННЫЙ СВЕТ ЛАМП В МОДЕЛИ КОМНАТЫ (пункт 3 игрока) =====================================================
+ * Игрок 09.11: «на локациях куски больше не подгружаются, не выгружаются, ну, на статике, ты можешь как-то улучшить, упростить
+ * само освещение с материалами»; «Делай, делай. Эти задачи». Свет светильников комнаты (gl_room_out) растр считал каждый кадр на
+ * каждом пикселе (до 32 источников) и насквозь через стены. Теперь у модели комнаты (pt_renderer.c md_emit: номер полигона в
+ * метке вершины, биты 16..31) свет светильников и тени от стен и колонн считаются ОДИН раз - в своём потоке (lm_bake), растр
+ * только читает карту (dc_raster.frag, биндинги 9-11): свет в текселе карты, какие лампы тексель видят (маска), где полигон в
+ * карте (таблица по номеру). Живыми остались персонажи, двери и всё, что едет или крутится, полупрозрачное, двустороннее и
+ * полигоны без карты. Лампа, чей свет сейчас не такой, как при запекании (мигает, погасла, сменилась сила в меню), - поправкой
+ * (до LM_DMAX ламп за кадр, по маске видимости). Карта ложится на диск (RoomBake\light\STxxx_<модель>_<нарисованное>.dclm) -
+ * второй вход в комнату берёт её сразу. Новая карта входит за 0.5 с (lmc.w). Комнаты - DC_ROOM_LIGHT_BAKE_ROOMS (список или * -
+ * все); до 12.11 по умолчанию были только ST40A и ST10A (слоты 11 и 47 игрока). 12.11.2026 (игрок: «Если это можно забейкать вот в
+ * том виде, в котором оно было в версии 1.07, но теперь забейкать на локацию, то сделай») - по умолчанию все комнаты: прогон 10
+ * его слотов - запекание 5-26 мс там, где есть светильники, картинка как у живого света; где светильников нет - нечего печь.
+ * DC_ROOM_LIGHT_BAKE=0 - как было; DC_ROOM_LIGHT_BAKE_TEXEL - шаг карты (48 ед.), DC_ROOM_LIGHT_BAKE_DISK=0 - без диска
+ * (каждый вход - запекание заново). */
+extern "C" int dc_lm_model(float* v12, unsigned char* meta, int cap, unsigned* sig, unsigned* dsig, int* room);
+extern "C" int dc_lm_model_mat(unsigned* mat, unsigned char* col12, int cap);   /* 10.11 вечер: материал и цвета вершин полигонов */
+extern "C" int dc_lm_model_borrowed(void);   /* 25.11.2026 ночь: модель света - источника подмены (DC_ROOM_SUBST_LIGHT) */
+extern "C" int dc_relight_src(void);                                            /* 1 auto-light, 2 Bake lights студии, 3 мод */
+extern "C" const char* dc_room_bake_dir(void);
+/* 10.11.2026 вечер (игрок: «И свет сейчас нельзя как-то отключить?.. Сделай, чтобы можно было. В опциях наших»): пункт Room
+ * Lighting вкладки GRAPHICS (main.cpp, ключ gfx.relight) - 0: свет комнаты из её файла не берётся, нарисованный свет игры */
+extern "C" { int g_opt_relight = 1; }
+enum { LM_FIXMAX = 64, LM_SAMP = 16, LM_TW = 1024, LM_PATCH_MAX = 512, LM_TEX_MAX = 1500000 };
+struct LmFix { unsigned key; float c[3], b[6], N[3], R; int ns; float sp[LM_SAMP][3];
+               int kind; float sd[3], su[3], sv[3], ang[2], soft, area[2]; int rect; };   /* 10.11.2026: kind.. - лампы relight */
+struct LmMap {
+    int relight = 0;                       /* 10.11.2026: 1 - свет комнаты из её файла (lm_relight_frame) вместо нарисованного */
+    float amb[3] = { 0.f, 0.f, 0.f }, dir[2][6] = {};
+    int ndir = 0;
+    int room = -1, tot = 0, nb = 0, W = 0, H = 0, TH = 0, npatch = 0, disk = 0, nocc = 0, thr = 1;
+    unsigned msig = 0, dsig = 0;
+    float sg = 1.f, lstr = 1.f, tau = 48.f;
+    long long ntex = 0, nray = 0;
+    double ms = 0.0;
+    int ndark = 0;                         /* 15.11.2026 (DC_LM_DARK): полигонов вне досягаемости всех ламп карты (t0.w = -1) */
+    LmFix fx[LM_FIXMAX];
+    std::vector<float> v12;                /* вход: 4 вершины полигона в комнате (у треугольника четвёртая = третья) */
+    std::vector<unsigned char> meta;       /* вход: pt_renderer.c dc_lm_model */
+    /* 10.11.2026 вечер (relight): отскок света и тон материалов */
+    std::vector<unsigned> mat;             /* вход: материал полигона (tpage | clut << 16), dc_lm_model_mat */
+    std::vector<unsigned char> col;        /* вход: цвета его 4 вершин, RGB */
+    int src = 0;                           /* откуда свет: 1 auto-light (эталон тона), 2 студия, 3 мод */
+    float bounce = 0.f;                    /* доля отражённого света (альбедо одного отскока), 0 - без отскока */
+    int brays = 0, ngath = 0, tint = 0, ntint = 0, ntintFile = 0, ntintHere = 0;
+    long long nbray = 0;
+    unsigned tintSig = 0;                  /* подпись файла тона (RoomBake\tint) - в подписи карты */
+    float tintNorm = 0.f;                  /* свет студии без эталона: общий множитель тона (0 - не было) */
+    int tintKept = 0;                      /* 10.11 ночь: эталон тона не записан - в RoomBake\tint файл большей модели того же света */
+    double msBounce = 0.0;
+    int nbounce = 0, bcache = 0;           /* 10.11 ночь (relight): число отскоков; 1 - попадания лучей первого запомнены для следующих */
+    double msB1 = 0.0;                     /* время первого отскока, мс */
+    int inst = 0;                          /* карта взята сразу при входе (главный поток, без доли входа) */
+    unsigned lsig = 0;                     /* 10.11 ночь (relight): подпись света без нарисованного - лампы, отскок, тон (dsig = нарисованное ^ lsig) */
+    int loose = 0;                         /* карта того же света с диска, запечённая при другом наборе нарисованных мест */
+    int noBake = 0;                        /* 25.11.2026 ночь (DC_ROOM_SUBST_LIGHT): модель света - источника подмены, карту только читать с диска */
+    int anyDsig = 0;                       /* ... точной нет - самую новую той же модели (другой набор нарисованных мест) */
+    unsigned borKey = 0u;                  /* ... ключ кадра (fsig), по которому чтение уже пробовали */
+    float gin = 0.f;                       /* 10.11 ночь (relight, стыки): точки сбора отскока - на столько внутрь от рёбер (0 - на рёбрах, как было) */
+    int nbad = 0;                          /* точек сбора внутри чужой геометрии (заполнены от соседей) */
+    /* 12.11.2026 (S38h): "look" файла света комнаты (pt_renderer.c dc_relight_look; ставит страница Lights студии) */
+    float shadow = 1.f;                    /* сила теней: 1 - как было; больше - тень темнее, 0 - теней нет */
+    float painted = 0.f;                   /* нарисованная светотень поверх света ламп: 0 - нет (как было), 1 - вся */
+    float smooth = 0.f;                    /* сглаживание стыков: соседние полигоны под углом до smooth градусов - гладко (0 - плоско, как было) */
+    int nstitch = 0;                       /* сшито рёбер (rl_stitch) */
+    int ntonev = 0;                        /* 12.11.2026 (S38j): полигонов с тоном плоских соседей по вершинам (rl_tone_verts) */
+    std::vector<uint16_t> E;               /* свет: W*H*4, половинные float */
+    std::vector<uint32_t> M;               /* маска ламп: W*H*2 (бит b - лампа fx[b] видит тексель) */
+    std::vector<float> T;                  /* таблица: LM_TW*TH*4; номер i - 4 текселя с x = (i % 256) * 4, строка i / 256 */
+};
+static std::atomic<int> s_lmState{ 0 };    /* 0 - работы нет, 1 - в потоке, 2 - готово, 3 - не вышло или отменена */
+static std::atomic<int> s_lmCancel{ 0 };
+static LmMap* s_lmJob = nullptr;           /* работа потока (пока s_lmState == 1 - только его) */
+static LmMap* s_lmPend = nullptr;          /* готова, ждёт lm_frame_prepare */
+static LmMap* s_lmCur = nullptr;           /* на видеокарте (пиксели уже отданы) */
+static VkImage s_lmImg[3] = {};
+static VkDeviceMemory s_lmMem[3] = {};
+static VkImageView s_lmView[3] = {};
+static VkSampler s_lmSampL = VK_NULL_HANDLE, s_lmSampN = VK_NULL_HANDLE;
+static VkBuffer s_lmStage = VK_NULL_HANDLE;
+static VkDeviceMemory s_lmStageMem = VK_NULL_HANDLE;
+static VkDeviceSize s_lmOff[3] = {};
+static int s_lmUp = 0, s_lmGpuOk = 0, s_lmWantFree = 0, s_lmUpW[3] = {}, s_lmUpH[3] = {};
+static VkDescriptorSet s_lmDsetFor = VK_NULL_HANDLE;
+static float s_lmK = 0.f;                  /* доля новой карты (входит за 0.5 с) */
+static int s_lmUpFrame = 0;                /* 10.11 вечер: в этом кадре копии карты уже записаны (второй lm_frame_prepare нельзя) */
+static int s_lmKRoom = -1, s_lmWasOn = 0;
+static unsigned s_lmKSig = 0u;
+static double s_lmKPrev = 0.0;
+static unsigned char s_lmDon[LM_FIXMAX];   /* поправка лампы была в прошлом кадре (гистерезис) */
+
+static int lm_pop(uint32_t x) { int n = 0; while (x) { x &= x - 1u; n++; } return n; }
+static int lm_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_ROOM_LIGHT_BAKE"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "lightbake: light of the room's fixtures baked into the room model - %s (DC_ROOM_LIGHT_BAKE)%c",
+                     v ? "on: light and shadows from walls are computed once per room, the raster reads the map"
+                       : "off, live light on every pixel as before", 10);
+    }
+    return v;
+}
+/* 15.11.2026 (игрок: «весь свет, материалы нужно запечь. Пусть они будут запеченными и не будут считаться»): ПОЛИГОНЫ ВНЕ
+ * ДОСЯГАЕМОСТИ СВЕТИЛЬНИКОВ. Карту света получает полигон модели, до которого достаёт хоть один светильник (в ST10A - 129 из
+ * 1826); остальные её не имели и в каждой точке обходили все источники кадра (до 32), и каждый оказывался мимо. Теперь
+ * запекание помечает такой полигон в таблице полигонов карты (t0.w = -1), если до него не достаёт ни одна лампа карты с
+ * запасом LM_DARK_K по радиусу и LM_DARK_PAD по месту (шире допусков, с которыми карта берётся с диска); шейдер на нём
+ * пропускает источники карты, как на полигоне с картой, а пустой обход не идёт вовсе. Кадр проверяет запас (lm_room_frame):
+ * источник карты сейчас дальше или шире запаса - пометки в этом кадре не действуют (lmc.x = 1), свет считается как раньше.
+ * Новые карты - под своими именами (подпись нарисованного ^ 'DARK'), прежние файлы остаются прежним сборкам.
+ * DC_LM_DARK=0 - как было */
+enum { LM_DARK_PAD = 128 };
+static const float LM_DARK_K = 1.25f;
+static int lm_dark_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_LM_DARK"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "lightbake: polygons out of reach of every baked fixture are marked in the map and do not walk the lamps of the frame - %s (DC_LM_DARK)%c",
+                     v ? "on" : "off, as before", 10);
+    }
+    return v;
+}
+static int lm_room_ok(int st) {
+    static int all = -1, n = 0, list[64];
+    if (all < 0) {
+        all = 0;
+        const char* e = getenv("DC_ROOM_LIGHT_BAKE_ROOMS");
+        const char* s = (e && *e) ? e : "*";            /* 12.11.2026: все комнаты (было ST40A,ST10A) */
+        if (!strcmp(s, "*") || !_stricmp(s, "all")) all = 1;
+        else
+            while (*s && n < 64) {
+                while (*s == ',' || *s == ' ' || *s == ';') s++;
+                if (!*s) break;
+                if ((s[0] == 'S' || s[0] == 's') && (s[1] == 'T' || s[1] == 't')) s += 2;
+                char* end = nullptr;
+                const long v = strtol(s, &end, 16);
+                if (!end || end == s) { while (*s && *s != ',' && *s != ';') s++; continue; }
+                list[n++] = (int)v; s = end;
+            }
+        std::fprintf(stderr, "lightbake: rooms with the baked light - %s (DC_ROOM_LIGHT_BAKE_ROOMS; until 12.11 only ST40A,ST10A)%c", all ? "all" : ((e && *e) ? e : "*"), 10);
+    }
+    if (st < 0) return 0;
+    if (all) return 1;
+    for (int i = 0; i < n; i++) if (list[i] == st) return 1;
+    return 0;
+}
+static int lm_disk_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_ROOM_LIGHT_BAKE_DISK"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static float lm_tau_env(void) {
+    static float v = -1.f;
+    if (v < 0.f) {
+        const char* e = getenv("DC_ROOM_LIGHT_BAKE_TEXEL"); v = e ? (float)atof(e) : 48.f;
+        if (v < 16.f) v = 16.f;
+        if (v > 512.f) v = 512.f;
+    }
+    return v;
+}
+static uint16_t lm_half(float f) {                                     /* float -> половинный (неотрицательный свет) */
+    if (!(f > 0.f)) return 0;
+    if (f > 65000.f) f = 65000.f;
+    uint32_t x; memcpy(&x, &f, 4);
+    const int e = (int)((x >> 23) & 0xFF) - 127 + 15;
+    if (e <= 0) return 0;
+    const uint32_t m = x & 0x7FFFFFu;
+    uint32_t h = ((uint32_t)e << 10) | (m >> 13);
+    if (m & 0x1000u) h++;
+    return (uint16_t)(h > 0x7BFFu ? 0x7BFFu : h);
+}
+/* ---- дерево треугольников, заслоняющих свет (стены, колонны, пол, мебель - всё непрозрачное и стоящее) ---- */
+struct LmTri { float a[3], e1[3], e2[3]; int id; };
+struct LmNode { float lo[3], hi[3]; int l, n; };                       /* n > 0 - лист: треугольники l..l+n-1; иначе дети l и l+1 */
+struct LmBvh { std::vector<LmTri> t; std::vector<LmNode> nd; };
+static void lm_bvh_build(LmBvh& B) {
+    const int n = (int)B.t.size();
+    B.nd.clear();
+    if (!n) return;
+    B.nd.reserve((size_t)n * 2 + 1);
+    std::vector<float> cen((size_t)n * 3);
+    for (int i = 0; i < n; i++) { const LmTri& T = B.t[(size_t)i]; for (int q = 0; q < 3; q++) cen[(size_t)i * 3 + q] = T.a[q] + (T.e1[q] + T.e2[q]) / 3.f; }
+    std::vector<int> idx((size_t)n);
+    for (int i = 0; i < n; i++) idx[(size_t)i] = i;
+    struct It { int node, lo, hi; };
+    std::vector<It> st;
+    B.nd.push_back(LmNode{});
+    st.push_back({ 0, 0, n });
+    while (!st.empty()) {
+        const It it = st.back(); st.pop_back();
+        LmNode nd{};
+        float clo[3] = { 1e30f, 1e30f, 1e30f }, chi[3] = { -1e30f, -1e30f, -1e30f };
+        for (int q = 0; q < 3; q++) { nd.lo[q] = 1e30f; nd.hi[q] = -1e30f; }
+        for (int k = it.lo; k < it.hi; k++) {
+            const int ti = idx[(size_t)k];
+            const LmTri& T = B.t[(size_t)ti];
+            for (int q = 0; q < 3; q++) {
+                const float a = T.a[q], b = T.a[q] + T.e1[q], c = T.a[q] + T.e2[q];
+                const float mn = std::min(a, std::min(b, c)), mx = std::max(a, std::max(b, c));
+                if (mn < nd.lo[q]) nd.lo[q] = mn;
+                if (mx > nd.hi[q]) nd.hi[q] = mx;
+                const float cc = cen[(size_t)ti * 3 + q];
+                if (cc < clo[q]) clo[q] = cc;
+                if (cc > chi[q]) chi[q] = cc;
+            }
+        }
+        int ax = 0;
+        for (int q = 1; q < 3; q++) if (chi[q] - clo[q] > chi[ax] - clo[ax]) ax = q;
+        if (it.hi - it.lo <= 4 || chi[ax] - clo[ax] < 1e-3f) { nd.l = it.lo; nd.n = it.hi - it.lo; B.nd[(size_t)it.node] = nd; continue; }
+        const int mid = (it.lo + it.hi) / 2;
+        std::nth_element(idx.begin() + it.lo, idx.begin() + mid, idx.begin() + it.hi,
+                         [&](int x, int y) { return cen[(size_t)x * 3 + ax] < cen[(size_t)y * 3 + ax]; });
+        nd.l = (int)B.nd.size(); nd.n = 0;
+        B.nd[(size_t)it.node] = nd;
+        B.nd.push_back(LmNode{}); B.nd.push_back(LmNode{});
+        st.push_back({ nd.l, it.lo, mid });
+        st.push_back({ nd.l + 1, mid, it.hi });
+    }
+    std::vector<LmTri> t2((size_t)n);
+    for (int i = 0; i < n; i++) t2[(size_t)i] = B.t[(size_t)idx[(size_t)i]];
+    B.t.swap(t2);
+}
+/* отрезок o + t·d, t в (0, tmax): задевает ли его хоть один треугольник (кроме полигона skip) */
+static bool lm_hit(const LmBvh& B, const float* o, const float* d, float tmax, int skip) {
+    if (B.nd.empty()) return false;
+    float inv[3];
+    for (int q = 0; q < 3; q++) inv[q] = fabsf(d[q]) > 1e-12f ? 1.f / d[q] : (d[q] >= 0.f ? 1e30f : -1e30f);
+    int stk[96], sp = 0;
+    stk[sp++] = 0;
+    while (sp) {
+        const LmNode& N = B.nd[(size_t)stk[--sp]];
+        float t0 = 0.f, t1 = tmax;
+        bool miss = false;
+        for (int q = 0; q < 3 && !miss; q++) {
+            float ta = (N.lo[q] - o[q]) * inv[q], tb = (N.hi[q] - o[q]) * inv[q];
+            if (ta > tb) { const float x = ta; ta = tb; tb = x; }
+            if (ta > t0) t0 = ta;
+            if (tb < t1) t1 = tb;
+            if (t0 > t1) miss = true;
+        }
+        if (miss) continue;
+        if (N.n > 0) {
+            for (int k = N.l; k < N.l + N.n; k++) {
+                const LmTri& T = B.t[(size_t)k];
+                if (T.id == skip) continue;
+                const float p[3] = { d[1] * T.e2[2] - d[2] * T.e2[1], d[2] * T.e2[0] - d[0] * T.e2[2], d[0] * T.e2[1] - d[1] * T.e2[0] };
+                const float det = T.e1[0] * p[0] + T.e1[1] * p[1] + T.e1[2] * p[2];
+                if (fabsf(det) < 1e-12f) continue;
+                const float id = 1.f / det;
+                const float s[3] = { o[0] - T.a[0], o[1] - T.a[1], o[2] - T.a[2] };
+                const float u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * id;
+                if (u < 0.f || u > 1.f) continue;
+                const float qv[3] = { s[1] * T.e1[2] - s[2] * T.e1[1], s[2] * T.e1[0] - s[0] * T.e1[2], s[0] * T.e1[1] - s[1] * T.e1[0] };
+                const float v = (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]) * id;
+                if (v < 0.f || u + v > 1.f) continue;
+                const float t = (T.e2[0] * qv[0] + T.e2[1] * qv[1] + T.e2[2] * qv[2]) * id;
+                if (t > 1e-4f && t < tmax) return true;
+            }
+        } else if (sp < 94) { stk[sp++] = N.l; stk[sp++] = N.l + 1; }
+    }
+    return false;
+}
+/* 10.11.2026 вечер (relight, отскок): ближайший треугольник на луче o + t·d, t в (0, tmax), кроме полигона skip; -1 - мимо */
+static int lm_hit_near(const LmBvh& B, const float* o, const float* d, float tmax, int skip, float* tout) {
+    if (B.nd.empty()) return -1;
+    float inv[3];
+    for (int q = 0; q < 3; q++) inv[q] = fabsf(d[q]) > 1e-12f ? 1.f / d[q] : (d[q] >= 0.f ? 1e30f : -1e30f);
+    int stk[96], sp = 0, best = -1;
+    float tb = tmax;
+    stk[sp++] = 0;
+    while (sp) {
+        const LmNode& N = B.nd[(size_t)stk[--sp]];
+        float t0 = 0.f, t1 = tb;
+        bool miss = false;
+        for (int q = 0; q < 3 && !miss; q++) {
+            float ta = (N.lo[q] - o[q]) * inv[q], tc = (N.hi[q] - o[q]) * inv[q];
+            if (ta > tc) { const float x = ta; ta = tc; tc = x; }
+            if (ta > t0) t0 = ta;
+            if (tc < t1) t1 = tc;
+            if (t0 > t1) miss = true;
+        }
+        if (miss) continue;
+        if (N.n > 0) {
+            for (int k = N.l; k < N.l + N.n; k++) {
+                const LmTri& T = B.t[(size_t)k];
+                if (T.id == skip) continue;
+                const float p[3] = { d[1] * T.e2[2] - d[2] * T.e2[1], d[2] * T.e2[0] - d[0] * T.e2[2], d[0] * T.e2[1] - d[1] * T.e2[0] };
+                const float det = T.e1[0] * p[0] + T.e1[1] * p[1] + T.e1[2] * p[2];
+                if (fabsf(det) < 1e-12f) continue;
+                const float id = 1.f / det;
+                const float s[3] = { o[0] - T.a[0], o[1] - T.a[1], o[2] - T.a[2] };
+                const float u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * id;
+                if (u < 0.f || u > 1.f) continue;
+                const float qv[3] = { s[1] * T.e1[2] - s[2] * T.e1[1], s[2] * T.e1[0] - s[0] * T.e1[2], s[0] * T.e1[1] - s[1] * T.e1[0] };
+                const float v = (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]) * id;
+                if (v < 0.f || u + v > 1.f) continue;
+                const float t = (T.e2[0] * qv[0] + T.e2[1] * qv[1] + T.e2[2] * qv[2]) * id;
+                if (t > 1e-3f && t < tb) { tb = t; best = k; }
+            }
+        } else if (sp < 94) {                                            /* ближний ребёнок - первым */
+            const LmNode& A = B.nd[(size_t)N.l];
+            const LmNode& C2 = B.nd[(size_t)N.l + 1];
+            float da = 0.f, dc = 0.f;
+            for (int q = 0; q < 3; q++) { da += ((A.lo[q] + A.hi[q]) * 0.5f - o[q]) * d[q]; dc += ((C2.lo[q] + C2.hi[q]) * 0.5f - o[q]) * d[q]; }
+            if (da <= dc) { stk[sp++] = N.l + 1; stk[sp++] = N.l; } else { stk[sp++] = N.l; stk[sp++] = N.l + 1; }
+        }
+    }
+    if (tout) *tout = tb;
+    return best;
+}
+/* ближайшая к p точка треугольника abc (Ericson) */
+/* 10.11 ночь (слот 22, ST50C: «кровь из красной почему-то стала серой»). У четырёхугольника комнаты с двумя вершинами в одной точке
+ * (лужи крови ST50C и др.) первый треугольник вырожден: ближайшая точка ребра a-b считалась как 0/0 - не число. Свет такого текселя
+ * не число: на карте он чёрный (лужа перед Региной - чёрная клякса, чёрные куски стен), отскок разносил его на соседние полигоны, а
+ * сумма тона материала становилась не числом во всей комнате (тон 1: лужи без красного - серые). Теперь при 0/0 - вершина ребра
+ * (второй треугольник четырёхугольника и так даёт верную точку), тон считает только числа. DC_LM_NAN_FIX=0 - как было (и подписи
+ * карт прежние) */
+static int lm_nan_fix_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_LM_NAN_FIX");
+        const int on = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, on ? "lightbake: polygons with two corners in one place - their light points take the nearest corner instead of not-a-number (it was black on the map and made a grey material tone), the material tone counts numbers only (DC_LM_NAN_FIX=0 - as before 10.11 night)%c"
+                                : "lightbake: light points of polygons with two corners in one place as before 10.11 night - not-a-number (DC_LM_NAN_FIX=0)%c", 10);
+        v = on;
+    }
+    return v;
+}
+static void lm_closest_tri(const float* p, const float* a, const float* b, const float* c, float* out) {
+    float ab[3], ac[3], ap[3], bp[3], cp[3];
+    for (int q = 0; q < 3; q++) { ab[q] = b[q] - a[q]; ac[q] = c[q] - a[q]; ap[q] = p[q] - a[q]; bp[q] = p[q] - b[q]; cp[q] = p[q] - c[q]; }
+    auto dt = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
+    const float d1 = dt(ab, ap), d2 = dt(ac, ap);
+    if (d1 <= 0.f && d2 <= 0.f) { memcpy(out, a, 12); return; }
+    const float d3 = dt(ab, bp), d4 = dt(ac, bp);
+    if (d3 >= 0.f && d4 <= d3) { memcpy(out, b, 12); return; }
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.f && d1 >= 0.f && d3 <= 0.f) {
+        const float dd = d1 - d3;                                        /* 0 - ребро a-b точкой (a = b) */
+        const float v = (dd > 0.f || !lm_nan_fix_env()) ? d1 / dd : 0.f;
+        for (int q = 0; q < 3; q++) out[q] = a[q] + v * ab[q];
+        return;
+    }
+    const float d5 = dt(ab, cp), d6 = dt(ac, cp);
+    if (d6 >= 0.f && d5 <= d6) { memcpy(out, c, 12); return; }
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.f && d2 >= 0.f && d6 <= 0.f) {
+        const float dd = d2 - d6;                                        /* 0 - ребро a-c точкой */
+        const float w = (dd > 0.f || !lm_nan_fix_env()) ? d2 / dd : 0.f;
+        for (int q = 0; q < 3; q++) out[q] = a[q] + w * ac[q];
+        return;
+    }
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f) {
+        const float dd = (d4 - d3) + (d5 - d6);                          /* 0 - ребро b-c точкой */
+        const float w = (dd > 0.f || !lm_nan_fix_env()) ? (d4 - d3) / dd : 0.f;
+        for (int q = 0; q < 3; q++) out[q] = b[q] + w * (c[q] - b[q]);
+        return;
+    }
+    const float den = va + vb + vc;
+    const float v = den != 0.f ? vb / den : 0.f, w = den != 0.f ? vc / den : 0.f;
+    for (int q = 0; q < 3; q++) out[q] = a[q] + ab[q] * v + ac[q] * w;
+}
+static void lm_closest_poly(const float* s, const float* v, int nv, float* q) {
+    lm_closest_tri(s, v, v + 3, v + 6, q);
+    if (nv != 4) return;
+    float q2[3];
+    lm_closest_tri(s, v + 3, v + 9, v + 6, q2);
+    float a = 0.f, b = 0.f;
+    for (int c = 0; c < 3; c++) { a += (q[c] - s[c]) * (q[c] - s[c]); b += (q2[c] - s[c]) * (q2[c] - s[c]); }
+    if (b < a) memcpy(q, q2, 12);
+}
+/* доля точек лампы, видных из ro: сначала 4, разошлись - все 16 (полутень). Отрезок проверяется до входа в рамку светильника
+ * (+24 ед.): своя арматура лампу не заслоняет */
+static float lm_vis(const LmBvh& B, const LmFix& F, const float* ro, int skip, long long& nr) {
+    float lo[3], hi[3];
+    for (int q = 0; q < 3; q++) { lo[q] = F.b[q] - 24.f; hi[q] = F.b[3 + q] + 24.f; }
+    if (ro[0] >= lo[0] && ro[0] <= hi[0] && ro[1] >= lo[1] && ro[1] <= hi[1] && ro[2] >= lo[2] && ro[2] <= hi[2]) return 1.f;
+    auto one = [&](int s) -> int {
+        const float* sp = F.sp[s];
+        const float d[3] = { sp[0] - ro[0], sp[1] - ro[1], sp[2] - ro[2] };
+        float te = 0.f;
+        for (int q = 0; q < 3; q++) {
+            if (fabsf(d[q]) < 1e-6f) continue;
+            const float ta = (lo[q] - ro[q]) / d[q], tb = (hi[q] - ro[q]) / d[q];
+            const float tn = ta < tb ? ta : tb;
+            if (tn > te) te = tn;
+        }
+        if (te > 1.f) te = 1.f;
+        if (te <= 1e-4f) return 1;
+        nr++;
+        return lm_hit(B, ro, d, te, skip) ? 0 : 1;
+    };
+    const int n = F.ns > 0 ? (F.ns < LM_SAMP ? F.ns : LM_SAMP) : 1;
+    int c = 0;
+    if (n <= 4) { for (int s = 0; s < n; s++) c += one(s); return (float)c / (float)n; }
+    for (int s = 0; s < 4; s++) c += one(s);
+    if (c == 0 || c == 4) return (float)c * 0.25f;
+    for (int s = 4; s < n; s++) c += one(s);
+    return (float)c / (float)n;
+}
+/* 10.11.2026 RELIGHT: свет текселя по формуле вида Lit студии (view3d.cpp litAt, lights.cpp light_spot_at) + тени от стен:
+ * ambient + направленные (цвет × max(n · вектор, 0), без теней) + лампы (свет × (1 - d / радиус) × max(n · l, 0) × пучок × видно).
+ * Двусторонний полигон светится с той стороны, где лампа */
+static float rl_edge(float a, float in, float out) {
+    if (a <= in) return 1.f;
+    if (a >= out) return 0.f;
+    const float t = (out - a) / (out - in);
+    return t * t * (3.f - 2.f * t);
+}
+static float rl_spot_at(const LmFix& F, const float* q) {
+    const float r[3] = { q[0] - F.c[0], q[1] - F.c[1], q[2] - F.c[2] };
+    const float z = r[0] * F.sd[0] + r[1] * F.sd[1] + r[2] * F.sd[2];
+    if (z <= 0.f) return 0.f;
+    const float x = r[0] * F.su[0] + r[1] * F.su[1] + r[2] * F.su[2], y = r[0] * F.sv[0] + r[1] * F.sv[1] + r[2] * F.sv[2];
+    float in[2], out[2];
+    for (int i = 0; i < 2; i++) {
+        const int j = F.rect ? i : 0;
+        const float a = std::min(89.f, std::max(1.f, F.ang[j])), s = std::min(a, std::max(0.f, F.soft)), h = std::max(0.f, F.area[j]) * 0.5f;
+        out[i] = h + z * tanf(a * 0.017453293f);
+        in[i] = h + z * tanf((a - s) * 0.017453293f);
+    }
+    if (!F.rect) return rl_edge(sqrtf(x * x + y * y), in[0], out[0]);
+    return rl_edge(fabsf(x), in[0], out[0]) * rl_edge(fabsf(y), in[1], out[1]);
+}
+struct LmBvh;
+static float lm_vis(const LmBvh& B, const LmFix& F, const float* ro, int skip, long long& nr);
+/* 12.11.2026 (S38h): bk - сюда свет ламп, что заслонён (сила теней, rl_finish); ns - нормаль для света (сглаживание стыков: нормаль
+ * вершин в текселе; луч тени уходит от плоской n) */
+static void rl_texel(const LmMap& L, const LmBvh& B, const float* n, int two, int id, const float* q, float* E, uint32_t* mk, long long& nr,
+                     float* bk = nullptr, const float* ns = nullptr) {
+    const float* sn = ns ? ns : n;
+    for (int c = 0; c < 3; c++) E[c] = L.amb[c];
+    if (bk) bk[0] = bk[1] = bk[2] = 0.f;
+    for (int d = 0; d < L.ndir && d < 2; d++) {
+        const float* D = L.dir[d];
+        float nd = sn[0] * D[3] + sn[1] * D[4] + sn[2] * D[5];
+        if (two) nd = fabsf(nd);
+        if (nd > 0.f) for (int c = 0; c < 3; c++) E[c] += D[c] * nd;
+    }
+    for (int b = 0; b < L.nb; b++) {
+        const LmFix& F = L.fx[b];
+        const float tc[3] = { F.c[0] - q[0], F.c[1] - q[1], F.c[2] - q[2] };
+        const float d2 = tc[0] * tc[0] + tc[1] * tc[1] + tc[2] * tc[2];
+        if (d2 >= F.R * F.R) continue;
+        const float d = sqrtf(d2);
+        float ndl = d > 1e-6f ? (sn[0] * tc[0] + sn[1] * tc[1] + sn[2] * tc[2]) / d : 1.f, side = 1.f;
+        if (two && ndl < 0.f) { ndl = -ndl; side = -1.f; }
+        if (ndl <= 0.f) continue;
+        float w = (1.f - d / F.R) * ndl;
+        if (F.kind == 2) w *= rl_spot_at(F, q);
+        if (w <= 0.f) continue;
+        const float ro[3] = { q[0] + n[0] * 4.f * side, q[1] + n[1] * 4.f * side, q[2] + n[2] * 4.f * side };
+        const float vis = (w * gl_max3(F.N) >= 0.002f) ? lm_vis(B, F, ro, id, nr) : 1.f;
+        for (int c = 0; c < 3; c++) E[c] += F.N[c] * w * vis;
+        if (bk && vis < 1.f) for (int c = 0; c < 3; c++) bk[c] += F.N[c] * w * (1.f - vis);
+        if (vis >= 0.5f) mk[b >> 5] |= 1u << (b & 31);
+    }
+}
+/* ---- 10.11.2026 вечер: RELIGHT - отражённый свет и тон материалов ----
+ * Игрок: «Почему освещение дает такой сильный контраст между полигонами? ...должно быть более-менее равномерное распределение
+ * светотени. И такого резкого перехода быть не должно»; «вертикальные полигоны... не освещаются так, как пол. Нету нормального
+ * сочленения между ними светотени»; «В слоте 22 кровь из красной почему-то стала серой. И так вот со многими текстурами».
+ * 1) Отскок: прямой свет лампы под потолком ложится на пол в лоб, на стену - по касательной; в жизни стык заливает свет, отражённый
+ *    от пола. Один отскок: из точек сетки на каждом полигоне (шаг ~400 ед.) лучи по косинусу в полусферу; что луч встретил - его
+ *    прямой свет × альбедо (DC_ROOM_RELIGHT_BOUNCE, по умолчанию 0.5; 0 - без отскока); сетка сглажена и растянута на тексели.
+ * 2) Тон: у DC цвет вершины - и нарисованный свет, и тон материала (кровь ST50C - серая текстура под красными вершинами). Для
+ *    материала (tpage + clut) и стороны (пол, потолок, стена) K = Σ нарисованного / Σ света карты (по площади) - тон и средняя
+ *    яркость материала как в игре, а распределение света по нему - от ламп. Эталон - auto-light (подбор под нарисованный): с ним
+ *    K считается и пишется в RoomBake\tint\STxxx.dctint; свет студии или мода берёт K из этого файла (его правки ламп видны).
+ *    DC_ROOM_RELIGHT_TINT=0 - без тона (как было). */
+struct LmPt { int id, cols, rows, x0, y0, two; float o[3], U[3], V[3], n[3], w, h;
+              int planar; };   /* 15.11.2026 (DC_LM_VERTEX): вершины полигона лежат у его плоскости - шар вокруг рамки годится для масок ламп */
+/* строка файла тона: DCTINT1 - готовый K материала и стороны; DCTINT2 (10.11 ночь) - суммы группы окраски: нарисованное, свет, площадь,
+ * окраска (K из них считает тот, кто читает) */
+struct RlTint { unsigned mat; int cls; unsigned code; float k[3]; double sp[3], se[3], sa; double f[3]; };
+static float rl_bounce_env(void) {
+    static float v = -1.f;
+    if (v < 0.f) { const char* e = getenv("DC_ROOM_RELIGHT_BOUNCE"); v = e ? (float)atof(e) : 0.5f; if (!(v >= 0.f)) v = 0.f; if (v > 0.95f) v = 0.95f; }
+    return v;
+}
+static int rl_bounce_rays_env(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_ROOM_RELIGHT_BOUNCE_RAYS"); v = e ? atoi(e) : 64; if (v < 8) v = 8; if (v > 512) v = 512; }
+    return v;
+}
+/* 10.11 ночь (relight): число отскоков света, по умолчанию 2; 1 - один, как было (и подпись карты прежняя); 0 - без отскока */
+static int rl_bounces_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_ROOM_RELIGHT_BOUNCES"); v = e ? atoi(e) : 2; if (v < 0) v = 0; if (v > 8) v = 8;
+        std::fprintf(stderr, "relight: %d light bounce(s) (DC_ROOM_RELIGHT_BOUNCES; 1 - one bounce as before 10.11 night, 0 - none)%c", v, 10);
+    }
+    return v;
+}
+/* попадания лучей первого отскока - для следующих отскоков (0 - трассировать заново, для проверки: итог тот же) */
+static int rl_bounce_cache_env(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_ROOM_RELIGHT_BOUNCE_CACHE"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int rl_tint_env(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_ROOM_RELIGHT_TINT"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+/* 10.11 ночь (слот 18, ST506): «часть предметов стала подозрительно зеленой... окрасились в зеленый цвет. Поверх». У материала
+ * 7EFB0007 и большой зелёный экран слева (вершины (0,64,0), ~58 млн ед.² площади), и бумаги, папка, кружка, коробки (вершины белые,
+ * серые, красная папка, ~1.5 млн): один K на материал и сторону - зелёный экрана - красил и предметы. Теперь внутри материала и
+ * стороны - группы по окраске полигона (нарисованный цвет / его ярчайший канал; почти чёрный - ближе к нулю), K группы - от
+ * полигонов, окрашенных как она: вклад другой группы exp(-d² / w²), d - разница окрасок. Плавный переход окраски по стене остаётся
+ * плавным, зелёный (0,1,0) и белый (1,1,1) не смешиваются. DC_ROOM_RELIGHT_TINT_SPLIT - ширина w (0.3); 0 - один K на материал и
+ * сторону, как было (и подпись карты прежняя). */
+static float rl_tint_split_env(void) {
+    static float v = -1.f;
+    if (v < 0.f) {
+        const char* e = getenv("DC_ROOM_RELIGHT_TINT_SPLIT");
+        float s = e ? (float)atof(e) : 0.3f;
+        if (!(s >= 0.f)) s = 0.f;
+        if (s > 4.f) s = 4.f;
+        if (s > 0.f)
+            std::fprintf(stderr, "relight: material tone per painted colour - the polygons of a material and side take the tone of the ones painted like them (width %.2f; DC_ROOM_RELIGHT_TINT_SPLIT=0 - one tone a material and side as before 10.11 night)%c", s, 10);
+        else
+            std::fprintf(stderr, "relight: one material tone a material and side as before 10.11 night (DC_ROOM_RELIGHT_TINT_SPLIT=0)%c", 10);
+        v = s;
+    }
+    return v;
+}
+/* окраска полигона: нарисованный цвет (/ 128) / его ярчайший канал, в [0, 1]; почти чёрный (ярчайший < 0.03) - пропорционально ближе
+ * к нулю. Код группы - по 8 ступеней на канал */
+static void rl_tint_feat(const double* pc, double* f) {
+    double mx = pc[0] > pc[1] ? pc[0] : pc[1];
+    if (pc[2] > mx) mx = pc[2];
+    const double d = mx > 0.03 ? mx : 0.03;
+    for (int c = 0; c < 3; c++) { const double x = pc[c] / d; f[c] = x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); }
+}
+static unsigned rl_tint_code(const double* f) {
+    unsigned q[3];
+    for (int c = 0; c < 3; c++) { const int v = (int)(f[c] * 8.0); q[c] = (unsigned)(v < 0 ? 0 : (v > 7 ? 7 : v)); }
+    return q[0] | (q[1] << 3) | (q[2] << 6);
+}
+/* 10.11 ночь (relight, стыки стен и пола). Игрок: «нижние углы стен... уходят в черное... к полу... хотелось бы, чтобы более-менее
+ * геометрия была единой». Точки сбора отскока стояли на рёбрах полигона: низ стены - на полу, край пола - у стены, ребро угла - на
+ * соседней стене. Луч из такой точки в сторону соседней поверхности встречал её на расстоянии 0 и не засчитывался: половина
+ * полусферы терялась, низ стены получал вдвое меньше отражённого света, а сетка (шаг ~400) растягивала эту темноту на ~350 ед.
+ * вверх. Теперь точка сбора - внутри полигона, не ближе m к любому его ребру (у узкого - не больше 0.3 его ширины); точка, чьи лучи
+ * часто (от 30 %) упираются в изнанку - она внутри чужой геометрии (низ стены под полом), - берёт свет соседних точек.
+ * DC_ROOM_RELIGHT_EDGE=0 - как было (и подпись карты прежняя); DC_ROOM_RELIGHT_EDGE_IN - отступ, по умолчанию 24 */
+static float rl_edge_in_env(void) {
+    static float v = -1.f;
+    if (v < 0.f) {
+        const char* e = getenv("DC_ROOM_RELIGHT_EDGE");
+        const int on = !(e && *e == '0');
+        float m = 24.f;
+        e = getenv("DC_ROOM_RELIGHT_EDGE_IN");
+        if (e) m = (float)atof(e);
+        if (!(m >= 0.f)) m = 0.f;
+        if (m > 200.f) m = 200.f;
+        v = on ? m : 0.f;
+        if (v > 0.f)
+            std::fprintf(stderr, "relight: wall and floor junctions - the bounce gather points stay %.0f inside the polygon edges, points inside other geometry take their neighbours' light (DC_ROOM_RELIGHT_EDGE=0 - on the edges as before 10.11 night)%c", v, 10);
+        else
+            std::fprintf(stderr, "relight: the bounce gather points on the polygon edges as before 10.11 night (DC_ROOM_RELIGHT_EDGE=0)%c", 10);
+    }
+    return v;
+}
+/* 12.11.2026 (S38j, ST400, игрок: «границы полигонов очерчиваются сильнее. А нужно, чтобы это все было мягко покрывалось
+ * светотенью. Ведь текстура одна и та же, но при этом, как видишь, все в клеточку становится когда включаю наш свет»): плитки одного
+ * пола бывают разных палитр (материал - tpage + clut), у каждого материала свой тон K, и ровный пол - в клетку: ступени до 40 % (ST400,
+ * полигоны 481 и 482) и без отражённого света, и без силы теней. Плоские соседи (сходятся под углом до DC_ROOM_RELIGHT_FLAT градусов,
+ * по умолчанию 10; сглаживание стыков комнаты - если больше): тон в их общей вершине - общий (rl_tone_verts), в текселе - по долям
+ * вершин, и их стыки сшиваются всегда (rl_stitch). Соседи другой окраски (rl_tint_feat) тон не смешивают: сшивка берёт их свет в
+ * своём тоне (красная рамка у серого пульта ST506 - красная, пульт - серый). 0 - как было (и подпись карты прежняя) */
+static float rl_flat_env(void) {
+    static float v = -1.f;
+    if (v < 0.f) {
+        const char* e = getenv("DC_ROOM_RELIGHT_FLAT");
+        float a = e ? (float)atof(e) : 10.f;
+        if (!(a >= 0.f)) a = 0.f;
+        if (a > 45.f) a = 45.f;
+        v = a;
+        if (v > 0.f)
+            std::fprintf(stderr, "relight: flat neighbours (polygons meeting at up to %.0f deg) - the material tone runs smoothly across their shared corners, their seams stitched (DC_ROOM_RELIGHT_FLAT=0 - as before 12.11)%c", v, 10);
+        else
+            std::fprintf(stderr, "relight: each polygon its own material tone, flat seams stitched only by the room's smooth edges as before 12.11 (DC_ROOM_RELIGHT_FLAT=0)%c", 10);
+    }
+    return v;
+}
+/* точка сбора: место (fu, fv) в прямоугольнике полигона (o, U, V) -> внутрь полигона, не ближе m к рёбрам (полуплоскости рёбер,
+ * сдвинутые на m, по очереди; у выпуклого - сходится за пару кругов) */
+static void rl_inset_at(const LmPt& p, const float* v, int nv, float m, float fu, float fv, float* q) {
+    const int ring4[4] = { 0, 1, 3, 2 }, ring3[3] = { 0, 1, 2 };
+    const int* rg = nv == 4 ? ring4 : ring3;
+    float X[4], Y[4];
+    for (int i = 0; i < nv; i++) {
+        const float* a = v + rg[i] * 3;
+        const float r[3] = { a[0] - p.o[0], a[1] - p.o[1], a[2] - p.o[2] };
+        X[i] = r[0] * p.U[0] + r[1] * p.U[1] + r[2] * p.U[2];
+        Y[i] = r[0] * p.V[0] + r[1] * p.V[1] + r[2] * p.V[2];
+    }
+    float a2 = 0.f;
+    for (int i = 0; i < nv; i++) { const int j = (i + 1) % nv; a2 += X[i] * Y[j] - X[j] * Y[i]; }
+    float x = fu, y = fv;
+    if (fabsf(a2) > 1e-3f) {
+        const float sgn = a2 > 0.f ? 1.f : -1.f;
+        float nx[4] = { 0.f, 0.f, 0.f, 0.f }, ny[4] = { 0.f, 0.f, 0.f, 0.f }, w = 1e30f;
+        for (int i = 0; i < nv; i++) {
+            const int j = (i + 1) % nv;
+            const float dx = X[j] - X[i], dy = Y[j] - Y[i], l = sqrtf(dx * dx + dy * dy);
+            if (l < 1e-4f) continue;
+            nx[i] = -dy / l * sgn; ny[i] = dx / l * sgn;                 /* внутрь полигона */
+            float dmx = 0.f;                                         /* «far» - макрос windows.h */
+            for (int k = 0; k < nv; k++) { const float d = (X[k] - X[i]) * nx[i] + (Y[k] - Y[i]) * ny[i]; if (d > dmx) dmx = d; }
+            if (dmx < w) w = dmx;
+        }
+        const float mm = m < 0.3f * w ? m : 0.3f * w;
+        for (int it = 0; it < 8; it++) {
+            int moved = 0;
+            for (int i = 0; i < nv; i++) {
+                if (nx[i] == 0.f && ny[i] == 0.f) continue;
+                const float d = (x - X[i]) * nx[i] + (y - Y[i]) * ny[i] - mm;
+                if (d < 0.f) { x -= d * nx[i]; y -= d * ny[i]; moved = 1; }
+            }
+            if (!moved) break;
+        }
+    }
+    for (int c = 0; c < 3; c++) q[c] = p.o[c] + p.U[c] * x + p.V[c] * y;
+}
+static void rl_tint_path(int room, char* out, size_t n, int dirOnly) {
+    const char* d = dc_room_bake_dir();
+    if (dirOnly) snprintf(out, n, "%s\\..\\tint", d ? d : ".");
+    else snprintf(out, n, "%s\\..\\tint\\ST%03X.dctint", d ? d : ".", (unsigned)room);
+}
+/* файл тона комнаты: 0 - нет, 1 - DCTINT1 (K материала и стороны), 2 - DCTINT2 (суммы групп окраски; lsig - подпись света эталона,
+ * area - площадь его модели) */
+static int rl_tint_load(int room, std::vector<RlTint>& v, unsigned* lsig, double* area) {
+    v.clear();
+    if (lsig) *lsig = 0u;
+    if (area) *area = 0.0;
+    char path[700]; rl_tint_path(room, path, sizeof path, 0);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    char ln[1024];
+    int ver = 0;
+    if (fgets(ln, sizeof ln, f)) {
+        if (!strncmp(ln, "DCTINT1", 7)) ver = 1;
+        else if (!strncmp(ln, "DCTINT2", 7)) {
+            unsigned r = 0u, ms = 0u, ls = 0u; double a = 0.0;
+            if (sscanf(ln, "DCTINT2 ST%x model %x lsig %x area %lf", &r, &ms, &ls, &a) == 4 && (int)r == room) {
+                ver = 2;
+                if (lsig) *lsig = ls;
+                if (area) *area = a;
+            }
+        }
+    }
+    while (ver && fgets(ln, sizeof ln, f)) {
+        RlTint t{};
+        if (ver == 1) {
+            unsigned m = 0; int c = 0; float r = 0.f, g = 0.f, b = 0.f, a = 0.f;
+            if (sscanf(ln, "%x %d %f %f %f %f", &m, &c, &r, &g, &b, &a) != 6) continue;
+            t.mat = m; t.cls = c; t.k[0] = r; t.k[1] = g; t.k[2] = b; t.sa = a;
+        } else {
+            unsigned m = 0, cd = 0; int c = 0;
+            if (sscanf(ln, "%x %d %x %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &m, &c, &cd, &t.sp[0], &t.sp[1], &t.sp[2],
+                       &t.se[0], &t.se[1], &t.se[2], &t.sa, &t.f[0], &t.f[1], &t.f[2]) != 13) continue;
+            t.mat = m; t.cls = c; t.code = cd;
+        }
+        v.push_back(t);
+    }
+    fclose(f);
+    return ver && !v.empty() ? ver : 0;
+}
+/* подпись файла тона (время записи и размер; главный поток, раз в 60 кадров) - для подписи карты света студии или мода */
+static unsigned rl_tint_sig(int room) {
+    static int lastRoom = -1, age = 0;
+    static unsigned lastSig = 0u;
+    if (room == lastRoom && ++age < 60) return lastSig;
+    age = 0; lastRoom = room;
+    char path[700]; rl_tint_path(room, path, sizeof path, 0);
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) { lastSig = 0u; return 0u; }
+    lastSig = (fa.ftLastWriteTime.dwLowDateTime * 2654435761u) ^ fa.ftLastWriteTime.dwHighDateTime ^ (fa.nFileSizeLow * 40503u) ^ 0x54494E54u;
+    if (!lastSig) lastSig = 1u;
+    return lastSig;
+}
+static void rl_bary(const float* v, int nv, const float* q, float* w);
+/* 12.11.2026 (S38j): игра красит полигон id у точки x в чёрное - у нарисованного там (цвета вершин по долям, rl_bary) все каналы под
+ * 0.1 (13 из 128); красная или голубая краска - не чёрная */
+static int rl_black_at(const LmMap& L, int id, const float* x) {
+    if (id < 1 || id > L.tot || L.col.size() < (size_t)L.tot * 12u) return 0;
+    const float* v = &L.v12[(size_t)(id - 1) * 12];
+    const int nv = (L.meta[(size_t)(id - 1)] & 4u) ? 4 : 3;
+    float q[3], w[4] = { 0.f, 0.f, 0.f, 0.f };
+    lm_closest_poly(x, v, nv, q);
+    rl_bary(v, nv, q, w);
+    const unsigned char* c = &L.col[(size_t)(id - 1) * 12u];
+    for (int k = 0; k < 3; k++) {
+        float z = 0.f;
+        for (int j = 0; j < nv; j++) z += w[j] * (float)c[j * 3 + k];
+        if (z >= 12.8f) return 0;
+    }
+    return 1;
+}
+/* 12.11.2026 (S38h, игрок: «края полигонов, они не сглаживаются светом, а наоборот становятся более выделенными... Можно как-то между
+ * полигонами все-таки сглаживать свет? Это комната ST10E»): у полигона карты своя сетка текселей (начало, шаг, поворот), свои точки
+ * отскока и свой тон K - на общем ребре соседей свет ступенькой, даже у ровного пола из двух полигонов. Сшивка (L.smooth > 0): точки
+ * по рёбрам одностороннего полигона (шаг - его тексель); у точки - соседи, чей край через неё проходит (до 4 ед.), что сходятся с ним
+ * под углом не больше L.smooth и меж кем над ребром нет стены (отрезок в 20 ед. над обоими); общий свет в точке - сумма света всех
+ * поровну (при нарисованной светотени - в долях нарисованного там: ступень краски остаётся); поправка «общий - свой» к середине
+ * полигона сходит на нет (полоса до 800 ед., не больше половины полигона от ребра). Поправки - по свету до сшивки. Итог - сколько
+ * рёбер сшито. 12.11.2026 (S38j): Tt - тон материала в текселе, Tf - окраска полигона P (rl_tint_feat; пусто - как было): свет
+ * соседа другой окраски - в тоне этого полигона (вес окраски exp(-d² / w²), как у групп тона), и красная рамка у серого пульта не
+ * сереет, а пульт не краснеет; соседи одной окраски - как было (тон плиток пола сшивается). Свет соседа, у кого нет канала, нужного
+ * этому полигону (красная рамка у голубой), не узнать - он в сшивке не участвует. Сосед с тоном 0 во всех каналах (чёрная плитка у
+ * игры): если игра и этот полигон здесь красит в чёрное (rl_black_at), свет к краю сходит в черноту, как у игры (ST506: светлые
+ * плитки пола у чёрных), иначе у игры тут ступень - она остаётся */
+static int rl_stitch(const LmMap& L, const LmBvh& B, const std::vector<LmPt>& P, std::vector<float>& Et, const std::vector<float>& Pl,
+                     const std::vector<float>& Tt, const std::vector<float>& Tf, float deg) {
+    const int W = L.W;
+    const float cth = cosf(std::min(90.f, std::max(0.f, deg)) * 0.017453293f) - 1e-4f;    /* 12.11.2026 (S38j): угол - L.smooth или плоских */
+    const float hw = rl_tint_split_env() > 0.f ? rl_tint_split_env() : 0.3f;              /* (S38j) ширина окраски */
+    const float pp = Pl.empty() ? 0.f : std::min(1.f, std::max(0.f, L.painted));
+    const float kCs = 1024.f, kTol = 4.f, kLift = 20.f, kIn = 12.f;
+    const int ring4[4] = { 0, 1, 3, 2 }, ring3[3] = { 0, 1, 2 };
+    struct Edg { float a[3], b[3]; int pi; };
+    std::vector<Edg> G;
+    std::vector<float> cen(P.size() * 3u, 0.f);                          /* середина полигона */
+    G.reserve(P.size() * 4u);
+    for (size_t i = 0; i < P.size(); i++) {
+        const LmPt& p = P[i];
+        if (p.two || p.id < 1 || p.id > L.tot) continue;
+        const float* v = &L.v12[(size_t)(p.id - 1) * 12];
+        const int nv = (L.meta[(size_t)(p.id - 1)] & 4u) ? 4 : 3;
+        const int* rg = nv == 4 ? ring4 : ring3;
+        for (int j = 0; j < nv; j++) for (int c = 0; c < 3; c++) cen[i * 3u + (size_t)c] += v[j * 3 + c] / (float)nv;
+        for (int e = 0; e < nv; e++) {
+            const float* a = v + rg[e] * 3;
+            const float* b = v + rg[(e + 1) % nv] * 3;
+            const float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+            if (dx * dx + dy * dy + dz * dz < 1.f) continue;
+            Edg g;
+            for (int c = 0; c < 3; c++) { g.a[c] = a[c]; g.b[c] = b[c]; }
+            g.pi = (int)i;
+            G.push_back(g);
+        }
+    }
+    if (G.empty()) return 0;
+    auto cell = [&](float x) -> long long { return (long long)floorf(x / kCs); };
+    auto ckey = [](long long x, long long y, long long z) -> unsigned long long {
+        return (((unsigned long long)(x + 1048576) & 0x1FFFFFull) << 42) | (((unsigned long long)(y + 1048576) & 0x1FFFFFull) << 21) |
+               ((unsigned long long)(z + 1048576) & 0x1FFFFFull);
+    };
+    std::vector<std::pair<unsigned long long, int>> C;                   /* ячейки 1024 ед.: ребро - в каждой ячейке своей рамки */
+    for (size_t k = 0; k < G.size(); k++) {
+        long long lo[3], hi[3];
+        for (int c = 0; c < 3; c++) { lo[c] = cell(std::min(G[k].a[c], G[k].b[c]) - kTol); hi[c] = cell(std::max(G[k].a[c], G[k].b[c]) + kTol); }
+        if ((hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1) > 4096) continue;
+        for (long long x = lo[0]; x <= hi[0]; x++)
+            for (long long y = lo[1]; y <= hi[1]; y++)
+                for (long long z = lo[2]; z <= hi[2]; z++) C.push_back(std::make_pair(ckey(x, y, z), (int)k));
+    }
+    std::sort(C.begin(), C.end());
+    /* свет полигона p в точке x (по его текселям, как у отскока) и доля его нарисованного там (pl: нарисованное^pp) */
+    auto at = [&](const LmPt& p, const float* x, float* out, float* pl, float* tk) {   /* (S38j) tk - тон там (Tt) */
+        const float r[3] = { x[0] - p.o[0], x[1] - p.o[1], x[2] - p.o[2] };
+        float s = p.w > 1e-3f ? (r[0] * p.U[0] + r[1] * p.U[1] + r[2] * p.U[2]) * (float)(p.cols - 1) / p.w : 0.f;
+        float t = p.h > 1e-3f ? (r[0] * p.V[0] + r[1] * p.V[1] + r[2] * p.V[2]) * (float)(p.rows - 1) / p.h : 0.f;
+        s = s < 0.f ? 0.f : (s > (float)(p.cols - 1) ? (float)(p.cols - 1) : s);
+        t = t < 0.f ? 0.f : (t > (float)(p.rows - 1) ? (float)(p.rows - 1) : t);
+        const int s0 = (int)s, t0 = (int)t, s1 = s0 + 1 < p.cols ? s0 + 1 : s0, t1 = t0 + 1 < p.rows ? t0 + 1 : t0;
+        const float fs = s - (float)s0, ft = t - (float)t0;
+        const size_t ia = (size_t)(p.y0 + t0) * (size_t)W + (size_t)(p.x0 + s0), ib = (size_t)(p.y0 + t0) * (size_t)W + (size_t)(p.x0 + s1);
+        const size_t ic = (size_t)(p.y0 + t1) * (size_t)W + (size_t)(p.x0 + s0), id = (size_t)(p.y0 + t1) * (size_t)W + (size_t)(p.x0 + s1);
+        const float wa = (1.f - fs) * (1.f - ft), wb = fs * (1.f - ft), wc = (1.f - fs) * ft, wd = fs * ft;
+        for (int q = 0; q < 3; q++) out[q] = Et[ia * 3 + q] * wa + Et[ib * 3 + q] * wb + Et[ic * 3 + q] * wc + Et[id * 3 + q] * wd;
+        if (tk) for (int q = 0; q < 3; q++) tk[q] = Tt[ia * 3 + q] * wa + Tt[ib * 3 + q] * wb + Tt[ic * 3 + q] * wc + Tt[id * 3 + q] * wd;
+        if (pl) { const float z = Pl[ia] * wa + Pl[ib] * wb + Pl[ic] * wc + Pl[id] * wd; *pl = powf(z > 1e-3f ? z : 1e-3f, pp); }
+    };
+    /* сторона полигона i от ребра (a, b) у точки x: в его плоскости, к его середине */
+    auto inward = [&](size_t i, const float* a, const float* b, const float* x, float* in) {
+        const float* n = P[i].n;
+        const float e[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+        in[0] = n[1] * e[2] - n[2] * e[1]; in[1] = n[2] * e[0] - n[0] * e[2]; in[2] = n[0] * e[1] - n[1] * e[0];
+        const float l = sqrtf(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]);
+        if (!(l > 1e-6f)) { in[0] = in[1] = in[2] = 0.f; return; }
+        const float* m = &cen[i * 3u];
+        const float sg = (m[0] - x[0]) * in[0] + (m[1] - x[1]) * in[1] + (m[2] - x[2]) * in[2] < 0.f ? -1.f : 1.f;
+        for (int c = 0; c < 3; c++) in[c] *= sg / l;
+    };
+    struct Rec { float a[3], b[3], D; int ns; size_t c0; };              /* сшитое ребро: концы, полоса, точки, их поправки с c0 */
+    std::vector<std::vector<Rec>> R(P.size());
+    std::vector<float> CV;                                               /* поправки: 3 на точку ребра */
+    std::vector<int> nb;
+    int nst = 0;
+    for (size_t k = 0; k < G.size(); k++) {
+        if (s_lmCancel.load()) return nst;
+        const Edg& g = G[k];
+        const LmPt& p = P[(size_t)g.pi];
+        const float ex = g.b[0] - g.a[0], ey = g.b[1] - g.a[1], ez = g.b[2] - g.a[2];
+        const float le = sqrtf(ex * ex + ey * ey + ez * ez);
+        const float su = p.cols > 1 ? p.w / (float)(p.cols - 1) : 0.f, sv = p.rows > 1 ? p.h / (float)(p.rows - 1) : 0.f;
+        float sp = su > 1.f && sv > 1.f ? std::min(su, sv) : std::max(su, sv);
+        if (!(sp > 1.f)) sp = 48.f;
+        const int ns = std::max(2, std::min(1024, (int)ceilf(le / sp) + 1));
+        const float* v = &L.v12[(size_t)(p.id - 1) * 12];
+        const int nv = (L.meta[(size_t)(p.id - 1)] & 4u) ? 4 : 3;
+        float hm = 0.f;                                                  /* полигон от ребра */
+        for (int j = 0; j < nv; j++) {
+            const float r[3] = { v[j * 3] - g.a[0], v[j * 3 + 1] - g.a[1], v[j * 3 + 2] - g.a[2] };
+            const float c3[3] = { r[1] * ez - r[2] * ey, r[2] * ex - r[0] * ez, r[0] * ey - r[1] * ex };
+            hm = std::max(hm, sqrtf(c3[0] * c3[0] + c3[1] * c3[1] + c3[2] * c3[2]) / le);
+        }
+        float ia[3];
+        inward((size_t)g.pi, g.a, g.b, g.a, ia);
+        const size_t c0 = CV.size();
+        int any = 0;
+        for (int s = 0; s < ns; s++) {
+            const float u = (float)s / (float)(ns - 1);
+            const float x[3] = { g.a[0] + ex * u, g.a[1] + ey * u, g.a[2] + ez * u };
+            nb.clear();
+            const unsigned long long key = ckey(cell(x[0]), cell(x[1]), cell(x[2]));
+            for (auto it = std::lower_bound(C.begin(), C.end(), std::make_pair(key, -1)); it != C.end() && it->first == key; ++it) {
+                const Edg& h = G[(size_t)it->second];
+                if (h.pi == g.pi || std::find(nb.begin(), nb.end(), h.pi) != nb.end()) continue;
+                const LmPt& o = P[(size_t)h.pi];
+                if (p.n[0] * o.n[0] + p.n[1] * o.n[1] + p.n[2] * o.n[2] < cth) continue;
+                const float hx = h.b[0] - h.a[0], hy = h.b[1] - h.a[1], hz = h.b[2] - h.a[2], hl = hx * hx + hy * hy + hz * hz;
+                float w = ((x[0] - h.a[0]) * hx + (x[1] - h.a[1]) * hy + (x[2] - h.a[2]) * hz) / hl;
+                w = w < 0.f ? 0.f : (w > 1.f ? 1.f : w);
+                const float dx = h.a[0] + hx * w - x[0], dy = h.a[1] + hy * w - x[1], dz = h.a[2] + hz * w - x[2];
+                if (dx * dx + dy * dy + dz * dz > kTol * kTol) continue;
+                float ib[3], pa[3], pb[3], d[3];                         /* стена на ребре: отрезок над обоими, от одного к другому */
+                inward((size_t)h.pi, h.a, h.b, x, ib);
+                for (int c = 0; c < 3; c++) {
+                    pa[c] = x[c] + ia[c] * kIn + p.n[c] * kLift;
+                    pb[c] = x[c] + ib[c] * kIn + o.n[c] * kLift;
+                    d[c] = pb[c] - pa[c];
+                }
+                if (lm_hit(B, pa, d, 1.f, p.id)) continue;
+                nb.push_back(h.pi);
+            }
+            float c3[3] = { 0.f, 0.f, 0.f };
+            if (!nb.empty()) {
+                float own[3], sum[3], ro = 1.f, rs, ta[3] = { 1.f, 1.f, 1.f };
+                int dark = -1;                                           /* (S38j) край у чёрной плитки: 1 - у игры тут чернота, -1 - не узнано */
+                const bool hue = !Tt.empty() && Tf.size() >= P.size() * 3u;   /* (S38j) свет соседа другой окраски - в своём тоне */
+                at(p, x, own, pp > 0.f ? &ro : nullptr, hue ? ta : nullptr);
+                for (int q = 0; q < 3; q++) sum[q] = own[q];
+                rs = ro;
+                for (int j : nb) {
+                    float o3[3], rj = 1.f, tb[3] = { 1.f, 1.f, 1.f };
+                    at(P[(size_t)j], x, o3, pp > 0.f ? &rj : nullptr, hue ? tb : nullptr);
+                    if (hue) {
+                        const float* fa = &Tf[(size_t)g.pi * 3u];
+                        const float* fb = &Tf[(size_t)j * 3u];
+                        float d2 = 0.f;
+                        for (int q = 0; q < 3; q++) { const float d = fa[q] - fb[q]; d2 += d * d; }
+                        const float wh = expf(-d2 / (hw * hw));
+                        if (wh < 0.999f) {
+                            if (std::max(tb[0], std::max(tb[1], tb[2])) < 1e-3f) {   /* у соседа тон 0 во всех каналах (чёрный у игры) */
+                                if (dark < 0) dark = rl_black_at(L, p.id, x);   /* и этот полигон игра здесь красит в чёрное */
+                                continue;
+                            }
+                            int lack = 0;                                /* у соседа нет канала, нужного этому (красная рамка у голубой) */
+                            for (int q = 0; q < 3; q++) lack |= ta[q] >= 1e-3f && tb[q] < 1e-3f;
+                            if (lack) continue;
+                        }
+                        for (int q = 0; q < 3; q++) o3[q] *= wh + (1.f - wh) * ta[q] / std::max(tb[q], 1e-3f);
+                    }
+                    for (int q = 0; q < 3; q++) sum[q] += o3[q];
+                    rs += rj;
+                }
+                for (int q = 0; q < 3; q++) c3[q] = dark > 0 ? -own[q] : sum[q] * ro / rs - own[q];   /* (S38j) */
+                any = 1;
+            }
+            CV.push_back(c3[0]); CV.push_back(c3[1]); CV.push_back(c3[2]);
+        }
+        if (!any) { CV.resize(c0); continue; }
+        Rec r;
+        for (int c = 0; c < 3; c++) { r.a[c] = g.a[c]; r.b[c] = g.b[c]; }
+        r.D = std::max(sp, std::min(800.f, 0.5f * hm));
+        r.ns = ns; r.c0 = c0;
+        R[(size_t)g.pi].push_back(r);
+        nst++;
+    }
+    for (size_t i = 0; i < P.size(); i++) {                              /* поправки - в тексели полигона, к середине на нет */
+        if (R[i].empty()) continue;
+        const LmPt& p = P[i];
+        const float fu = p.cols > 1 ? p.w / (float)(p.cols - 1) : 0.f, fv = p.rows > 1 ? p.h / (float)(p.rows - 1) : 0.f;
+        for (int jy = 0; jy < p.rows; jy++)
+            for (int ix = 0; ix < p.cols; ix++) {
+                float q[3], acc[3] = { 0.f, 0.f, 0.f }, sw = 0.f;
+                for (int c = 0; c < 3; c++) q[c] = p.o[c] + p.U[c] * (fu * (float)ix) + p.V[c] * (fv * (float)jy);
+                for (const Rec& r : R[i]) {
+                    const float ex = r.b[0] - r.a[0], ey = r.b[1] - r.a[1], ez = r.b[2] - r.a[2], l2 = ex * ex + ey * ey + ez * ez;
+                    float u = ((q[0] - r.a[0]) * ex + (q[1] - r.a[1]) * ey + (q[2] - r.a[2]) * ez) / l2;
+                    u = u < 0.f ? 0.f : (u > 1.f ? 1.f : u);
+                    const float dx = r.a[0] + ex * u - q[0], dy = r.a[1] + ey * u - q[1], dz = r.a[2] + ez * u - q[2];
+                    const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (d >= r.D) continue;
+                    const float w = 1.f - d / r.D, fk = u * (float)(r.ns - 1);
+                    const int k0 = std::min(r.ns - 2, (int)fk);
+                    const float t = fk - (float)k0;
+                    const float* cv = &CV[r.c0 + (size_t)k0 * 3u];
+                    for (int c = 0; c < 3; c++) acc[c] += w * (cv[c] * (1.f - t) + cv[3 + c] * t);
+                    sw += w;
+                }
+                if (!(sw > 0.f)) continue;
+                const float nm = sw > 1.f ? 1.f / sw : 1.f;
+                float* e = &Et[((size_t)(p.y0 + jy) * (size_t)W + (size_t)(p.x0 + ix)) * 3u];
+                for (int c = 0; c < 3; c++) { const float z = e[c] + acc[c] * nm; e[c] = z > 0.f ? z : 0.f; }
+            }
+    }
+    return nst;
+}
+/* 12.11.2026 (S38j): тон плоских соседей по вершинам (rl_flat_env). K и среднее нарисованное группы - на полигон; в вершине
+ * одностороннего полигона с тоном - их среднее по полигонам с той же вершиной (до 2 ед.), что сходятся с ним под углом не больше deg,
+ * окрашены как он (вес exp(-d² / w²), d - разница окрасок Tf, w - ширина тона по окраске или 0.3: красная рамка у серого пульта,
+ * кровь на сером полу - свои; яркость окраски не в счёт) или кому игра красит эту вершину тем же цветом (не чёрным; каналы - до 4 + 6 %
+ * ярчайшего: вершина общая, как у цельной сетки, и при разной окраске полигонов в целом - ST10E, полигоны 99 и 100) и меж кем у
+ * вершины нет стены (отрезок в 20 ед. над обоими, по 12 ед. внутрь к их серединам); вес полигона - его угол при вершине × больший из
+ * весов окраски и цвета вершины. В текселе - по долям вершин (rl_bary). TV - 16 на полигон P (4 вершины: K r g b,
+ * среднее нарисованное); у полигона без таких соседей TV[i * 16 + 3] < 0 - тон как был. Итог - сколько полигонов с тоном по вершинам */
+static int rl_tone_verts(const LmMap& L, const LmBvh& B, const std::vector<LmPt>& P, const std::vector<int>& pkey,
+                         const std::vector<float>& Kv, const std::vector<double>& gmv, const std::vector<float>& Tf, float deg,
+                         std::vector<float>& TV) {
+    TV.assign(P.size() * 16u, -1.f);
+    const int ring4[4] = { 0, 1, 3, 2 }, ring3[3] = { 0, 1, 2 };
+    const float kCs = 8.f, kTol = 2.f, kLift = 20.f, kIn = 12.f;
+    const float cth = cosf(std::min(90.f, std::max(0.f, deg)) * 0.017453293f) - 1e-4f;
+    const double hw = rl_tint_split_env() > 0.f ? (double)rl_tint_split_env() : 0.3;
+    struct Vr { unsigned long long k; float x[3]; int pi, vi; float a; };
+    std::vector<Vr> R;
+    std::vector<float> cen(P.size() * 3u, 0.f);                          /* середина полигона */
+    auto cell = [&](float x) -> long long { return (long long)floorf(x / kCs); };
+    auto ckey = [](long long x, long long y, long long z) -> unsigned long long {
+        return (((unsigned long long)(x + 1048576) & 0x1FFFFFull) << 42) | (((unsigned long long)(y + 1048576) & 0x1FFFFFull) << 21) |
+               ((unsigned long long)(z + 1048576) & 0x1FFFFFull);
+    };
+    R.reserve(P.size() * 4u);
+    for (size_t i = 0; i < P.size(); i++) {
+        const LmPt& p = P[i];
+        if (p.two || pkey[i] < 0 || p.id < 1 || p.id > L.tot) continue;
+        const float* v = &L.v12[(size_t)(p.id - 1) * 12];
+        const int nv = (L.meta[(size_t)(p.id - 1)] & 4u) ? 4 : 3;
+        const int* rg = nv == 4 ? ring4 : ring3;
+        for (int j = 0; j < nv; j++) for (int c = 0; c < 3; c++) cen[i * 3u + (size_t)c] += v[j * 3 + c] / (float)nv;
+        for (int e = 0; e < nv; e++) {
+            const int j = rg[e], jp = rg[(e + nv - 1) % nv], jn = rg[(e + 1) % nv];
+            float da[3], db[3];
+            for (int c = 0; c < 3; c++) { da[c] = v[jp * 3 + c] - v[j * 3 + c]; db[c] = v[jn * 3 + c] - v[j * 3 + c]; }
+            const float la = sqrtf(da[0] * da[0] + da[1] * da[1] + da[2] * da[2]), lb = sqrtf(db[0] * db[0] + db[1] * db[1] + db[2] * db[2]);
+            float ang = 0.f;
+            if (la > 1e-3f && lb > 1e-3f) {
+                float d = (da[0] * db[0] + da[1] * db[1] + da[2] * db[2]) / (la * lb);
+                d = d < -1.f ? -1.f : (d > 1.f ? 1.f : d);
+                ang = acosf(d);
+            }
+            Vr r;
+            for (int c = 0; c < 3; c++) r.x[c] = v[j * 3 + c];
+            r.k = ckey(cell(r.x[0]), cell(r.x[1]), cell(r.x[2]));
+            r.pi = (int)i; r.vi = j; r.a = ang > 1e-4f ? ang : 1e-4f;
+            R.push_back(r);
+        }
+    }
+    if (R.empty()) return 0;
+    std::vector<int> ord(R.size());
+    for (size_t m = 0; m < R.size(); m++) ord[m] = (int)m;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return R[(size_t)a].k < R[(size_t)b].k; });
+    std::vector<unsigned char> mix(P.size(), 0);
+    for (size_t m = 0; m < R.size(); m++) {
+        if ((m & 255u) == 0u && s_lmCancel.load()) return 0;
+        const Vr& r = R[m];
+        const LmPt& p = P[(size_t)r.pi];
+        const int ga = pkey[(size_t)r.pi];
+        const float* fa = &Tf[(size_t)r.pi * 3u];
+        double sw = (double)r.a, s4[4];
+        for (int c = 0; c < 3; c++) s4[c] = sw * (double)Kv[(size_t)ga * 3u + (size_t)c];
+        s4[3] = sw * gmv[(size_t)ga];
+        float ia[3];                                                     /* от вершины внутрь полигона */
+        {
+            const float* mc = &cen[(size_t)r.pi * 3u];
+            for (int c = 0; c < 3; c++) ia[c] = mc[c] - r.x[c];
+            const float l = sqrtf(ia[0] * ia[0] + ia[1] * ia[1] + ia[2] * ia[2]);
+            for (int c = 0; c < 3; c++) ia[c] = l > 1e-3f ? ia[c] / l : 0.f;
+        }
+        const long long cx = cell(r.x[0]), cy = cell(r.x[1]), cz = cell(r.x[2]);
+        for (int dz = -1; dz <= 1; dz++)
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    const unsigned long long key = ckey(cx + dx, cy + dy, cz + dz);
+                    auto it = std::lower_bound(ord.begin(), ord.end(), key, [&](int a, unsigned long long k) { return R[(size_t)a].k < k; });
+                    for (; it != ord.end() && R[(size_t)*it].k == key; ++it) {
+                        const Vr& o = R[(size_t)*it];
+                        if (o.pi == r.pi) continue;
+                        const float ex = o.x[0] - r.x[0], ey = o.x[1] - r.x[1], ez = o.x[2] - r.x[2];
+                        if (ex * ex + ey * ey + ez * ez > kTol * kTol) continue;
+                        const LmPt& q = P[(size_t)o.pi];
+                        if (p.n[0] * q.n[0] + p.n[1] * q.n[1] + p.n[2] * q.n[2] < cth) continue;
+                        const float* fb = &Tf[(size_t)o.pi * 3u];
+                        double d2 = 0.0;                                 /* окраска обоих */
+                        for (int c = 0; c < 3; c++) { const double d = (double)fa[c] - (double)fb[c]; d2 += d * d; }
+                        double wf = exp(-d2 / (hw * hw));
+                        {                                                /* игра красит эту вершину у обоих одним цветом (не чёрным) - она общая */
+                            const unsigned char* ca = &L.col[(size_t)(p.id - 1) * 12u + (size_t)r.vi * 3u];
+                            const unsigned char* cb = &L.col[(size_t)(q.id - 1) * 12u + (size_t)o.vi * 3u];
+                            int dm = 0, mx = 0;
+                            for (int c = 0; c < 3; c++) {
+                                const int d = (int)ca[c] - (int)cb[c];
+                                dm = std::max(dm, d < 0 ? -d : d);
+                                mx = std::max(mx, (int)std::max(ca[c], cb[c]));
+                            }
+                            const double u = (double)dm / (4.0 + 0.06 * (double)mx);
+                            if (mx >= 13 && u < 1.0) wf = std::max(wf, (1.0 - u * u) * (1.0 - u * u));
+                        }
+                        if (wf < 1e-3) continue;                         /* другая окраска - тон свой */
+                        float ib[3], pa[3], dd[3];                       /* стена у вершины: отрезок над обоими, от одного к другому */
+                        const float* mc = &cen[(size_t)o.pi * 3u];
+                        for (int c = 0; c < 3; c++) ib[c] = mc[c] - o.x[c];
+                        const float l = sqrtf(ib[0] * ib[0] + ib[1] * ib[1] + ib[2] * ib[2]);
+                        for (int c = 0; c < 3; c++) {
+                            ib[c] = l > 1e-3f ? ib[c] / l : 0.f;
+                            pa[c] = r.x[c] + ia[c] * kIn + p.n[c] * kLift;
+                            dd[c] = o.x[c] + ib[c] * kIn + q.n[c] * kLift - pa[c];
+                        }
+                        if (lm_hit(B, pa, dd, 1.f, p.id)) continue;
+                        const int gb = pkey[(size_t)o.pi];
+                        const double w = (double)o.a * wf;
+                        for (int c = 0; c < 3; c++) s4[c] += w * (double)Kv[(size_t)gb * 3u + (size_t)c];
+                        s4[3] += w * gmv[(size_t)gb];
+                        sw += w;
+                        mix[(size_t)r.pi] = 1;
+                    }
+                }
+        float* tv = &TV[(size_t)r.pi * 16u + (size_t)r.vi * 4u];
+        for (int c = 0; c < 4; c++) tv[c] = (float)(s4[c] / sw);
+    }
+    int n = 0;
+    for (size_t i = 0; i < P.size(); i++) {
+        if (mix[i]) n++;
+        else TV[i * 16u + 3u] = -1.f;
+    }
+    return n;
+}
+/* после прямого света (Ed: W*H*3, на месте становится итогом): отскок, тон, половинные float в L.E. 0 - отменено */
+/* 12.11.2026 (S38h): Bk - заслонённый свет ламп в текселях (пусто - сила теней 1), Pl - яркость нарисованного в текселях (пусто - без
+ * нарисованной светотени) */
+static int rl_finish(LmMap& L, const LmBvh& B, const std::vector<LmPt>& P, std::vector<float>& Ed, std::vector<float>& Bk,
+                     const std::vector<float>& Pl) {
+    const int W = L.W, tot = L.tot;
+    LARGE_INTEGER qf, q0, q1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    std::vector<float>& Et = Ed;                                         /* свет итог: прямой + отражённый (после сбора), × тон */
+    if (L.bounce > 0.f && L.brays > 0 && L.nbounce > 0 && !P.empty()) {
+        std::vector<int> pidx((size_t)tot + 2, -1);
+        for (size_t i = 0; i < P.size(); i++) if (P[i].id >= 0 && P[i].id <= tot) pidx[(size_t)P[i].id] = (int)i;
+        /* место точки x на полигоне p в его текселях (s, t - в пределах полигона) и свет S там (S - W*H*3 на тексель): для первого
+         * отскока S - прямой свет, для следующих (10.11 ночь) - свет прошлого отскока на текселях */
+        auto stAt = [&](const LmPt& p, const float* x, float* st) {
+            const float r[3] = { x[0] - p.o[0], x[1] - p.o[1], x[2] - p.o[2] };
+            float s = p.w > 1e-3f ? (r[0] * p.U[0] + r[1] * p.U[1] + r[2] * p.U[2]) * (float)(p.cols - 1) / p.w : 0.f;
+            float t = p.h > 1e-3f ? (r[0] * p.V[0] + r[1] * p.V[1] + r[2] * p.V[2]) * (float)(p.rows - 1) / p.h : 0.f;
+            s = s < 0.f ? 0.f : (s > (float)(p.cols - 1) ? (float)(p.cols - 1) : s);
+            t = t < 0.f ? 0.f : (t > (float)(p.rows - 1) ? (float)(p.rows - 1) : t);
+            st[0] = s; st[1] = t;
+        };
+        auto lightAt = [&](const float* S, const LmPt& p, float s, float t, float* out) {
+            const int s0 = (int)s, t0 = (int)t, s1 = s0 + 1 < p.cols ? s0 + 1 : s0, t1 = t0 + 1 < p.rows ? t0 + 1 : t0;
+            const float fs = s - (float)s0, ft = t - (float)t0;
+            const size_t a = ((size_t)(p.y0 + t0) * (size_t)W + (size_t)(p.x0 + s0)) * 3u, b = ((size_t)(p.y0 + t0) * (size_t)W + (size_t)(p.x0 + s1)) * 3u;
+            const size_t c = ((size_t)(p.y0 + t1) * (size_t)W + (size_t)(p.x0 + s0)) * 3u, d = ((size_t)(p.y0 + t1) * (size_t)W + (size_t)(p.x0 + s1)) * 3u;
+            for (int q = 0; q < 3; q++)
+                out[q] = (S[a + q] * (1.f - fs) + S[b + q] * fs) * (1.f - ft) + (S[c + q] * (1.f - fs) + S[d + q] * fs) * ft;
+        };
+        std::vector<int> gc(P.size()), gr(P.size());
+        std::vector<long long> goff(P.size() + 1, 0);
+        long long ng = 0;
+        for (size_t i = 0; i < P.size(); i++) {
+            gc[i] = std::max(2, std::min(24, (int)ceilf(P[i].w / 400.f) + 1));
+            gr[i] = std::max(2, std::min(24, (int)ceilf(P[i].h / 400.f) + 1));
+            goff[i] = ng; ng += (long long)gc[i] * gr[i] * (P[i].two ? 2 : 1);
+        }
+        int nr = L.brays;
+        while (nr > 16 && ng * nr > 6000000LL) nr -= 8;                 /* до ~6 млн лучей на комнату */
+        L.brays = nr; L.ngath = (int)ng;
+        std::vector<float> hs((size_t)nr * 2);                           /* точки Хаммерсли: радиус и угол */
+        for (int r = 0; r < nr; r++) {
+            unsigned b = (unsigned)r;
+            b = (b << 16) | (b >> 16); b = ((b & 0x55555555u) << 1) | ((b & 0xAAAAAAAAu) >> 1); b = ((b & 0x33333333u) << 2) | ((b & 0xCCCCCCCCu) >> 2);
+            b = ((b & 0x0F0F0F0Fu) << 4) | ((b & 0xF0F0F0F0u) >> 4); b = ((b & 0x00FF00FFu) << 8) | ((b & 0xFF00FF00u) >> 8);
+            hs[(size_t)r * 2] = ((float)r + 0.5f) / (float)nr; hs[(size_t)r * 2 + 1] = (float)b * 2.3283064e-10f;
+        }
+        /* 10.11 ночь (relight): N отскоков (DC_ROOM_RELIGHT_BOUNCES). Отскок b - те же точки сбора и те же лучи, тот же альбедо,
+         * свет в месте попадания - свет отскока b-1 на текселях (до тона); итог = прямой + все отскоки. Попадания лучей первого
+         * отскока (полигон и место в его текселях) запоминаются, следующие берут их без трассировки; памяти не хватило или
+         * DC_ROOM_RELIGHT_BOUNCE_CACHE=0 - те же лучи трассируются заново (итог тот же, байт в байт) */
+        const int NB = L.nbounce;
+        struct RlHit { int pj; float s, t; };
+        std::vector<RlHit> hit;
+        if (NB > 1 && rl_bounce_cache_env()) { try { hit.resize((size_t)ng * (size_t)nr); } catch (...) { std::vector<RlHit>().swap(hit); } }
+        L.bcache = hit.empty() ? 0 : 1;
+        const float gin = L.gin;                                         /* 10.11 ночь: стыки (rl_edge_in_env) */
+        std::vector<unsigned char> gbad;                                 /* точка сбора внутри чужой геометрии */
+        if (gin > 0.f) gbad.assign((size_t)ng, 0);
+        std::vector<float> G((size_t)ng * 3u, 0.f), Bprev, Bcur;
+        long long traced = 0;
+        const unsigned hc = std::thread::hardware_concurrency();
+        int K = (int)(hc / 2u);
+        if (K < 1) K = 1;
+        if (K > 8) K = 8;
+        for (int bi = 1; bi <= NB; bi++) {
+            const float* S = bi == 1 ? Ed.data() : Bprev.data();
+            const int trace = bi == 1 || hit.empty(), store = bi == 1 && !hit.empty();
+            std::atomic<int> next{ 0 };
+            std::atomic<long long> rays{ 0 };
+            auto work = [&]() {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                long long cnt = 0;
+                for (;;) {
+                    if (s_lmCancel.load()) break;
+                    const int i = next.fetch_add(1);
+                    if (i >= (int)P.size()) break;
+                    const LmPt& p = P[(size_t)i];
+                    const float* v = &L.v12[(size_t)(p.id - 1) * 12];
+                    const int nv = (L.meta[(size_t)(p.id - 1)] & 4u) ? 4 : 3;
+                    const int sides = p.two ? 2 : 1;
+                    for (int sd = 0; sd < sides; sd++) {
+                        const float sg = sd ? -1.f : 1.f;
+                        for (int gy = 0; gy < gr[(size_t)i]; gy++)
+                            for (int gx = 0; gx < gc[(size_t)i]; gx++) {
+                                const size_t gi = (size_t)goff[(size_t)i] + ((size_t)sd * (size_t)gr[(size_t)i] + (size_t)gy) * (size_t)gc[(size_t)i] + (size_t)gx;
+                                float sum[3] = { 0.f, 0.f, 0.f };
+                                if (!trace) {                            /* отскок 2+ по запомненным попаданиям */
+                                    const RlHit* hr = &hit[gi * (size_t)nr];
+                                    for (int r = 0; r < nr; r++) {
+                                        if (hr[r].pj < 0) continue;
+                                        float e[3]; lightAt(S, P[(size_t)hr[r].pj], hr[r].s, hr[r].t, e);
+                                        for (int c = 0; c < 3; c++) sum[c] += e[c];
+                                    }
+                                } else {
+                                    float s[3], q[3];
+                                    const float fu = (float)gx / (float)(gc[(size_t)i] - 1) * p.w, fv = (float)gy / (float)(gr[(size_t)i] - 1) * p.h;
+                                    if (gin > 0.f) rl_inset_at(p, v, nv, gin, fu, fv, q);   /* внутрь от рёбер */
+                                    else {
+                                        for (int c = 0; c < 3; c++) s[c] = p.o[c] + p.U[c] * fu + p.V[c] * fv;
+                                        lm_closest_poly(s, v, nv, q);
+                                    }
+                                    int nback = 0;
+                                    unsigned hsd = (unsigned)p.id * 2654435761u ^ (unsigned)gx * 73856093u ^ (unsigned)gy * 19349663u ^ (unsigned)sd * 83492791u;
+                                    hsd ^= hsd >> 15; hsd *= 2246822519u; hsd ^= hsd >> 13; hsd *= 3266489917u; hsd ^= hsd >> 16;
+                                    const float rot = (float)(hsd & 0xFFFFu) / 65536.f, rot2 = (float)(hsd >> 16) / 65536.f;
+                                    const float ro[3] = { q[0] + p.n[0] * 4.f * sg, q[1] + p.n[1] * 4.f * sg, q[2] + p.n[2] * 4.f * sg };
+                                    for (int r = 0; r < nr; r++) {
+                                        RlHit* hw = store ? &hit[gi * (size_t)nr + (size_t)r] : nullptr;
+                                        if (hw) hw->pj = -1;
+                                        float u1 = hs[(size_t)r * 2] + rot2; if (u1 >= 1.f) u1 -= 1.f;
+                                        const float ph = 6.2831853f * (hs[(size_t)r * 2 + 1] + rot);
+                                        const float rr = sqrtf(u1), lx = rr * cosf(ph), ly = rr * sinf(ph), lz = sqrtf(std::max(0.f, 1.f - u1)) * sg;
+                                        const float d[3] = { p.U[0] * lx + p.V[0] * ly + p.n[0] * lz, p.U[1] * lx + p.V[1] * ly + p.n[1] * lz,
+                                                             p.U[2] * lx + p.V[2] * ly + p.n[2] * lz };
+                                        float th = 0.f;
+                                        cnt++;
+                                        const int hi = lm_hit_near(B, ro, d, 40000.f, p.id, &th);
+                                        if (hi < 0) continue;            /* в пустоту (небо ночи) - ничего */
+                                        const int pid = B.t[(size_t)hi].id;
+                                        const int pj = (pid >= 0 && pid <= tot) ? pidx[(size_t)pid] : -1;
+                                        if (pj < 0) continue;
+                                        const LmPt& hp = P[(size_t)pj];
+                                        if (!hp.two && hp.n[0] * d[0] + hp.n[1] * d[1] + hp.n[2] * d[2] > 0.f) { nback++; continue; }   /* изнанка - тёмная */
+                                        const float x[3] = { ro[0] + d[0] * th, ro[1] + d[1] * th, ro[2] + d[2] * th };
+                                        float st[2]; stAt(hp, x, st);
+                                        if (hw) { hw->pj = pj; hw->s = st[0]; hw->t = st[1]; }
+                                        float e[3]; lightAt(S, hp, st[0], st[1], e);
+                                        for (int c = 0; c < 3; c++) sum[c] += e[c];
+                                    }
+                                    if (!gbad.empty()) gbad[gi] = (nback * 10 >= nr * 3) ? 1 : 0;
+                                }
+                                float* g = &G[gi * 3u];
+                                for (int c = 0; c < 3; c++) g[c] = sum[c] / (float)nr * L.bounce;
+                            }
+                    }
+                }
+                rays += cnt;
+            };
+            std::vector<std::thread> th;
+            for (int i = 1; i < K; i++) { try { th.emplace_back(work); } catch (...) { break; } }
+            work();
+            for (auto& t : th) t.join();
+            traced += rays.load();
+            L.nbray = traced;
+            if (s_lmCancel.load()) return 0;
+            /* 10.11 ночь (стыки): точка внутри чужой геометрии - свет соседних точек своей сетки (волной от годных); вся сетка
+             * такая - как есть */
+            if (!gbad.empty()) {
+                int nbad = 0;
+                for (size_t i = 0; i < P.size(); i++) {
+                    const int cw = gc[i], ch = gr[i], sides = P[i].two ? 2 : 1, nc = cw * ch;
+                    for (int sd = 0; sd < sides; sd++) {
+                        const size_t g0 = (size_t)goff[i] + (size_t)sd * (size_t)nc;
+                        int bad = 0;
+                        for (int z = 0; z < nc; z++) bad += gbad[g0 + (size_t)z];
+                        if (!bad) continue;
+                        nbad += bad;
+                        if (bad == nc) continue;
+                        std::vector<unsigned char> ok((size_t)nc), ok2;
+                        for (int z = 0; z < nc; z++) ok[(size_t)z] = gbad[g0 + (size_t)z] ? 0 : 1;
+                        for (int pass = 0; pass < cw + ch; pass++) {
+                            ok2 = ok;
+                            int left = 0;
+                            for (int y = 0; y < ch; y++)
+                                for (int x = 0; x < cw; x++) {
+                                    const int z = y * cw + x;
+                                    if (ok[(size_t)z]) continue;
+                                    const int nbx[4] = { x - 1, x + 1, x, x }, nby[4] = { y, y, y - 1, y + 1 };
+                                    float s3[3] = { 0.f, 0.f, 0.f };
+                                    int n = 0;
+                                    for (int k = 0; k < 4; k++) {
+                                        if (nbx[k] < 0 || nbx[k] >= cw || nby[k] < 0 || nby[k] >= ch) continue;
+                                        const int zz = nby[k] * cw + nbx[k];
+                                        if (!ok[(size_t)zz]) continue;
+                                        for (int c = 0; c < 3; c++) s3[c] += G[(g0 + (size_t)zz) * 3u + (size_t)c];
+                                        n++;
+                                    }
+                                    if (n) { for (int c = 0; c < 3; c++) G[(g0 + (size_t)z) * 3u + (size_t)c] = s3[c] / (float)n; ok2[(size_t)z] = 1; }
+                                    else left++;
+                                }
+                            ok.swap(ok2);
+                            if (!left) break;
+                        }
+                    }
+                }
+                if (bi == 1) L.nbad = nbad;
+            }
+            /* сетка: сгладить [1 2 1] по строкам и столбцам, растянуть на тексели полигона (у двустороннего - среднее двух сторон);
+             * в итог, а если будет следующий отскок - и в свет этого отскока на текселях */
+            float* dst = nullptr;
+            if (bi < NB) { Bcur.assign(Ed.size(), 0.f); dst = Bcur.data(); }
+            for (size_t i = 0; i < P.size(); i++) {
+                const LmPt& p = P[i];
+                const int cw = gc[i], ch = gr[i], sides = p.two ? 2 : 1;
+                std::vector<float> g((size_t)cw * ch * 3u, 0.f), tmp((size_t)cw * ch * 3u);
+                for (int sd = 0; sd < sides; sd++)
+                    for (size_t z = 0; z < (size_t)cw * ch * 3u; z++) g[z] += G[(size_t)goff[i] * 3u + (size_t)sd * cw * ch * 3u + z] / (float)sides;
+                if (cw >= 3) {
+                    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) for (int c = 0; c < 3; c++) {
+                        const int xl = x > 0 ? x - 1 : x, xr = x + 1 < cw ? x + 1 : x;
+                        tmp[((size_t)y * cw + x) * 3 + c] = 0.25f * g[((size_t)y * cw + xl) * 3 + c] + 0.5f * g[((size_t)y * cw + x) * 3 + c] + 0.25f * g[((size_t)y * cw + xr) * 3 + c];
+                    }
+                    g.swap(tmp);
+                }
+                if (ch >= 3) {
+                    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) for (int c = 0; c < 3; c++) {
+                        const int yu = y > 0 ? y - 1 : y, yd = y + 1 < ch ? y + 1 : y;
+                        tmp[((size_t)y * cw + x) * 3 + c] = 0.25f * g[((size_t)yu * cw + x) * 3 + c] + 0.5f * g[((size_t)y * cw + x) * 3 + c] + 0.25f * g[((size_t)yd * cw + x) * 3 + c];
+                    }
+                    g.swap(tmp);
+                }
+                for (int jy = 0; jy < p.rows; jy++)
+                    for (int ix = 0; ix < p.cols; ix++) {
+                        const float fx = p.cols > 1 ? (float)ix * (float)(cw - 1) / (float)(p.cols - 1) : 0.f;
+                        const float fy = p.rows > 1 ? (float)jy * (float)(ch - 1) / (float)(p.rows - 1) : 0.f;
+                        const int x0 = std::min((int)fx, cw - 1), y0 = std::min((int)fy, ch - 1), x1 = std::min(x0 + 1, cw - 1), y1 = std::min(y0 + 1, ch - 1);
+                        const float ax = fx - (float)x0, ay = fy - (float)y0;
+                        const size_t o = ((size_t)(p.y0 + jy) * (size_t)W + (size_t)(p.x0 + ix)) * 3u;
+                        for (int c = 0; c < 3; c++) {
+                            const float val = (g[((size_t)y0 * cw + x0) * 3 + c] * (1.f - ax) + g[((size_t)y0 * cw + x1) * 3 + c] * ax) * (1.f - ay)
+                                            + (g[((size_t)y1 * cw + x0) * 3 + c] * (1.f - ax) + g[((size_t)y1 * cw + x1) * 3 + c] * ax) * ay;
+                            Et[o + c] += val;
+                            if (dst) dst[o + c] += val;
+                        }
+                    }
+            }
+            if (dst) Bprev.swap(Bcur);
+            if (bi == 1) { LARGE_INTEGER qb; QueryPerformanceCounter(&qb); L.msB1 = (double)(qb.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart; }
+        }
+    }
+    std::vector<float> Tt, Tf;                                           /* 12.11.2026 (S38j): тон в текселе, окраска полигона - для сшивки */
+    if (L.tint && L.mat.size() >= (size_t)tot && L.col.size() >= (size_t)tot * 12u) {
+        /* 10.11 ночь: группа - материал, сторона и окраска полигона (rl_tint_split_env); K группы - от групп той же стороны того же
+         * материала с весом окраски (ширина 0 - все с весом 1: один K на материал и сторону, как было) */
+        const double tsw = (double)rl_tint_split_env();
+        const int nanOk = lm_nan_fix_env();                              /* 10.11 ночь: в суммах тона только числа */
+        long long nanT = 0;
+        struct Acc { unsigned mat; int cls; unsigned code; double sp[3], se[3], sa, sf[3]; };
+        std::vector<Acc> acc;
+        std::vector<int> pkey(P.size(), -1);
+        if (rl_flat_env() > 0.f) Tf.assign(P.size() * 3u, 1.f);         /* 12.11.2026 (S38j): окраска полигона (rl_tint_feat) */
+        for (size_t i = 0; i < P.size(); i++) {
+            const LmPt& p = P[i];
+            const int k = p.id - 1;
+            const unsigned m = L.mat[(size_t)k];
+            if (m == 0xFFFFFFFFu) continue;
+            /* сторона: 0 пол (лицом вверх, -Y), 1 потолок, 2 стена; у двустороннего 3 - лежит, 2 - стоит */
+            const int cls = p.two ? (fabsf(p.n[1]) > 0.7f ? 3 : 2) : (p.n[1] < -0.7f ? 0 : (p.n[1] > 0.7f ? 1 : 2));
+            double pc[3] = { 0.0, 0.0, 0.0 };
+            const int nv = (L.meta[(size_t)k] & 4u) ? 4 : 3;
+            for (int q = 0; q < nv; q++) for (int c = 0; c < 3; c++) pc[c] += (double)L.col[(size_t)k * 12u + (size_t)q * 3u + (size_t)c] / 128.0 / (double)nv;
+            double fe[3];
+            rl_tint_feat(pc, fe);
+            if (!Tf.empty()) for (int c = 0; c < 3; c++) Tf[i * 3u + (size_t)c] = (float)fe[c];
+            const unsigned code = rl_tint_code(fe);
+            int a = -1;
+            for (size_t j = 0; j < acc.size(); j++) if (acc[j].mat == m && acc[j].cls == cls && acc[j].code == code) { a = (int)j; break; }
+            if (a < 0) { Acc z{}; z.mat = m; z.cls = cls; z.code = code; acc.push_back(z); a = (int)acc.size() - 1; }
+            pkey[i] = a;
+            const float* v = &L.v12[(size_t)k * 12];
+            auto triA = [&](int i0, int i1, int i2) -> double {
+                const double e1[3] = { v[i1 * 3] - v[i0 * 3], v[i1 * 3 + 1] - v[i0 * 3 + 1], v[i1 * 3 + 2] - v[i0 * 3 + 2] };
+                const double e2[3] = { v[i2 * 3] - v[i0 * 3], v[i2 * 3 + 1] - v[i0 * 3 + 1], v[i2 * 3 + 2] - v[i0 * 3 + 2] };
+                const double cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
+                return 0.5 * sqrt(cx * cx + cy * cy + cz * cz);
+            };
+            const double area = triA(0, 1, 2) + (nv == 4 ? triA(1, 3, 2) : 0.0);
+            double ec[3] = { 0.0, 0.0, 0.0 }, nt = 0.0;
+            for (int jy = 0; jy < p.rows; jy++)
+                for (int ix = 0; ix < p.cols; ix++) {
+                    const size_t o = ((size_t)(p.y0 + jy) * (size_t)W + (size_t)(p.x0 + ix)) * 3u;
+                    if (!(Et[o] == Et[o] && Et[o + 1] == Et[o + 1] && Et[o + 2] == Et[o + 2])) { nanT++; if (nanOk) continue; }
+                    for (int c = 0; c < 3; c++) ec[c] += Et[o + c];
+                    nt += 1.0;
+                }
+            if (!nanOk) nt = (double)p.cols * (double)p.rows;
+            for (int c = 0; c < 3; c++) {
+                if (nt > 0.0) { acc[(size_t)a].sp[c] += area * pc[c]; acc[(size_t)a].se[c] += area * ec[c] / nt; }
+                acc[(size_t)a].sf[c] += area * fe[c];
+            }
+            acc[(size_t)a].sa += area;
+        }
+        if (nanT > 0)
+            std::fprintf(stderr, "relight: ST%03X - %lld points of the light are not a number before the material tone (black on the map; %s)%c",
+                         (unsigned)L.room, nanT, nanOk ? "the tone counts the others" : "the tone of their materials is lost", 10);
+        auto wOf = [&](const double* fa, const double* fb) -> double {     /* вес окраски fb для окраски fa */
+            if (!(tsw > 0.0)) return 1.0;
+            double d2 = 0.0;
+            for (int c = 0; c < 3; c++) { const double d = fa[c] - fb[c]; d2 += d * d; }
+            return exp(-d2 / (tsw * tsw));
+        };
+        std::vector<RlTint> file;
+        const int fver = L.src != 1 ? rl_tint_load(L.room, file, nullptr, nullptr) : 0;
+        const int fromFile = fver != 0;
+        std::vector<float> Kv(acc.size() * 3u, 1.f);
+        for (size_t j = 0; j < acc.size(); j++) {
+            double fj[3];
+            for (int c = 0; c < 3; c++) fj[c] = acc[j].sa > 0.0 ? acc[j].sf[c] / acc[j].sa : 1.0;
+            int got = 0;
+            if (fver == 2) {                                             /* эталон по группам: K из его сумм, с весом окраски */
+                double sp[3] = { 0.0, 0.0, 0.0 }, se[3] = { 0.0, 0.0, 0.0 }, sa = 0.0, wmx = 0.0;
+                for (const RlTint& t : file) {
+                    if (t.mat != acc[j].mat || t.cls != acc[j].cls) continue;
+                    const double w = wOf(fj, t.f);
+                    if (w < 1e-6) continue;
+                    if (w > wmx) wmx = w;
+                    for (int c = 0; c < 3; c++) { sp[c] += w * t.sp[c]; se[c] += w * t.se[c]; }
+                    sa += w * t.sa;
+                }
+                if (wmx >= 0.1) {                                        /* в эталоне есть полигоны, окрашенные как эти */
+                    for (int c = 0; c < 3; c++) Kv[j * 3 + c] = se[c] > 1e-6 * sa ? (float)(sp[c] / se[c]) : 1.f;
+                    got = 1;
+                }
+            } else if (fver == 1) {                                      /* старый файл: один K на материал и сторону */
+                int groups = 0;
+                for (size_t q = 0; q < acc.size(); q++) if (acc[q].mat == acc[j].mat && acc[q].cls == acc[j].cls) groups++;
+                if (groups == 1 || !(tsw > 0.0))                         /* годится, если окраска у них одна (или тон и так один) */
+                    for (const RlTint& t : file)
+                        if (t.mat == acc[j].mat && t.cls == acc[j].cls) { for (int c = 0; c < 3; c++) Kv[j * 3 + c] = t.k[c]; got = 1; break; }
+            }
+            if (got) { L.ntintFile++; continue; }
+            double sp[3] = { 0.0, 0.0, 0.0 }, se[3] = { 0.0, 0.0, 0.0 }, sa = 0.0;
+            for (size_t q = 0; q < acc.size(); q++) {
+                if (acc[q].mat != acc[j].mat || acc[q].cls != acc[j].cls) continue;
+                double fq[3];
+                for (int c = 0; c < 3; c++) fq[c] = acc[q].sa > 0.0 ? acc[q].sf[c] / acc[q].sa : 1.0;
+                const double w = q == j ? 1.0 : wOf(fj, fq);
+                if (w < 1e-6) continue;
+                for (int c = 0; c < 3; c++) { sp[c] += w * acc[q].sp[c]; se[c] += w * acc[q].se[c]; }
+                sa += w * acc[q].sa;
+            }
+            for (int c = 0; c < 3; c++) Kv[j * 3 + c] = se[c] > 1e-6 * sa ? (float)(sp[c] / se[c]) : 1.f;
+            L.ntintHere++;
+        }
+        L.ntint = (int)acc.size();
+        if (L.src != 1 && !fromFile && !acc.empty()) {
+            /* свет студии или мода, а эталона auto-light нет: тон считается от этого света, но общая яркость остаётся его (иначе
+             * правки ламп игрока гасились бы целиком) - K × s, где s возвращает среднюю яркость комнаты */
+            double se = 0.0, sk = 0.0;
+            for (size_t j = 0; j < acc.size(); j++) {
+                const double le = 0.299 * acc[j].se[0] + 0.587 * acc[j].se[1] + 0.114 * acc[j].se[2];
+                const double lk = 0.299 * acc[j].se[0] * Kv[j * 3] + 0.587 * acc[j].se[1] * Kv[j * 3 + 1] + 0.114 * acc[j].se[2] * Kv[j * 3 + 2];
+                se += le; sk += lk;
+            }
+            const float s = sk > 1e-9 ? (float)(se / sk) : 1.f;
+            for (float& k : Kv) k *= s;
+            L.tintNorm = s;
+        }
+        if (L.src == 1 && !s_lmCancel.load()) {                          /* эталон: auto-light - в RoomBake\tint */
+            char dir[700], path[700];
+            rl_tint_path(L.room, dir, sizeof dir, 1); rl_tint_path(L.room, path, sizeof path, 0);
+            CreateDirectoryA(dir, nullptr);
+            /* 10.11 ночь: эталон пишет и часть модели комнаты (первый кадр через дверь, временная модель) - она не заменяет эталон
+             * большей модели того же света (в ST506 модель D9270358 заменила файл целой комнаты) */
+            double myA = 0.0;
+            for (size_t j = 0; j < acc.size(); j++) myA += acc[j].sa;
+            std::vector<RlTint> had;
+            unsigned hadLsig = 0u; double hadA = 0.0;
+            L.tintKept = rl_tint_load(L.room, had, &hadLsig, &hadA) == 2 && hadLsig == L.lsig && hadA > myA * 1.001 ? 1 : 0;
+            FILE* f = L.tintKept ? nullptr : fopen(path, "wb");
+            if (f) {
+                std::fprintf(f, "DCTINT2 ST%03X model %08X lsig %08X area %.0f split %.2f bounce %.2f bounces %d - material tone of the auto-light bake by groups: material (tpage | clut << 16), side (0 floor, 1 ceiling, 2 wall, 3 lying two-sided), painted colour code; the sums over the group's polygons by area: painted rgb, light rgb, area, painted colour (rgb / its max); the group's K\n",
+                             (unsigned)L.room, L.msig, L.lsig, myA, tsw, L.bounce, L.bounce > 0.f ? L.nbounce : 0);
+                for (size_t j = 0; j < acc.size(); j++) {
+                    const double s = acc[j].sa > 0.0 ? 1.0 / acc[j].sa : 0.0;
+                    std::fprintf(f, "%08X %d %03X %.7g %.7g %.7g %.7g %.7g %.7g %.0f %.4f %.4f %.4f %.5f %.5f %.5f\n", acc[j].mat, acc[j].cls, acc[j].code,
+                                 acc[j].sp[0], acc[j].sp[1], acc[j].sp[2], acc[j].se[0], acc[j].se[1], acc[j].se[2], acc[j].sa,
+                                 acc[j].sf[0] * s, acc[j].sf[1] * s, acc[j].sf[2] * s, Kv[j * 3], Kv[j * 3 + 1], Kv[j * 3 + 2]);
+                }
+                fclose(f);
+            }
+        }
+        /* 12.11.2026 (S38h, игрок: «ножки у сидений, и вход в вентиляцию они из таких металлических, превратились просто в серый
+         * монотонный цвет. Как будто без текстур стали»; «Без нового освещения окружение реально выглядит лучше... глубина испорчена,
+         * светотень испорчена»): K группы - одна средняя яркость нарисованного на всю группу, а блики и тени, нарисованные в вершинах
+         * (металл, рёбра, глубина), пропадали. Нарисованная светотень p (lights.json "look" "painted", 0..1): тексель × (нарисованное
+         * в нём / среднее нарисованное группы)^p - поверх света ламп; 0 - как было */
+        const float pp = Pl.empty() ? 0.f : std::min(1.f, std::max(0.f, L.painted));
+        std::vector<double> gmv(acc.size(), 0.0);                        /* среднее нарисованное группы */
+        for (size_t j = 0; j < acc.size(); j++)
+            gmv[j] = acc[j].sa > 0.0 ? (0.299 * acc[j].sp[0] + 0.587 * acc[j].sp[1] + 0.114 * acc[j].sp[2]) / acc[j].sa : 0.0;
+        std::vector<float> TV;                                           /* 12.11.2026 (S38j): тон плоских соседей по вершинам */
+        const float fdeg = rl_flat_env() > 0.f ? std::max(rl_flat_env(), L.smooth) : 0.f;
+        L.ntonev = fdeg > 0.f && !Tf.empty() ? rl_tone_verts(L, B, P, pkey, Kv, gmv, Tf, fdeg, TV) : 0;
+        if (rl_flat_env() > 0.f) Tt.assign(Et.size(), 1.f);
+        for (size_t i = 0; i < P.size(); i++) {
+            if (pkey[i] < 0) continue;
+            const float* k3 = &Kv[(size_t)pkey[i] * 3u];
+            const LmPt& p = P[i];
+            const double gm = gmv[(size_t)pkey[i]];
+            const float* tv = (!TV.empty() && TV[i * 16u + 3u] >= 0.f) ? &TV[i * 16u] : nullptr;
+            const float* v = &L.v12[(size_t)(p.id - 1) * 12];
+            const int nv = (L.meta[(size_t)(p.id - 1)] & 4u) ? 4 : 3;
+            const float tu = p.cols > 1 ? p.w / (float)(p.cols - 1) : 0.f, tw = p.rows > 1 ? p.h / (float)(p.rows - 1) : 0.f;
+            for (int jy = 0; jy < p.rows; jy++)
+                for (int ix = 0; ix < p.cols; ix++) {
+                    const size_t t = (size_t)(p.y0 + jy) * (size_t)W + (size_t)(p.x0 + ix), o = t * 3u;
+                    float k[3] = { k3[0], k3[1], k3[2] };
+                    double gt = gm;
+                    if (tv) {                                            /* тон в текселе - по долям вершин (как нарисованное, Pl) */
+                        float s[3], q[3], bw[4];
+                        for (int c = 0; c < 3; c++) s[c] = p.o[c] + p.U[c] * ((float)ix * tu) + p.V[c] * ((float)jy * tw);
+                        lm_closest_poly(s, v, nv, q);
+                        rl_bary(v, nv, q, bw);
+                        for (int c = 0; c < 3; c++) k[c] = tv[c] * bw[0] + tv[4 + c] * bw[1] + tv[8 + c] * bw[2] + tv[12 + c] * bw[3];
+                        gt = (double)(tv[3] * bw[0] + tv[7] * bw[1] + tv[11] * bw[2] + tv[15] * bw[3]);
+                    }
+                    float d = 1.f;
+                    if (pp > 0.f && gt > 1e-4 && Pl[t] >= 0.f) {
+                        d = (float)((double)Pl[t] / gt);
+                        d = d < 0.0625f ? 0.0625f : (d > 8.f ? 8.f : d);   /* у почти чёрной вершины или почти пустого среднего - до 16 раз */
+                        d = powf(d, pp);
+                    }
+                    for (int c = 0; c < 3; c++) Et[o + c] *= k[c] * d;
+                    if (!Bk.empty()) for (int c = 0; c < 3; c++) Bk[o + c] *= k[c] * d;
+                    if (!Tt.empty()) for (int c = 0; c < 3; c++) Tt[o + c] = k[c];
+                }
+        }
+    }
+    if (!Bk.empty()) {
+        /* 12.11.2026 (S38h, игрок: «И тени у света можешь дать мне опцию, чтобы их усиливать, эти тени? ...ползунком... насколько тень
+         * сильна. Потому что сейчас, видишь, они супер бледные тени в сравнении с тем, как выглядят предмет внизу»): в тени лампы
+         * остаются ambient и отражённый свет. Сила теней s (lights.json "look" "shadow", 0..10): s > 1 - тексель × (свет / (свет +
+         * заслонённый))^(s - 1): освещённое как было, тень темнее тем больше, чем больше света лампы она заслоняет; s < 1 -
+         * заслонённого возвращается (1 - s), 0 - теней нет */
+        const float s = std::min(10.f, std::max(0.f, L.shadow));
+        for (const LmPt& p : P)
+            for (int jy = 0; jy < p.rows; jy++)
+                for (int ix = 0; ix < p.cols; ix++) {
+                    const size_t o = ((size_t)(p.y0 + jy) * (size_t)W + (size_t)(p.x0 + ix)) * 3u;
+                    float* e = &Et[o];
+                    const float* b = &Bk[o];
+                    if (s < 1.f) { for (int c = 0; c < 3; c++) e[c] += (1.f - s) * b[c]; continue; }
+                    const float le = 0.299f * e[0] + 0.587f * e[1] + 0.114f * e[2], lb = 0.299f * b[0] + 0.587f * b[1] + 0.114f * b[2];
+                    if (!(lb > 1e-6f) || !(le >= 0.f)) continue;
+                    const float f = powf(le / (le + lb), s - 1.f);
+                    for (int c = 0; c < 3; c++) e[c] *= f;
+                }
+    }
+    {   /* 12.11.2026 (S38h): свет через общие рёбра соседей - гладко; (S38j) у плоских соседей (rl_flat_env) - всегда */
+        const float sdeg = std::max(L.smooth, rl_flat_env());
+        if (sdeg > 0.f) L.nstitch = rl_stitch(L, B, P, Et, Pl, Tt, Tf, sdeg);
+    }
+    for (const LmPt& p : P)                                              /* только тексели полигонов (щели между ними - как были) */
+        for (int jy = 0; jy < p.rows; jy++)
+            for (int ix = 0; ix < p.cols; ix++) {
+                const size_t o = (size_t)(p.y0 + jy) * (size_t)W + (size_t)(p.x0 + ix);
+                L.E[o * 4] = lm_half(Et[o * 3]); L.E[o * 4 + 1] = lm_half(Et[o * 3 + 1]); L.E[o * 4 + 2] = lm_half(Et[o * 3 + 2]); L.E[o * 4 + 3] = 0x3C00u;
+            }
+    QueryPerformanceCounter(&q1);
+    L.msBounce = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+    return s_lmCancel.load() ? 0 : 1;
+}
+/* 12.11.2026 (S38h): доли вершин полигона (3 или 4) в точке q на нём - у четырёхугольника в его треугольнике 0 1 2 или 1 3 2, где q
+ * глубже (у точки за краем - доли ближайшей точки края) */
+static void rl_bary(const float* v, int nv, const float* q, float* w) {
+    auto tri = [&](int ia, int ib, int ic, float* o) -> float {
+        const float* A = v + ia * 3;
+        const float e0[3] = { v[ib * 3] - A[0], v[ib * 3 + 1] - A[1], v[ib * 3 + 2] - A[2] };
+        const float e1[3] = { v[ic * 3] - A[0], v[ic * 3 + 1] - A[1], v[ic * 3 + 2] - A[2] };
+        const float r[3] = { q[0] - A[0], q[1] - A[1], q[2] - A[2] };
+        const float d00 = e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2], d01 = e0[0] * e1[0] + e0[1] * e1[1] + e0[2] * e1[2];
+        const float d11 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2];
+        const float d20 = r[0] * e0[0] + r[1] * e0[1] + r[2] * e0[2], d21 = r[0] * e1[0] + r[1] * e1[1] + r[2] * e1[2];
+        const float den = d00 * d11 - d01 * d01;
+        if (!(fabsf(den) > 1e-12f)) { o[0] = 1.f; o[1] = 0.f; o[2] = 0.f; return -1e30f; }
+        const float y = (d11 * d20 - d01 * d21) / den, z = (d00 * d21 - d01 * d20) / den;
+        o[0] = 1.f - y - z; o[1] = y; o[2] = z;
+        return std::min(o[0], std::min(o[1], o[2]));
+    };
+    float a[3], b[3];
+    const float ma = tri(0, 1, 2, a), mb = nv == 4 ? tri(1, 3, 2, b) : -1e30f;
+    w[0] = w[1] = w[2] = w[3] = 0.f;
+    if (nv == 4 && mb > ma) { w[1] = b[0]; w[3] = b[1]; w[2] = b[2]; }
+    else { w[0] = a[0]; w[1] = a[1]; w[2] = a[2]; }
+    float s = 0.f;
+    for (int i = 0; i < 4; i++) { if (!(w[i] > 0.f)) w[i] = 0.f; s += w[i]; }
+    if (s > 1e-6f) for (int i = 0; i < 4; i++) w[i] /= s;
+    else { w[0] = 1.f; w[1] = w[2] = w[3] = 0.f; }
+}
+/* 12.11.2026 (S38h, игрок: «края полигонов, они не сглаживаются светом, а наоборот становятся более выделенными... Можно как-то между
+ * полигонами все-таки сглаживать свет? Это комната ST10E»): у полигона карты один плоский n - соседние грани под небольшим углом
+ * (земля, камни, трубы) получали свет ступенями по рёбрам. Нормаль вершины - среднее (с весом угла при вершине) нормалей полигонов
+ * карты с той же вершиной (место с точностью до 1 ед.), что сходятся с этим под углом не больше L.smooth; в текселе - по долям вершин
+ * (rl_bary). Двусторонние - плоские. VN - 4 нормали на полигон P */
+static void rl_smooth_normals(const LmMap& L, const std::vector<LmPt>& P, std::vector<float>& VN) {
+    VN.assign(P.size() * 12u, 0.f);
+    struct Vk { long long x, y, z; int pi, vi; float a; };
+    std::vector<Vk> K;
+    K.reserve(P.size() * 4u);
+    const int ring4[4] = { 0, 1, 3, 2 }, ring3[3] = { 0, 1, 2 };
+    for (size_t i = 0; i < P.size(); i++) {
+        const LmPt& p = P[i];
+        for (int j = 0; j < 4; j++) for (int c = 0; c < 3; c++) VN[i * 12u + (size_t)j * 3u + (size_t)c] = p.n[c];
+        if (p.two) continue;
+        const float* v = &L.v12[(size_t)(p.id - 1) * 12];
+        const int nv = (L.meta[(size_t)(p.id - 1)] & 4u) ? 4 : 3;
+        const int* rg = nv == 4 ? ring4 : ring3;
+        for (int e = 0; e < nv; e++) {
+            const int j = rg[e], jp = rg[(e + nv - 1) % nv], jn = rg[(e + 1) % nv];
+            float da[3], db[3];
+            for (int c = 0; c < 3; c++) { da[c] = v[jp * 3 + c] - v[j * 3 + c]; db[c] = v[jn * 3 + c] - v[j * 3 + c]; }
+            const float la = sqrtf(da[0] * da[0] + da[1] * da[1] + da[2] * da[2]), lb = sqrtf(db[0] * db[0] + db[1] * db[1] + db[2] * db[2]);
+            float ang = 0.f;
+            if (la > 1e-3f && lb > 1e-3f) {
+                float d = (da[0] * db[0] + da[1] * db[1] + da[2] * db[2]) / (la * lb);
+                d = d < -1.f ? -1.f : (d > 1.f ? 1.f : d);
+                ang = acosf(d);
+            }
+            Vk k;
+            k.x = (long long)floorf(v[j * 3] + 0.5f); k.y = (long long)floorf(v[j * 3 + 1] + 0.5f); k.z = (long long)floorf(v[j * 3 + 2] + 0.5f);
+            k.pi = (int)i; k.vi = j; k.a = ang > 1e-4f ? ang : 1e-4f;
+            K.push_back(k);
+        }
+    }
+    std::sort(K.begin(), K.end(), [](const Vk& a, const Vk& b) { return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.z < b.z; });
+    const float cth = cosf(std::min(90.f, std::max(0.f, L.smooth)) * 0.017453293f);
+    for (size_t s = 0; s < K.size();) {
+        size_t e = s + 1;
+        while (e < K.size() && K[e].x == K[s].x && K[e].y == K[s].y && K[e].z == K[s].z) e++;
+        if (e - s > 1)
+            for (size_t m = s; m < e; m++) {
+                const float* nm = P[(size_t)K[m].pi].n;
+                float sum[3] = { 0.f, 0.f, 0.f };
+                for (size_t r = s; r < e; r++) {
+                    const float* nr = P[(size_t)K[r].pi].n;
+                    if (K[r].pi != K[m].pi && nm[0] * nr[0] + nm[1] * nr[1] + nm[2] * nr[2] < cth) continue;
+                    for (int c = 0; c < 3; c++) sum[c] += nr[c] * K[r].a;
+                }
+                const float l = sqrtf(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
+                if (l > 1e-6f) for (int c = 0; c < 3; c++) VN[(size_t)K[m].pi * 12u + (size_t)K[m].vi * 3u + (size_t)c] = sum[c] / l;
+            }
+        s = e;
+    }
+}
+/* запекание: заслоняющие, полигоны под карту, их место в карте, свет и маска каждого текселя (несколько потоков) */
+static int lm_bake(LmMap& L) {
+    const int tot = L.tot;
+    if (tot <= 0 || (int)L.meta.size() < tot || L.v12.size() < (size_t)tot * 12u) return 0;
+    LmBvh B;
+    B.t.reserve((size_t)tot * 2);
+    for (int k = 0; k < tot; k++) {
+        const unsigned m = L.meta[(size_t)k];
+        if (!(m & 1u) || (m & (2u | 8u | 16u | 64u))) continue;         /* рисовалось, стоит, непрозрачное, без дыр, не спрятано */
+        const float* v = &L.v12[(size_t)k * 12];
+        const int nv = (m & 4u) ? 4 : 3;
+        for (int h = 0; h < (nv == 4 ? 2 : 1); h++) {
+            const int i0 = h ? 1 : 0, i1 = h ? 3 : 1, i2 = 2;
+            LmTri T;
+            for (int q = 0; q < 3; q++) { T.a[q] = v[i0 * 3 + q]; T.e1[q] = v[i1 * 3 + q] - T.a[q]; T.e2[q] = v[i2 * 3 + q] - T.a[q]; }
+            const float cx = T.e1[1] * T.e2[2] - T.e1[2] * T.e2[1], cy = T.e1[2] * T.e2[0] - T.e1[0] * T.e2[2], cz = T.e1[0] * T.e2[1] - T.e1[1] * T.e2[0];
+            if (cx * cx + cy * cy + cz * cz < 1e-2f) continue;
+            T.id = k + 1;
+            B.t.push_back(T);
+        }
+    }
+    L.nocc = (int)B.t.size();
+    lm_bvh_build(B);
+    if (s_lmCancel.load()) return 0;
+    using Pt = LmPt;                                                     /* 10.11 вечер: тот же полигон карты - и для отскока (rl_finish) */
+    std::vector<Pt> P;
+    P.reserve((size_t)tot);
+    const unsigned pex = L.relight ? (2u | 8u | 64u) : (2u | 8u | 32u | 64u);   /* relight: и двусторонние - свет с обеих сторон */
+    for (int k = 0; k < tot; k++) {
+        const unsigned m = L.meta[(size_t)k];
+        if (!(m & 1u) || (m & pex)) continue;                            /* рисовалось, стоит, непрозрачное, одностороннее, не спрятано */
+        const float* v = &L.v12[(size_t)k * 12];
+        const int nv = (m & 4u) ? 4 : 3;
+        float n[3] = { 0.f, 0.f, 0.f };
+        for (int h = 0; h < (nv == 4 ? 2 : 1); h++) {
+            const int i0 = h ? 1 : 0, i1 = h ? 3 : 1, i2 = 2;
+            const float e1[3] = { v[i1 * 3] - v[i0 * 3], v[i1 * 3 + 1] - v[i0 * 3 + 1], v[i1 * 3 + 2] - v[i0 * 3 + 2] };
+            const float e2[3] = { v[i2 * 3] - v[i0 * 3], v[i2 * 3 + 1] - v[i0 * 3 + 1], v[i2 * 3 + 2] - v[i0 * 3 + 2] };
+            n[0] += e1[1] * e2[2] - e1[2] * e2[1]; n[1] += e1[2] * e2[0] - e1[0] * e2[2]; n[2] += e1[0] * e2[1] - e1[1] * e2[0];
+        }
+        const float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (nl < 1e-2f) continue;
+        Pt p{};
+        p.id = k + 1;
+        p.two = (L.relight && (m & 32u)) ? 1 : 0;
+        for (int q = 0; q < 3; q++) p.n[q] = -L.sg * n[q] / nl;            /* лицо - как отсечение изнанки в обходе (gl_room_out) */
+        float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+        for (int i = 0; i < nv; i++) for (int q = 0; q < 3; q++) { lo[q] = std::min(lo[q], v[i * 3 + q]); hi[q] = std::max(hi[q], v[i * 3 + q]); }
+        int reach = L.relight;                                           /* relight: в карте весь полигон комнаты (свет - весь его) */
+        for (int b = 0; b < L.nb && !reach; b++) {
+            float d2 = 0.f;
+            for (int q = 0; q < 3; q++) { const float c = L.fx[b].c[q], o = c < lo[q] ? lo[q] - c : c > hi[q] ? c - hi[q] : 0.f; d2 += o * o; }
+            if (d2 < L.fx[b].R * L.fx[b].R) reach = 1;
+        }
+        if (!reach) continue;                                            /* свет ни одной лампы не достаёт - без карты, как было */
+        const int ring4[4] = { 0, 1, 3, 2 }, ring3[3] = { 0, 1, 2 };
+        const int* rg = nv == 4 ? ring4 : ring3;
+        float el = -1.f;
+        for (int e = 0; e < nv; e++) {                                   /* U - вдоль самого длинного ребра, в плоскости */
+            const int a = rg[e], b2 = rg[(e + 1) % nv];
+            float d[3] = { v[b2 * 3] - v[a * 3], v[b2 * 3 + 1] - v[a * 3 + 1], v[b2 * 3 + 2] - v[a * 3 + 2] };
+            const float dn = d[0] * p.n[0] + d[1] * p.n[1] + d[2] * p.n[2];
+            for (int q = 0; q < 3; q++) d[q] -= p.n[q] * dn;
+            const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (l > el) { el = l; for (int q = 0; q < 3; q++) p.U[q] = l > 1e-6f ? d[q] / l : 0.f; }
+        }
+        if (el < 1e-3f) continue;
+        p.V[0] = p.n[1] * p.U[2] - p.n[2] * p.U[1]; p.V[1] = p.n[2] * p.U[0] - p.n[0] * p.U[2]; p.V[2] = p.n[0] * p.U[1] - p.n[1] * p.U[0];
+        float umin = 1e30f, umax = -1e30f, vmin = 1e30f, vmax = -1e30f;
+        for (int i = 0; i < nv; i++) {
+            const float r[3] = { v[i * 3] - v[0], v[i * 3 + 1] - v[1], v[i * 3 + 2] - v[2] };
+            const float u = r[0] * p.U[0] + r[1] * p.U[1] + r[2] * p.U[2], w = r[0] * p.V[0] + r[1] * p.V[1] + r[2] * p.V[2];
+            umin = std::min(umin, u); umax = std::max(umax, u); vmin = std::min(vmin, w); vmax = std::max(vmax, w);
+        }
+        for (int q = 0; q < 3; q++) p.o[q] = v[q] + p.U[q] * umin + p.V[q] * vmin;
+        p.w = umax - umin; p.h = vmax - vmin;
+        {   /* 15.11.2026 (DC_LM_VERTEX): насколько вершины отходят от плоскости полигона - шар вершинной ступени (половина
+             * диагонали рамки x 1.5 + 64) покрывает отход до четверти диагонали + 64; здесь порог строже */
+            float md = 0.f;
+            for (int i = 1; i < nv; i++) {
+                const float d = fabsf((v[i * 3] - v[0]) * p.n[0] + (v[i * 3 + 1] - v[1]) * p.n[1] + (v[i * 3 + 2] - v[2]) * p.n[2]);
+                if (d > md) md = d;
+            }
+            p.planar = md <= 0.25f * sqrtf(p.w * p.w + p.h * p.h) + 32.f ? 1 : 0;
+        }
+        P.push_back(p);
+    }
+    float tau = L.tau;
+    long long total = 0;
+    for (int at = 0; at < 16; at++) {                                    /* больше LM_TEX_MAX текселей - шаг крупнее */
+        total = 0;
+        for (Pt& p : P) {
+            p.cols = std::max(2, std::min((int)LM_PATCH_MAX, (int)ceilf(p.w / tau) + 1));
+            p.rows = std::max(2, std::min((int)LM_PATCH_MAX, (int)ceilf(p.h / tau) + 1));
+            total += (long long)p.cols * p.rows;
+        }
+        if (total <= LM_TEX_MAX) break;
+        tau *= 1.25f;
+    }
+    if (total > LM_TEX_MAX || P.empty()) return 0;
+    L.tau = tau; L.npatch = (int)P.size(); L.ntex = total;
+    const int W = total <= 1024LL * 900 ? 1024 : 2048;                 /* полки: выше - раньше */
+    std::vector<int> ord(P.size());
+    for (size_t i = 0; i < ord.size(); i++) ord[i] = (int)i;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return P[(size_t)a].rows != P[(size_t)b].rows ? P[(size_t)a].rows > P[(size_t)b].rows
+                                                                                                    : P[(size_t)a].cols > P[(size_t)b].cols; });
+    int x = 0, y = 0, shh = 0;
+    for (int i : ord) {
+        Pt& p = P[(size_t)i];
+        if (x + p.cols > W) { y += shh; x = 0; shh = 0; }
+        p.x0 = x; p.y0 = y; x += p.cols;
+        if (p.rows > shh) shh = p.rows;
+    }
+    const int H = std::max(1, y + shh);
+    if (H > 4096) return 0;
+    L.W = W; L.H = H;
+    L.E.assign((size_t)W * (size_t)H * 4u, 0);
+    L.M.assign((size_t)W * (size_t)H * 2u, 0u);
+    L.TH = (tot + 1 + 255) / 256;
+    L.T.assign((size_t)LM_TW * (size_t)L.TH * 4u, 0.f);
+    for (const Pt& p : P) {                                              /* таблица: где полигон в карте */
+        const float su = p.w > 1e-3f ? (float)(p.cols - 1) / p.w : 0.f, sv = p.h > 1e-3f ? (float)(p.rows - 1) / p.h : 0.f;
+        float* t = &L.T[((size_t)(p.id / 256) * LM_TW + (size_t)(p.id % 256) * 4u) * 4u];
+        for (int q = 0; q < 3; q++) { t[q] = p.o[q]; t[4 + q] = p.U[q] * su; t[8 + q] = p.V[q] * sv; t[12 + q] = p.n[q]; }
+        t[3] = (float)(p.cols - 1); t[7] = (float)p.x0 + 0.5f; t[11] = (float)p.y0 + 0.5f; t[15] = (float)(p.rows - 1);
+        if (!L.relight && lm_dark_on() && p.planar) t[3] += 0.5f;        /* 15.11.2026: дробная часть - «полигон плоский» (dc_raster.vert) */
+        if (p.two) t[15] = -t[15];                                       /* 10.11 (relight): двусторонний - шейдер берёт обе стороны */
+    }
+    L.ndark = 0;
+    if (!L.relight && lm_dark_on()) {                                    /* 15.11.2026 (DC_LM_DARK): до полигона не достаёт ни одна лампа карты */
+        for (int k = 0; k < tot; k++) {
+            const unsigned m = L.meta[(size_t)k];
+            if (!(m & 1u) || (m & (2u | 64u))) continue;                 /* рисовалось, стоит, не спрятано */
+            float* t = &L.T[(size_t)(k + 1) * 16u];                      /* номер полигона k + 1: 4 текселя по 4 числа */
+            if (t[3] > 0.5f) continue;                                   /* у полигона своя карта */
+            const float* v = &L.v12[(size_t)k * 12];
+            const int nv = (m & 4u) ? 4 : 3;
+            float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+            for (int i = 0; i < nv; i++) for (int q = 0; q < 3; q++) { lo[q] = std::min(lo[q], v[i * 3 + q]); hi[q] = std::max(hi[q], v[i * 3 + q]); }
+            int away = 1;
+            for (int b = 0; b < L.nb && away; b++) {
+                float d2 = 0.f;
+                for (int q = 0; q < 3; q++) { const float c = L.fx[b].c[q], o = c < lo[q] ? lo[q] - c : c > hi[q] ? c - hi[q] : 0.f; d2 += o * o; }
+                const float rd = L.fx[b].R * LM_DARK_K + (float)LM_DARK_PAD;
+                if (d2 < rd * rd) away = 0;
+            }
+            if (away) { t[3] = -1.f; L.ndark++; }
+        }
+    }
+    std::vector<float> Ed;                                               /* 10.11 вечер (relight): прямой свет float - для отскока и тона */
+    const int fin = L.relight && (L.bounce > 0.f || L.tint || L.shadow != 1.f || L.smooth > 0.f);
+    if (fin) Ed.assign((size_t)W * (size_t)H * 3u, 0.f);
+    /* 12.11.2026 (S38h, lights.json "look"): Bk - заслонённый свет ламп (сила теней), Pl - яркость нарисованного в текселе
+     * (нарисованная светотень, нужен тон), VN - нормали вершин полигонов карты (сглаживание стыков) */
+    std::vector<float> Bk, Pl, VN;
+    if (fin && L.shadow != 1.f) Bk.assign((size_t)W * (size_t)H * 3u, 0.f);
+    if (fin && L.painted > 0.f && L.tint && L.col.size() >= (size_t)tot * 12u) Pl.assign((size_t)W * (size_t)H, -1.f);
+    if (L.relight && L.smooth > 0.f) rl_smooth_normals(L, P, VN);
+    std::atomic<int> next{ 0 };
+    std::atomic<long long> rays{ 0 }, nanN{ 0 };                        /* 10.11 ночь: точек прямого света - не чисел (в журнал) */
+    std::atomic<int> nanP{ 0 };
+    auto work = [&]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        long long nr = 0, nn = 0;
+        int np = 0;
+        for (;;) {
+            if (s_lmCancel.load()) break;
+            const int i = next.fetch_add(1);
+            if (i >= (int)P.size()) break;
+            const Pt& p = P[(size_t)i];
+            const float* v = &L.v12[(size_t)(p.id - 1) * 12];
+            const int nv = (L.meta[(size_t)(p.id - 1)] & 4u) ? 4 : 3;
+            const float tu = p.cols > 1 ? p.w / (float)(p.cols - 1) : 0.f, tv = p.rows > 1 ? p.h / (float)(p.rows - 1) : 0.f;
+            for (int jy = 0; jy < p.rows; jy++)
+                for (int ix = 0; ix < p.cols; ix++) {
+                    float s[3], q[3], ro[3];
+                    for (int c = 0; c < 3; c++) s[c] = p.o[c] + p.U[c] * ((float)ix * tu) + p.V[c] * ((float)jy * tv);
+                    lm_closest_poly(s, v, nv, q);                        /* тексель за краем полигона - его ближайшая точка */
+                    for (int c = 0; c < 3; c++) ro[c] = q[c] + p.n[c] * 4.f;
+                    float E[3] = { 0.f, 0.f, 0.f }, bk[3] = { 0.f, 0.f, 0.f }, bw[4] = { 1.f, 0.f, 0.f, 0.f }, sn[3];
+                    uint32_t mk[2] = { 0u, 0u };
+                    const float* nsh = nullptr;                          /* 12.11.2026 (S38h): нормаль вершин в текселе */
+                    if ((!VN.empty() && !p.two) || !Pl.empty()) rl_bary(v, nv, q, bw);
+                    if (!VN.empty() && !p.two) {
+                        const float* vn = &VN[(size_t)i * 12u];
+                        for (int c = 0; c < 3; c++) sn[c] = vn[c] * bw[0] + vn[3 + c] * bw[1] + vn[6 + c] * bw[2] + vn[9 + c] * bw[3];
+                        const float ln = sqrtf(sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]);
+                        if (ln > 1e-6f) { for (int c = 0; c < 3; c++) sn[c] /= ln; nsh = sn; }
+                    }
+                    if (L.relight) rl_texel(L, B, p.n, p.two, p.id, q, E, mk, nr, Bk.empty() ? nullptr : bk, nsh);
+                    else
+                    for (int b = 0; b < L.nb; b++) {
+                        const LmFix& F = L.fx[b];
+                        const float tc[3] = { F.c[0] - q[0], F.c[1] - q[1], F.c[2] - q[2] };
+                        const float d2 = tc[0] * tc[0] + tc[1] * tc[1] + tc[2] * tc[2];
+                        if (d2 >= F.R * F.R) continue;
+                        const float d = sqrtf(d2);
+                        float fa = 1.f - d / F.R;
+                        fa *= fa;
+                        const float ndl = d > 1e-3f ? (p.n[0] * tc[0] + p.n[1] * tc[1] + p.n[2] * tc[2]) / d : 1.f;
+                        float lam = (ndl + 0.25f) / 1.25f;                /* обтекание 0.25 - как у живого света статики */
+                        lam = lam < 0.f ? 0.f : (lam > 1.f ? 1.f : lam);
+                        const float w = fa * lam;
+                        if (w <= 0.f) continue;
+                        const float vis = (w * gl_max3(F.N) >= 0.002f) ? lm_vis(B, F, ro, p.id, nr) : 1.f;   /* меньше полутона - без лучей */
+                        for (int c = 0; c < 3; c++) E[c] += F.N[c] * w * vis;
+                        if (vis >= 0.5f) mk[b >> 5] |= 1u << (b & 31);
+                    }
+                    const size_t o = (size_t)(p.y0 + jy) * (size_t)W + (size_t)(p.x0 + ix);
+                    if (!(E[0] == E[0] && E[1] == E[1] && E[2] == E[2])) { nn++; if (!np) np = p.id; }
+                    L.E[o * 4] = lm_half(E[0]); L.E[o * 4 + 1] = lm_half(E[1]); L.E[o * 4 + 2] = lm_half(E[2]); L.E[o * 4 + 3] = 0x3C00u;
+                    L.M[o * 2] = mk[0]; L.M[o * 2 + 1] = mk[1];
+                    if (fin) { Ed[o * 3] = E[0]; Ed[o * 3 + 1] = E[1]; Ed[o * 3 + 2] = E[2]; }
+                    if (!Bk.empty()) { Bk[o * 3] = bk[0]; Bk[o * 3 + 1] = bk[1]; Bk[o * 3 + 2] = bk[2]; }
+                    if (!Pl.empty()) {                                   /* нарисованное в текселе - по долям вершин */
+                        const unsigned char* cl = &L.col[(size_t)(p.id - 1) * 12u];
+                        float lum = 0.f;
+                        for (int j = 0; j < nv; j++)
+                            lum += bw[j] * (0.299f * (float)cl[j * 3] + 0.587f * (float)cl[j * 3 + 1] + 0.114f * (float)cl[j * 3 + 2]) / 128.f;
+                        Pl[o] = lum;
+                    }
+                }
+        }
+        rays += nr;
+        nanN += nn;
+        if (np) { int z = 0; nanP.compare_exchange_strong(z, np); }
+    };
+    const unsigned hc = std::thread::hardware_concurrency();
+    int K = (int)(hc / 2u);
+    if (K < 1) K = 1;
+    if (K > 8) K = 8;
+    std::vector<std::thread> th;
+    for (int i = 1; i < K; i++) { try { th.emplace_back(work); } catch (...) { break; } }
+    L.thr = (int)th.size() + 1;
+    work();
+    for (auto& t : th) t.join();
+    L.nray = rays.load();
+    if (s_lmCancel.load()) return 0;
+    if (nanN.load() > 0 && nanP.load() > 0) {
+        const float* v = &L.v12[(size_t)(nanP.load() - 1) * 12];
+        std::fprintf(stderr, "lightbake: ST%03X - %lld points of the direct light are not a number (black on the map), the first on polygon %d: %.0f %.0f %.0f | %.0f %.0f %.0f | %.0f %.0f %.0f | %.0f %.0f %.0f%c",
+                     (unsigned)L.room, nanN.load(), nanP.load(), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], 10);
+    }
+    if (fin && !rl_finish(L, B, P, Ed, Bk, Pl)) return 0;              /* отскок, тон материалов, сила теней, нарисованная светотень - в L.E */
+    return s_lmCancel.load() ? 0 : 1;
+}
+/* ---- диск: RoomBake\light\STxxx_<модель>_<нарисованное>.dclm ---- */
+/* 12.11.2026 (игрок: новый свет «пока что оставить. Отдельно и отключить», прежний свет 1.07 - «забейкать на локацию»): у карты
+ * прежнего света (формат 1) и карты relight (формат 4) одной модели и одного нарисованного - одно имя файла, и прежний свет во
+ * всех комнатах затирал бы заранее запечённые карты relight (prebake.py, 145 карт в RoomBake\light) - его карты ложатся в
+ * RoomBake\light_v107. DC_ROOM_LIGHT_BAKE_OWN_DIR=0 - в RoomBake\light, как было */
+static int lm_own_dir_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_ROOM_LIGHT_BAKE_OWN_DIR"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "lightbake: the maps of the fixtures' light go to %s (DC_ROOM_LIGHT_BAKE_OWN_DIR=%d)%c",
+                     v ? "RoomBake\\light_v107, apart from the relight maps of RoomBake\\light that have the same names"
+                       : "RoomBake\\light together with the relight maps, as before", v, 10);
+    }
+    return v;
+}
+static void lm_path(const LmMap& L, char* out, size_t n, int dirOnly) {
+    const char* d = dc_room_bake_dir();
+    const char* sub = (!L.relight && lm_own_dir_env()) ? "light_v107" : "light";
+#ifdef DCME_RELEASE   /* ME 1.08: the light maps lie in the program under roombake/light_v107 - the folder next to the bakes', without ".." (dc_pak names) */
+    char par[512];
+    snprintf(par, sizeof par, "%s", d ? d : ".");
+    { char *s1 = strrchr(par, '\\'), *s2 = strrchr(par, '/'), *s = s1 > s2 ? s1 : s2; if (s) *s = 0; else snprintf(par, sizeof par, "."); }
+    if (dirOnly) snprintf(out, n, "%s\\%s", par, sub);
+    else snprintf(out, n, "%s\\%s\\ST%03X_%08X_%08X.dclm", par, sub, (unsigned)L.room, L.msig, L.dsig);
+#else
+    if (dirOnly) snprintf(out, n, "%s\\..\\%s", d ? d : ".", sub);
+    else snprintf(out, n, "%s\\..\\%s\\ST%03X_%08X_%08X.dclm", d ? d : ".", sub, (unsigned)L.room, L.msig, L.dsig);
+#endif
+}
+static void lm_save(const LmMap& L) {
+#ifdef DCME_RELEASE   /* ME 1.08: a release writes no light map - they come from the program */
+    (void)L;
+    if (L.room >= 0) return;
+#endif
+    char dir[600], path[700];
+    lm_path(L, dir, sizeof dir, 1); lm_path(L, path, sizeof path, 0);
+    CreateDirectoryA(dir, nullptr);
+    FILE* f = fopen(path, "wb");
+    if (!f) { std::fprintf(stderr, "lightbake: the map could not be saved to %s%c", path, 10); return; }
+    const int mw = L.relight ? 0 : (L.nb > 32 ? 2 : 1);                 /* relight: маска не нужна (поправок нет) */
+    uint32_t h[19];
+    memcpy(h, "DCLMAP01", 8);
+    /* 10.11 вечер: relight 3 - с отскоком и тоном (2 - без них); 10.11 ночь: relight 4 - ещё h[18], подпись света без нарисованного */
+    h[2] = L.relight ? 4u : 1u; h[3] = (uint32_t)L.room; h[4] = (uint32_t)L.tot; h[5] = (uint32_t)L.nb; h[6] = (uint32_t)L.W; h[7] = (uint32_t)L.H;
+    h[8] = (uint32_t)L.TH; h[9] = (uint32_t)L.npatch; h[10] = (uint32_t)mw; h[11] = L.msig; h[12] = L.dsig;
+    memcpy(&h[13], &L.lstr, 4); memcpy(&h[14], &L.tau, 4); memcpy(&h[15], &L.sg, 4); h[16] = (uint32_t)L.ntex; h[17] = (uint32_t)L.nocc;
+    h[18] = L.lsig;
+    const size_t nh = L.relight ? 19u : 18u;
+    bool ok = fwrite(h, 4, nh, f) == nh;
+    for (int b = 0; b < L.nb && ok; b++) {
+        float r[8] = { 0.f, L.fx[b].c[0], L.fx[b].c[1], L.fx[b].c[2], L.fx[b].R, L.fx[b].N[0], L.fx[b].N[1], L.fx[b].N[2] };
+        memcpy(&r[0], &L.fx[b].key, 4);
+        ok = fwrite(r, 4, 8, f) == 8;
+    }
+    if (ok) ok = fwrite(L.T.data(), 4, L.T.size(), f) == L.T.size();
+    const size_t nt = (size_t)L.W * (size_t)L.H;
+    std::vector<uint16_t> e3;
+    std::vector<uint32_t> m1;
+    if (ok) {
+        e3.resize(nt * 3);
+        for (size_t i = 0; i < nt; i++) { e3[i * 3] = L.E[i * 4]; e3[i * 3 + 1] = L.E[i * 4 + 1]; e3[i * 3 + 2] = L.E[i * 4 + 2]; }
+        ok = fwrite(e3.data(), 2, e3.size(), f) == e3.size();
+    }
+    if (ok) {
+        m1.resize(nt * (size_t)mw);
+        for (size_t i = 0; i < nt; i++) for (int k = 0; k < mw; k++) m1[i * (size_t)mw + (size_t)k] = L.M[i * 2 + (size_t)k];
+        ok = fwrite(m1.data(), 4, m1.size(), f) == m1.size();
+    }
+    fclose(f);
+    if (!ok) { remove(path); std::fprintf(stderr, "lightbake: the map could not be written to %s%c", path, 10); }
+}
+/* карта с диска годится, если та же модель, то же нарисованное и те же лампы (место до 64 ед., радиус и сила до 20 %);
+ * loose (10.11 ночь, только relight) - нарисованное любое, свет тот же (h[18]): тогда у J подпись этой карты */
+#ifdef DCME_RELEASE   /* ME light maps read from the program: our data from the program (dc_pak.c) */
+#include "dc_pak.h"
+#pragma push_macro("GetFileAttributesExA")
+#undef GetFileAttributesExA
+#pragma push_macro("FILE")
+#undef FILE
+#pragma push_macro("fopen")
+#undef fopen
+#pragma push_macro("fgets")
+#undef fgets
+#pragma push_macro("fread")
+#undef fread
+#pragma push_macro("fclose")
+#undef fclose
+#pragma push_macro("_stat64")
+#undef _stat64
+#pragma push_macro("_findfirst")
+#undef _findfirst
+#pragma push_macro("_findnext")
+#undef _findnext
+#pragma push_macro("_findclose")
+#undef _findclose
+#define GetFileAttributesExA(p, lvl, fa) dcme_file_attr((p), (fa))
+#define FILE DcMemFile
+#define fopen(p, m) dc_mf_open(p)
+#define fgets(b, n, f) dc_mf_gets((b), (n), (f))
+#define fread(d, s, c, f) dc_mf_read((d), (s), (c), (f))
+#define fclose(f) dc_mf_close(f)
+#define _stat64(p, st) dcme_stat64((p), (st))
+#define _findfirst(p, fd) dcme_findfirst((p), (fd))
+#define _findnext(h, fd) dcme_findnext((h), (fd))
+#define _findclose(h) dcme_findclose(h)
+#endif
+static int lm_load_file(LmMap& J, const char* path, int loose) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    uint32_t h[19] = {};
+    const size_t nh = J.relight ? 19u : 18u;
+    int ok = fread(h, 4, nh, f) == nh && !memcmp(h, "DCLMAP01", 8) && h[2] == (J.relight ? 4u : 1u) && (int)h[3] == J.room && (int)h[4] == J.tot
+             && h[11] == J.msig && (loose == 2 ? !J.relight : loose ? (J.relight && h[18] == J.lsig) : (h[12] == J.dsig && (!J.relight || h[18] == J.lsig)))
+             && (int)h[5] == J.nb && h[5] <= (uint32_t)LM_FIXMAX && h[6] >= 1u && h[6] <= 4096u
+             && h[7] >= 1u && h[7] <= 4096u && (J.relight ? h[10] == 0u : (h[10] == 1u || h[10] == 2u)) && (int)h[8] == (J.tot + 1 + 255) / 256;
+    LmFix fx[LM_FIXMAX];
+    for (int b = 0; ok && b < (int)h[5]; b++) {
+        float r[8];
+        if (fread(r, 4, 8, f) != 8) { ok = 0; break; }
+        unsigned key; memcpy(&key, &r[0], 4);
+        int j = -1;
+        for (int k = 0; k < J.nb; k++) if (J.fx[k].key == key) { j = k; break; }
+        if (j < 0) { ok = 0; break; }
+        const LmFix& C2 = J.fx[j];
+        const float mx = gl_max3(C2.N);
+        for (int q = 0; q < 3 && ok; q++)
+            if (fabsf(r[1 + q] - C2.c[q]) > 64.f || fabsf(r[5 + q] - C2.N[q]) > 0.2f * mx + 2e-3f) ok = 0;
+        if (ok && fabsf(r[4] - C2.R) > 0.2f * C2.R + 1.f) ok = 0;
+        fx[b] = C2;
+        fx[b].key = key; fx[b].c[0] = r[1]; fx[b].c[1] = r[2]; fx[b].c[2] = r[3]; fx[b].R = r[4]; fx[b].N[0] = r[5]; fx[b].N[1] = r[6]; fx[b].N[2] = r[7];
+    }
+    if (!ok) { fclose(f); return 0; }
+    const int W = (int)h[6], H = (int)h[7], TH = (int)h[8], mw = (int)h[10];
+    const size_t nt = (size_t)W * (size_t)H;
+    J.T.resize((size_t)LM_TW * (size_t)TH * 4u);
+    ok = fread(J.T.data(), 4, J.T.size(), f) == J.T.size();
+    std::vector<uint16_t> e3;
+    std::vector<uint32_t> m1;
+    if (ok) { e3.resize(nt * 3); ok = fread(e3.data(), 2, e3.size(), f) == e3.size(); }
+    if (ok) { m1.resize(nt * (size_t)mw); ok = fread(m1.data(), 4, m1.size(), f) == m1.size(); }
+    fclose(f);
+    if (!ok) { J.T.clear(); return 0; }
+    J.E.resize(nt * 4); J.M.assign(nt * 2, 0u);
+    for (size_t i = 0; i < nt; i++) {
+        J.E[i * 4] = e3[i * 3]; J.E[i * 4 + 1] = e3[i * 3 + 1]; J.E[i * 4 + 2] = e3[i * 3 + 2]; J.E[i * 4 + 3] = 0x3C00u;
+        for (int k = 0; k < mw; k++) J.M[i * 2 + (size_t)k] = m1[i * (size_t)mw + (size_t)k];
+    }
+    for (int b = 0; b < (int)h[5]; b++) J.fx[b] = fx[b];
+    J.nb = (int)h[5]; J.W = W; J.H = H; J.TH = TH; J.npatch = (int)h[9];
+    J.ndark = 0;                                                         /* 15.11.2026 (DC_LM_DARK): пометки лежат в таблице */
+    for (size_t i = 3; i < J.T.size(); i += 16u) if (J.T[i] < -0.5f) J.ndark++;
+    memcpy(&J.lstr, &h[13], 4); memcpy(&J.tau, &h[14], 4); J.ntex = (long long)h[16]; J.nocc = (int)h[17];
+    J.disk = 1;
+    if (loose) { J.dsig = h[12]; J.loose = 1; }
+    return 1;
+}
+#ifdef DCME_RELEASE   /* ME light maps read from the program: end */
+#undef GetFileAttributesExA
+#pragma pop_macro("GetFileAttributesExA")
+#undef FILE
+#pragma pop_macro("FILE")
+#undef fopen
+#pragma pop_macro("fopen")
+#undef fgets
+#pragma pop_macro("fgets")
+#undef fread
+#pragma pop_macro("fread")
+#undef fclose
+#pragma pop_macro("fclose")
+#undef _stat64
+#pragma pop_macro("_stat64")
+#undef _findfirst
+#pragma pop_macro("_findfirst")
+#undef _findnext
+#pragma pop_macro("_findnext")
+#undef _findclose
+#pragma pop_macro("_findclose")
+#endif
+static int lm_load(LmMap& J) {
+    char path[700];
+    lm_path(J, path, sizeof path, 0);
+    return lm_load_file(J, path, 0);
+}
+/* 10.11.2026 ночь (игрок: «А ты не можешь вообще все запекание заранее сделать?.. Зачем все в реал-тайме»): карты всех комнат
+ * запечены заранее (prebake.py), но подпись карты - ещё и набор нарисованных мест, а первый кадр комнаты (другая дверь, другой ракурс)
+ * видит их меньше: точной карты на диске нет - и вход запекал бы её сам (до 0.25 с). Тогда берётся карта той же модели и того же
+ * света (лампы, отскок, тон - h[18]), из нескольких - где полигонов в карте больше; точную карту потом, как и раньше, берёт с диска
+ * или печёт поток. DC_ROOM_RELIGHT_LOOSE=0 - не брать */
+static int rl_loose_env(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_ROOM_RELIGHT_LOOSE"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int lm_load_loose(LmMap& J) {
+    if (!J.relight) return 0;
+    char dir[600], pat[700], best[760] = "";
+    lm_path(J, dir, sizeof dir, 1);
+    snprintf(pat, sizeof pat, "%s\\ST%03X_%08X_*.dclm", dir, (unsigned)J.room, J.msig);
+    WIN32_FIND_DATAA fd;
+    HANDLE hf = FindFirstFileA(pat, &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    unsigned bestN = 0u;
+    do {
+        char p[760];
+        snprintf(p, sizeof p, "%s\\%s", dir, fd.cFileName);
+        FILE* f = fopen(p, "rb");
+        if (!f) continue;
+        uint32_t h[19];
+        if (fread(h, 4, 19, f) == 19 && !memcmp(h, "DCLMAP01", 8) && h[2] == 4u && (int)h[3] == J.room && (int)h[4] == J.tot && h[11] == J.msig
+            && h[18] == J.lsig && (int)h[5] == J.nb && h[12] != J.dsig && h[9] > bestN) { bestN = h[9]; snprintf(best, sizeof best, "%s", p); }
+        fclose(f);
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+    return best[0] ? lm_load_file(J, best, 1) : 0;
+}
+/* 25.11.2026 ночь (DC_ROOM_SUBST_LIGHT): приёмник подмены карту источника не печёт; точной (того же набора нарисованных мест) на диске
+ * нет - самая новая карта той же модели (лампы проверяет lm_load_file). Ключи кадров, по которым чтение уже не вышло, - кольцо: тот
+ * же кадр не читает диск заново */
+static unsigned s_lmBorK[16];
+static int s_lmBorN = 0;
+static bool lm_bor_tried(unsigned k) { for (int i = 0; i < 16 && i < s_lmBorN; i++) if (s_lmBorK[i] == k) return true; return false; }
+static void lm_bor_mark(unsigned k) { if (lm_bor_tried(k)) return; s_lmBorK[s_lmBorN % 16] = k; s_lmBorN++; }
+static void lm_bor_unmark(unsigned k) { for (int i = 0; i < 16 && i < s_lmBorN; i++) if (s_lmBorK[i] == k) s_lmBorK[i] = 0u; }
+#ifdef DCME_RELEASE
+#include "dc_pak.h"
+#endif
+static int lm_load_any(LmMap& J) {
+    if (J.relight) return 0;
+#ifdef DCME_RELEASE   /* ME 1.08: the light maps of the program, newest first as the dev's file times give them (order.txt) */
+    {
+        char d0[600], lst[700];
+        lm_path(J, d0, sizeof d0, 1);
+        snprintf(lst, sizeof lst, "%s\\order.txt", d0);
+        size_t tn = 0;
+        const unsigned char *tx = dc_pak_find(lst, &tn);
+        if (!tx) return 0;
+        char pre[48], ex[64];
+        snprintf(pre, sizeof pre, "st%03x_%08x_", (unsigned)J.room, J.msig);              /* the pack's names are lower case */
+        snprintf(ex, sizeof ex, "st%03x_%08x_%08x.dclm", (unsigned)J.room, J.msig, J.dsig);
+        const size_t pl = strlen(pre);
+        const char *s = (const char *)tx, *e = s + tn;
+        while (s < e) {
+            const char *nl = (const char *)memchr(s, '\n', (size_t)(e - s));
+            if (!nl) nl = e;
+            size_t k = (size_t)(nl - s);
+            if (k && s[k - 1] == '\r') k--;
+            char nm[96];
+            if (k > 0 && k < sizeof nm) {
+                memcpy(nm, s, k); nm[k] = 0;
+                if (!strncmp(nm, pre, pl) && strcmp(nm, ex) != 0) {                        /* another set of drawn places */
+                    if (s_lmCancel.load()) return 0;
+                    char pth[760];
+                    snprintf(pth, sizeof pth, "%s\\%s", d0, nm);
+                    if (lm_load_file(J, pth, 2)) return 1;                                 /* the same header checks as the dev's */
+                }
+            }
+            s = nl + 1;
+        }
+        return 0;
+    }
+#endif
+    char dir[600], pat[700];
+    lm_path(J, dir, sizeof dir, 1);
+    snprintf(pat, sizeof pat, "%s\\ST%03X_%08X_*.dclm", dir, (unsigned)J.room, J.msig);
+    WIN32_FIND_DATAA fd;
+    HANDLE hf = FindFirstFileA(pat, &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    struct Cand { FILETIME t; char p[760]; };
+    std::vector<Cand> cs;
+    do {
+        Cand c; c.t = fd.ftLastWriteTime;
+        snprintf(c.p, sizeof c.p, "%s\\%s", dir, fd.cFileName);
+        FILE* f = fopen(c.p, "rb");
+        if (!f) continue;
+        uint32_t h[18];
+        const bool ok = fread(h, 4, 18, f) == 18 && !memcmp(h, "DCLMAP01", 8) && h[2] == 1u && (int)h[3] == J.room && (int)h[4] == J.tot
+                        && h[11] == J.msig && (int)h[5] == J.nb && h[12] != J.dsig;
+        fclose(f);
+        if (ok) cs.push_back(c);
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) { return CompareFileTime(&a.t, &b.t) > 0; });
+    for (const Cand& c : cs) {
+        if (s_lmCancel.load()) return 0;
+        if (lm_load_file(J, c.p, 2)) return 1;
+    }
+    return 0;
+}
+static void lm_worker(LmMap* J) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    LARGE_INTEGER qf, q0, q1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    int ok = 0;
+    try {
+#ifdef DCME_RELEASE   /* ME 1.08: the maps of the program are read whatever DC_ROOM_LIGHT_BAKE_DISK says (0 only keeps a release from writing) */
+        ok = lm_load(*J);
+        if (!ok && J->anyDsig && !s_lmCancel.load()) ok = lm_load_any(*J);
+#else
+        if (lm_disk_on()) ok = lm_load(*J);
+        if (!ok && J->anyDsig && lm_disk_on() && !s_lmCancel.load()) ok = lm_load_any(*J);
+#endif   /* 25.11 ночь: DC_ROOM_SUBST_LIGHT */
+        if (!ok && !J->noBake && !s_lmCancel.load()) { ok = lm_bake(*J); if (ok && lm_disk_on() && !s_lmCancel.load()) lm_save(*J); }
+    } catch (...) { ok = 0; }
+    std::vector<float>().swap(J->v12);
+    std::vector<unsigned char>().swap(J->meta);
+    std::vector<unsigned>().swap(J->mat);
+    std::vector<unsigned char>().swap(J->col);
+    QueryPerformanceCounter(&q1);
+    J->ms = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+    s_lmState.store(ok && !s_lmCancel.load() ? 2 : 3);
+}
+/* 10.11 вечер: отскок и тон готовой карты relight - в журнал (после строки запекания) */
+static void rl_log_finish(const LmMap* J) {
+    if (!J || !J->relight || J->disk) return;
+    char t[320];
+    if (!J->tint) snprintf(t, sizeof t, "no material tone (DC_ROOM_RELIGHT_TINT=0)");
+    else if (J->src == 1)
+        snprintf(t, sizeof t, "material tone of %d groups (material, side, painted colour%s) from the painted light, %s", J->ntint,
+                 rl_tint_split_env() > 0.f ? "" : "; one tone a material and side", J->tintKept ? "RoomBake\\tint kept (written by a larger model of the same light)" : "saved to RoomBake\\tint (the reference: auto-light)");
+    else snprintf(t, sizeof t, "material tone: %d of %d groups (material, side, painted colour) from RoomBake\\tint (the auto-light reference), %d computed from this light%s", J->ntintFile, J->ntint,
+                  J->ntintHere, J->tintNorm > 0.f ? " (no reference file: its overall brightness kept)" : "");
+    char b[260];
+    char nx[40];
+    if (J->nbounce == 2) snprintf(nx, sizeof nx, "the second bounce"); else snprintf(nx, sizeof nx, "bounces 2-%d", J->nbounce);
+    if (J->bounce > 0.f && J->nbounce > 1)
+        snprintf(b, sizeof b, "%d bounces, albedo %.2f (%d gather points x %d rays, %lld rays traced; %s %s; the first bounce %.0f ms)",
+                 J->nbounce, J->bounce, J->ngath, J->brays, J->nbray, nx, J->bcache ? "from the stored hits" : "traced again", J->msB1);
+    else if (J->bounce > 0.f) snprintf(b, sizeof b, "one bounce, albedo %.2f (%d gather points x %d rays, %lld rays)", J->bounce, J->ngath, J->brays, J->nbray);
+    else snprintf(b, sizeof b, "off (DC_ROOM_RELIGHT_BOUNCE=0 or DC_ROOM_RELIGHT_BOUNCES=0)");
+    char g[160] = "";
+    if (J->bounce > 0.f && J->gin > 0.f)
+        snprintf(g, sizeof g, "; gather points %.0f inside the edges, %d of them inside other geometry took their neighbours' light", J->gin, J->nbad);
+    std::fprintf(stderr, "relight: ST%03X - bounced light: %s%s; %s; %.0f ms for both%c", (unsigned)J->room, b, g, t, J->msBounce, 10);
+    if (J->shadow != 1.f || J->painted > 0.f || J->smooth > 0.f)       /* 12.11.2026 (S38h) */
+        std::fprintf(stderr, "relight: ST%03X - the room's look (lights.json): shadows x%.2f, painted shading %.2f%s, smooth edges up to %.0f deg (%d polygon edges stitched; DC_ROOM_RELIGHT_LOOK=0 - as before)%c",
+                     (unsigned)J->room, J->shadow, J->painted, J->painted > 0.f && !J->tint ? " (off: no material tone)" : "", J->smooth, J->nstitch, 10);
+    if (rl_flat_env() > 0.f)                                             /* 12.11.2026 (S38j) */
+        std::fprintf(stderr, "relight: ST%03X - flat neighbours (up to %.0f deg): the material tone across the shared corners of %d polygons, %d polygon edges stitched (DC_ROOM_RELIGHT_FLAT=0 - as before)%c",
+                     (unsigned)J->room, std::max(rl_flat_env(), J->smooth), J->ntonev, J->nstitch, 10);
+}
+/* готовая работа потока - в очередь на видеокарту (главный поток) */
+static void lm_poll(void) {
+    const int js = s_lmState.load();
+    if (js != 2 && js != 3) return;
+    LmMap* J = s_lmJob;
+    s_lmJob = nullptr;
+    if (js == 2 && J) {
+        std::fprintf(stderr, "%s: ST%03X - %s in %.0f ms: %d %s, %d of %d polygons in the map (%lld texels %dx%d, step %.0f), "
+                     "%d triangles cast shadows, %lld rays, %d threads (model %08X, drawn %08X)%c", J->relight ? "relight" : "lightbake",
+                     (unsigned)J->room, J->noBake ? (J->loose ? "map of the subst source from the disk (another set of drawn places)" : "map of the subst source from the disk") : J->disk ? "map from the disk" : "baked", J->ms, J->nb, J->relight ? "lamps" : "fixtures", J->npatch, J->tot,
+                     J->ntex, J->W, J->H, J->tau, J->nocc, J->nray, J->thr, J->msig, J->dsig, 10);
+        rl_log_finish(J);
+        delete s_lmPend;
+        s_lmPend = J;
+    } else {
+        if (J) std::fprintf(stderr, "%s: ST%03X - %s after %.0f ms (model %08X, drawn %08X)%c", J->relight ? "relight" : "lightbake", (unsigned)J->room,
+                            s_lmCancel.load() ? "baking cancelled (the room, its model or its light changed)"
+                            : J->noBake ? "no map of the subst source on the disk (a subst receiver only reads them, DC_ROOM_SUBST_LIGHT)"
+                            : "baking failed", J->ms, J->msig, J->dsig, 10);
+        if (J && J->noBake && s_lmCancel.load()) lm_bor_unmark(J->borKey);   /* 25.11 ночь: отменено - эту модель можно читать ещё раз */
+        delete J;
+    }
+    s_lmCancel.store(0);
+    s_lmState.store(0);
+}
+/* биндинги 9-11: карта, если она есть; иначе заглушки (шейдер их не читает, lmc.x = 0) */
+static void lm_bind(void) {
+    if (!C || !s_dset) return;
+    const int real = s_lmImg[0] && s_lmImg[1] && s_lmImg[2] && s_lmView[0] && s_lmView[1] && s_lmView[2] && s_lmSampL && s_lmSampN;
+    VkDescriptorImageInfo ii[3] = {
+        { real ? s_lmSampL : s_fontSamp, real ? s_lmView[0] : s_fontView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { real ? s_lmSampN : C->vramSamp, real ? s_lmView[1] : C->vramView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { real ? s_lmSampN : s_fontSamp, real ? s_lmView[2] : s_fontView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+    if (!ii[0].sampler || !ii[0].imageView || !ii[1].sampler || !ii[1].imageView) return;
+    VkWriteDescriptorSet w[3]{};
+    for (int i = 0; i < 3; i++) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = s_dset; w[i].dstBinding = (uint32_t)(9 + i); w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(C->device, 3, w, 0, nullptr);
+    s_lmDsetFor = s_dset;
+}
+static void lm_free_gpu(void) {
+    for (int k = 0; k < 3; k++) pp_freeImage(&s_lmImg[k], &s_lmMem[k], &s_lmView[k]);
+    s_lmGpuOk = 0; s_lmUp = 0;
+}
+/* ==== 10.11.2026 ночь: СВЕТ ЛАМП КОМНАТЫ НА ПЕРСОНАЖАХ (relight; rl_chr_frame, dc_raster.vert v_cn, dc_raster.frag rlChrLit) ====
+ * Игрок: «давай на персонажах тоже включи. Эффект света. Только нормали сгладь для освещения у персонажей. Сделай smooth normals...
+ * Чтобы освещение мягко ложилось... по принципу материалов остальных... именно диффуз текстуру... материал сам по себе. У персонажа
+ * какой? Кожа, одежда, волосы, там, глаза. У динозавров... кожа их... Как у ящериц». С картой relight персонаж (Регина, звери, люди)
+ * берёт свет тех же ламп комнаты, что запечены в её модель: ambient, отражённый (средняя карты × DC_ROOM_RELIGHT_CHARS_IND),
+ * направленные и лампы с конусом - формулой rl_texel, без теней стен; текстура × свет (как полигон комнаты, до 255/128) вместо света
+ * игры в вершинах, блик и мягкость - по материалу текселя (dc_raster.frag). Нормаль - гладкая: вершины персонажей кадра A свариваются
+ * по месту (шаг 1 ед.), у угла - средняя нормалей граней вокруг вершины по их углу при ней (грани круче DC_ROOM_RELIGHT_CHARS_ANGLE -
+ * свои), грань - к глазу; oct16 в старших битах метки вершины (у персонажа они свободны: номер полигона модели - только у комнаты).
+ * Между тактами нормаль идёт с костями и строками актёров, как сама вершина (dc_raster.vert). Лампы для шейдера - строка под таблицей
+ * полигонов образа lmPoly (lm_frame_prepare); маска ламп, достающих до персонажей, - lmdp[0], параметры - lmdp[1..2] (поправок у
+ * relight нет). DC_ROOM_RELIGHT_CHARS=0 - свет игры на персонажах, как было */
+struct RlChrCfg { int on, mat, dbg, tone; float ang, gain, ind, spec; };
+static float rl_chr_envf(const char* n, float d, float lo, float hi) {
+    const char* s = getenv(n);
+    float v = s ? (float)atof(s) : d;
+    if (!(v >= lo)) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+static const RlChrCfg& rl_chr_cfg(void) {
+    static RlChrCfg c;
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        const char* e = getenv("DC_ROOM_RELIGHT_CHARS");
+        c.on = (e && *e == '0') ? 0 : 1;
+        e = getenv("DC_ROOM_RELIGHT_CHARS_MAT");
+        c.mat = (e && *e == '0') ? 0 : 1;
+        e = getenv("DC_ROOM_RELIGHT_CHARS_DBG");
+        c.dbg = (e && *e >= '1' && *e <= '9') ? *e - '0' : 0;
+        c.ang = rl_chr_envf("DC_ROOM_RELIGHT_CHARS_ANGLE", 80.f, 0.f, 180.f);
+        c.gain = rl_chr_envf("DC_ROOM_RELIGHT_CHARS_GAIN", 1.f, 0.f, 8.f);
+        c.ind = rl_chr_envf("DC_ROOM_RELIGHT_CHARS_IND", 0.5f, 0.f, 4.f);
+        c.spec = rl_chr_envf("DC_ROOM_RELIGHT_CHARS_SPEC", 1.f, 0.f, 8.f);
+        e = getenv("DC_ROOM_RELIGHT_CHARS_TONE");
+        c.tone = (e && *e == '0') ? 0 : 1;
+        if (c.on)
+            std::fprintf(stderr, "relight: characters lit by the room's lamps - smooth normals (welded vertices, faces within %.0f deg), texture x light, "
+                         "materials %s, power x%.2f, bounce %.2f of the map's mean, highlights x%.2f, %s (DC_ROOM_RELIGHT_CHARS=0 - the game's light on "
+                         "them as before 10.11 night)%c", c.ang, c.mat ? "by the texel colour (skin, hair, cloth, lizard skin)" : "off (DC_ROOM_RELIGHT_CHARS_MAT=0)",
+                         c.gain, c.ind, c.spec, c.tone ? "the room's material tone on the lamps' light as on its walls (DC_ROOM_RELIGHT_CHARS_TONE=0 - without, as before 11.11)"
+                                                       : "without the room's material tone (DC_ROOM_RELIGHT_CHARS_TONE=0)", 10);
+        else
+            std::fprintf(stderr, "relight: the characters keep the game's light (DC_ROOM_RELIGHT_CHARS=0)%c", 10);
+    }
+    return c;
+}
+extern "C" int dc_relight_moving_on(void);   /* 11.11 (задача E): pt_renderer.c - места комнаты, которые едут, светятся лампами relight */
+static const LmMap* s_rlChrFor = nullptr;  /* карта relight, чья строка ламп лежит в образе lmPoly (строка s_rlChrTH) */
+static int s_rlChrTH = -1;
+static float s_rlChrInd[3] = { 0.f, 0.f, 0.f };
+static float s_rlChrK[3] = { 1.f, 1.f, 1.f };   /* 11.11: тон комнаты на свете ламп персонажей (rl_chr_tone) */
+static int s_rlChrKsrc = 0;                      /* откуда тон: 0 - нет (1), 1 - файл тона DCTINT1, 2 - DCTINT2 */
+static float rl_chr_h2f(uint16_t h) {                                   /* половинный -> float */
+    const uint32_t e = (h >> 10) & 31u, m = h & 1023u;
+    float v;
+    if (e == 0u) v = (float)m * (1.f / 16777216.f);
+    else if (e == 31u) v = m ? 0.f : 65504.f;
+    else { const uint32_t f = ((e + 112u) << 23) | (m << 13); memcpy(&v, &f, 4); }
+    return (h & 0x8000u) ? -v : v;
+}
+/* 10.11 ночь (задача D): тени персонажей от ламп relight (pt_renderer.c dc_shadow_draw, rlamp_refresh) - комната карты relight на
+ * экране (-1 - нет) и её общий свет без ламп (ambient + отражённый + половина направленных, яркость в единицах карты: 1 - текстура как
+ * есть) для доли света тени; пишет lm_frame_prepare */
+static std::atomic<int> s_rlShRoom{ -1 };
+static std::atomic<float> s_rlShAmb{ 0.f };
+extern "C" int dcvk_relight_shadow_room(float* amb) {
+    const int r = g_opt_relight ? s_rlShRoom.load() : -1;
+    if (r >= 0 && amb) *amb = s_rlShAmb.load();
+    return r;
+}
+/* средний свет карты (непустые тексели) - основа отражённого у персонажей и у доли тени */
+static void rl_map_mean(const LmMap& J, float* m) {
+    double s[3] = { 0.0, 0.0, 0.0 };
+    long long n = 0;
+    const size_t nt = J.E.size() / 4;
+    for (size_t i = 0; i < nt; i++) {
+        const float r = rl_chr_h2f(J.E[i * 4]), g = rl_chr_h2f(J.E[i * 4 + 1]), b = rl_chr_h2f(J.E[i * 4 + 2]);
+        if (!(r > 0.f || g > 0.f || b > 0.f)) continue;                  /* пустой тексель */
+        if (!(r < 64.f && g < 64.f && b < 64.f)) continue;
+        s[0] += r; s[1] += g; s[2] += b; n++;
+    }
+    for (int c = 0; c < 3; c++) m[c] = n > 0 ? (float)(s[c] / (double)n) : 0.f;
+}
+/* 11.11.2026: ТОН КОМНАТЫ НА ПЕРСОНАЖАХ. Слоты 7 (ST609) и 18 (ST506): Регина под нашим светом в 1.5-2 раза ярче, чем под светом
+ * игры, и ярче стены рядом - «наклеена», кожа плоская (свет у края до 255/128 срезан). Стены и пол комнаты - свет ламп × K группы
+ * материала (RoomBake\tint: нарисованное игрой / свет auto-light; у auto-light 0.5-0.75 - его ambient и лампы ярче нарисованного),
+ * персонажи шли без K: под тем же светом - в 1/K раз ярче стены. Теперь ambient, направленные и лампы персонажа - × K комнаты: Σ
+ * нарисованного / Σ света всех групп файла тона (по площади); отражённый (средняя карты) уже с тоном. Нет файла тона, тон карты
+ * выключен (DC_ROOM_RELIGHT_TINT=0) или DC_ROOM_RELIGHT_CHARS_TONE=0 - K = 1, как было. Возврат - версия файла (0 - без тона) */
+static int rl_chr_tone(const LmMap& J, float* K) {
+    K[0] = K[1] = K[2] = 1.f;
+    if (!rl_chr_cfg().tone || !J.relight || !J.tint) return 0;
+    std::vector<RlTint> v;
+    const int ver = rl_tint_load(J.room, v, nullptr, nullptr);
+    if (!ver) return 0;
+    double sp[3] = { 0.0, 0.0, 0.0 }, se[3] = { 0.0, 0.0, 0.0 };
+    for (const RlTint& t : v)
+        for (int c = 0; c < 3; c++) {
+            if (ver == 2) { sp[c] += t.sp[c]; se[c] += t.se[c]; }
+            else { sp[c] += (double)t.k[c] * t.sa; se[c] += t.sa; }
+        }
+    float k3[3];
+    for (int c = 0; c < 3; c++) {
+        const double k = se[c] > 1e-9 ? sp[c] / se[c] : 0.0;
+        if (!(k > 0.0 && k < 64.0)) return 0;                            /* суммы не числа или пусты - файл не годится */
+        k3[c] = (float)k;
+    }
+    for (int c = 0; c < 3; c++) K[c] = k3[c];
+    return ver;
+}
+/* строка ламп (LM_TW текселей RGBA32F): 0 - ambient, число ламп; 1 - отражённый, число направленных; 2..5 - направленные (цвет;
+ * вектор); 8 + 8b.. - лампа b: центр, радиус; цвет, вид; ось пучка, угол; su, угол 2; sv, мягкость; площадка, прямоугольник.
+ * 11.11: ambient, направленные и лампы - с тоном комнаты K (rl_chr_tone) */
+static void rl_chr_row(const LmMap& J, const float* mean, const float* K, float* R) {
+    memset(R, 0, sizeof(float) * LM_TW * 4);
+    const float ind = rl_chr_cfg().ind;
+    for (int c = 0; c < 3; c++) s_rlChrInd[c] = mean[c] * ind;
+    const int nb = J.nb < LM_FIXMAX ? J.nb : LM_FIXMAX, nd = J.ndir < 2 ? J.ndir : 2;
+    R[0] = J.amb[0] * K[0]; R[1] = J.amb[1] * K[1]; R[2] = J.amb[2] * K[2]; R[3] = (float)nb;
+    R[4] = s_rlChrInd[0]; R[5] = s_rlChrInd[1]; R[6] = s_rlChrInd[2]; R[7] = (float)nd;
+    for (int d = 0; d < nd; d++) {
+        float* t = R + (size_t)(2 + d * 2) * 4;
+        for (int q = 0; q < 3; q++) { t[q] = J.dir[d][q] * K[q]; t[4 + q] = J.dir[d][3 + q]; }
+    }
+    for (int b = 0; b < nb; b++) {
+        const LmFix& F = J.fx[b];
+        float* t = R + (size_t)(8 + b * 8) * 4;
+        for (int q = 0; q < 3; q++) {
+            t[q] = F.c[q]; t[4 + q] = F.N[q] * K[q]; t[8 + q] = F.sd[q]; t[12 + q] = F.su[q]; t[16 + q] = F.sv[q];
+        }
+        t[3] = F.R; t[7] = (float)F.kind; t[11] = F.ang[0]; t[15] = F.ang[1]; t[19] = F.soft;
+        t[20] = F.area[0]; t[21] = F.area[1]; t[22] = F.rect ? 1.f : 0.f;
+    }
+}
+extern "C" {
+    extern float g_pt_proj_h, g_pt_proj_ofx, g_pt_proj_ofy;
+    void gpu_get_draw_offset(int *ox, int *oy);
+    float dc_ws_sq(void);
+}
+/* кадр A, после lm_relight_frame: гладкие нормали вершин персонажей (старшие биты метки) и маска ламп; иначе lmdp[1].x = 0 */
+static void rl_chr_frame(void) {
+    if (!s_shUboMap) return;
+    float* U = s_shUboMap + SH_UBO_LM;
+    float* D0 = U + 8;                    /* lmdp[0]: маска ламп кусками по 16 бит */
+    float* D1 = U + 12;                   /* lmdp[1]: x - вкл, y - сила, z - строка ламп в lmPoly, w - материалы */
+    float* D2 = U + 16;                   /* lmdp[2]: x - сила бликов */
+    uint32_t lbY = 0u;
+    memcpy(&lbY, U + 5, 4);
+    if (U[0] < 0.5f || lbY == 0u) return;  /* не relight: lmdp - поправки светильников (lm_room_frame), не наши */
+    D1[0] = 0.f;
+    D2[1] = 0.f;
+    const RlChrCfg& cf = rl_chr_cfg();
+    if (!s_lmCur || !s_lmCur->relight || s_rlChrFor != s_lmCur || s_rlChrTH < 0 || !s_lmGpuOk || s_shUboMap[259] < 0.5f) return;
+    /* 11.11.2026 (задача E): строка ламп - и местам комнаты, которые едут (полигоны с номером 65535, dc_raster.frag rlObjLit):
+     * lmdp[2].y = 1; строка и сила - в кадре и без персонажей */
+    D1[1] = cf.gain; D1[2] = (float)s_rlChrTH; D1[3] = cf.mat ? 1.f : 0.f;
+    D2[0] = cf.spec; D2[1] = dc_relight_moving_on() ? 1.f : 0.f; D2[2] = 0.f; D2[3] = 0.f;
+    {   static int lastM = -1;
+        if (s_lmCur->room != lastM) {
+            lastM = s_lmCur->room;
+            if (dc_relight_moving_on())
+                std::fprintf(stderr, "relight: ST%03X - what moves in the room (lifts, crates, shutters) is lit by the same lamps as the walls near it, "
+                             "by its flat normal, without the walls' shadows (DC_ROOM_RELIGHT_MOVING=0 - the game's light on it as before 11.11)%c",
+                             (unsigned)s_lmCur->room, 10);
+        } }
+    if (!cf.on || !s_vmap || !s_pvMap || s_nverts < 3) return;
+    int dox = 0, doy = 0;
+    gpu_get_draw_offset(&dox, &doy);
+    const float ox = g_pt_proj_ofx + (float)dox, oy = g_pt_proj_ofy + (float)doy, H = g_pt_proj_h, Hs = g_pt_proj_h * dc_ws_sq();
+    if (H == 0.f || Hs == 0.f) return;
+    LARGE_INTEGER qf, qa, qb;
+    if (cf.dbg) { QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qa); }
+    static std::vector<int> tv;           /* первая вершина треугольника персонажа */
+    static std::vector<float> fp, fn, fa; /* точки углов (вид кадра A), нормаль грани (к глазу), угол грани при вершине */
+    static std::vector<int> grp, nxt, head;
+    static std::vector<uint64_t> hk;
+    static std::vector<int> hv;
+    tv.clear(); fp.clear(); fn.clear(); fa.clear();
+    float bb[6] = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
+    const int nv = s_nverts - s_nverts % 3;
+    for (int t = 0; t < nv; t += 3) {
+        const float* v = s_vmap + (size_t)t * VERT_FLOATS;
+        const int fl = (int)(v[11] + 0.5f);
+        if ((fl & (16 | 8388608)) == 0) continue;                       /* F_ACTOR | F_CHAR */
+        float p[3][3];
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; k++) {
+            const float* w = v + (size_t)k * VERT_FLOATS;
+            if (!(w[12] >= 1.5f)) { ok = false; break; }
+            p[k][0] = (w[0] - ox) * w[12] / Hs; p[k][1] = (w[1] - oy) * w[12] / H; p[k][2] = w[12];
+        }
+        if (!ok) continue;
+        const float a[3] = { p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2] };
+        const float b[3] = { p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2] };
+        float n[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+        const float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(nl > 1e-6f)) continue;
+        const float sg = (n[0] * p[0][0] + n[1] * p[0][1] + n[2] * p[0][2]) > 0.f ? -1.f / nl : 1.f / nl;   /* к глазу (начало) */
+        for (int q = 0; q < 3; q++) fn.push_back(n[q] * sg);
+        for (int k = 0; k < 3; k++) {
+            const float* P0 = p[k]; const float* P1 = p[(k + 1) % 3]; const float* P2 = p[(k + 2) % 3];
+            const float e1[3] = { P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2] }, e2[3] = { P2[0] - P0[0], P2[1] - P0[1], P2[2] - P0[2] };
+            const float l1 = sqrtf(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]), l2 = sqrtf(e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]);
+            float c = (l1 > 1e-9f && l2 > 1e-9f) ? (e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2) : 1.f;
+            c = c < -1.f ? -1.f : (c > 1.f ? 1.f : c);
+            fa.push_back(acosf(c));
+            for (int q = 0; q < 3; q++) {
+                fp.push_back(P0[q]);
+                if (P0[q] < bb[q]) bb[q] = P0[q];
+                if (P0[q] > bb[3 + q]) bb[3 + q] = P0[q];
+            }
+        }
+        tv.push_back(t);
+    }
+    const int nt = (int)tv.size(), nc = nt * 3;
+    if (nt <= 0) {
+        D1[0] = 0.f;
+        return;
+    }
+    /* сварка: место угла с шагом 1 ед. -> группа (открытая адресация) */
+    size_t cap = 64;
+    while (cap < (size_t)nc * 2) cap <<= 1;
+    hk.assign(cap, ~0ull); hv.assign(cap, -1);
+    grp.assign((size_t)nc, -1); nxt.assign((size_t)nc, -1); head.clear();
+    for (int c = 0; c < nc; c++) {
+        const long long kx = (long long)floorf(fp[(size_t)c * 3] + 0.5f), ky = (long long)floorf(fp[(size_t)c * 3 + 1] + 0.5f),
+                        kz = (long long)floorf(fp[(size_t)c * 3 + 2] + 0.5f);
+        const uint64_t key = (((uint64_t)kx & 0x1FFFFFull) << 42) | (((uint64_t)ky & 0x1FFFFFull) << 21) | ((uint64_t)kz & 0x1FFFFFull);
+        size_t h = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 20) & (cap - 1);
+        while (hk[h] != ~0ull && hk[h] != key) h = (h + 1) & (cap - 1);
+        if (hk[h] == ~0ull) { hk[h] = key; hv[h] = (int)head.size(); head.push_back(-1); }
+        const int g = hv[h];
+        grp[(size_t)c] = g;
+        nxt[(size_t)c] = head[(size_t)g];
+        head[(size_t)g] = c;
+    }
+    /* нормаль угла: грани группы не круче порога к своей - по углу при вершине; oct16 (каждая ось 1..255) в биты 16..31 метки */
+    const float cosA = cosf(cf.ang * 0.017453293f);
+    for (int c = 0; c < nc; c++) {
+        const int f = c / 3;
+        const float* nf = &fn[(size_t)f * 3];
+        float s[3] = { 0.f, 0.f, 0.f };
+        for (int o = head[(size_t)grp[(size_t)c]]; o >= 0; o = nxt[(size_t)o]) {
+            const float* ng = &fn[(size_t)(o / 3) * 3];
+            if (nf[0] * ng[0] + nf[1] * ng[1] + nf[2] * ng[2] < cosA) continue;
+            const float w = fa[(size_t)o];
+            s[0] += ng[0] * w; s[1] += ng[1] * w; s[2] += ng[2] * w;
+        }
+        float l = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+        if (!(l > 1e-9f)) { s[0] = nf[0]; s[1] = nf[1]; s[2] = nf[2]; l = 1.f; }
+        const float x = s[0] / l, y = s[1] / l, z = s[2] / l, al = fabsf(x) + fabsf(y) + fabsf(z);
+        float u = x / al, v = y / al;
+        if (z < 0.f) {
+            const float u0 = u;
+            u = (1.f - fabsf(v)) * (u0 >= 0.f ? 1.f : -1.f);
+            v = (1.f - fabsf(u0)) * (v >= 0.f ? 1.f : -1.f);
+        }
+        int qu = (int)floorf((u * 0.5f + 0.5f) * 254.f + 0.5f) + 1, qv = (int)floorf((v * 0.5f + 0.5f) * 254.f + 0.5f) + 1;
+        qu = qu < 1 ? 1 : (qu > 255 ? 255 : qu);
+        qv = qv < 1 ? 1 : (qv > 255 ? 255 : qv);
+        const size_t vi = (size_t)tv[(size_t)f] + (size_t)(c % 3);
+        s_pvMap[vi] = (s_pvMap[vi] & 0xFFFFu) | ((uint32_t)(qu | (qv << 8)) << 16);
+    }
+    /* лампы, чей шар достаёт до рамки персонажей (вид кадра A) */
+    const float* R2V = s_shUboMap + 272;
+    uint64_t mask = 0ull;
+    int nin = 0;
+    const int nb = s_lmCur->nb < LM_FIXMAX ? s_lmCur->nb : LM_FIXMAX;
+    for (int b = 0; b < nb; b++) {
+        const LmFix& F = s_lmCur->fx[b];
+        float cv[3];
+        gl_xf(R2V, F.c, cv);
+        float d2 = 0.f;
+        for (int q = 0; q < 3; q++) {
+            const float e = cv[q] < bb[q] ? bb[q] - cv[q] : (cv[q] > bb[3 + q] ? cv[q] - bb[3 + q] : 0.f);
+            d2 += e * e;
+        }
+        if (d2 < F.R * F.R) { mask |= 1ull << b; nin++; }
+    }
+    for (int k = 0; k < 4; k++) D0[k] = (float)((mask >> (16 * k)) & 0xFFFFull);
+    D1[0] = 1.f;                          /* сила, строка, материалы, блики, места без карты - выше */
+    static int lastRoom = -1;
+    if (s_lmCur->room != lastRoom) {
+        lastRoom = s_lmCur->room;
+        std::fprintf(stderr, "relight: ST%03X - characters lit by the room's lamps: %d triangles, %d welded vertices, %d of %d lamps reach them, "
+                     "bounce %.2f %.2f %.2f, the room's tone on the lamps %.2f %.2f %.2f (%s)%c", (unsigned)s_lmCur->room, nt, (int)head.size(), nin, nb,
+                     s_rlChrInd[0], s_rlChrInd[1], s_rlChrInd[2], s_rlChrK[0], s_rlChrK[1], s_rlChrK[2],
+                     s_rlChrKsrc ? "RoomBake\\tint, all its groups by area" : !rl_chr_cfg().tone ? "DC_ROOM_RELIGHT_CHARS_TONE=0" : "no tone file or the map's tone off - 1", 10);
+    }
+    if (cf.dbg) {
+        static long fr = 0;
+        QueryPerformanceCounter(&qb);
+        if ((++fr % 60) == 1)
+            std::fprintf(stderr, "relight chars: %d triangles, %d welded vertices, %d of %d lamps, %.3f ms%c", nt, (int)head.size(), nin, nb,
+                         (double)(qb.QuadPart - qa.QuadPart) * 1000.0 / (double)qf.QuadPart, 10);
+    }
+}
+/* ⭐ 13.11.2026 ночь - ГЛАДКИЕ НОРМАЛИ ВЕЩИ КОМНАТЫ (игрок, слот 5, ST113: «сгладь нормальный мужика ... трупа лежачего ... hard
+ * normals или hard edges ... А надо smooth edges»). Цвета углов трупа уже сводит pt_renderer.c (DC_SMOOTH_EDGES), но грани
+ * оставались видны: его текстура - материал «жидкость» (глянец), и блики, отражение и свет светящихся текстур брали нормаль
+ * грани из производных (dc_raster.frag v_nrm). Раз в кадр, всегда (не только при relight): треугольники с битом 12 флагов
+ * (pt_renderer.c ставит его вещи из списка) -> вид кадра A, как у rl_chr_frame; углы свариваются по месту (шаг 1 ед.).
+ * Нормаль грани - по обходу вершин: у трупа он согласован (замер 13.11: 311 общих рёбер из 311 одного направления), а комната
+ * рисует только лицевые грани (pt_renderer.c, односторонние) - сторона наружу берётся по большинству видимой площади, одна на
+ * кадр. Нормаль угла - сумма нормалей граней в этой точке с весом по углу грани при вершине, грани круче порога к своей не
+ * входят (DC_SMOOTH_NORMALS_ANG, умолчание 180 - все, как Soften Edge в Maya; у трупа самые острые рёбра ~120 градусов).
+ * oct16 - в биты 16..31 метки вместо номера полигона запечённого света (md_emit; свет светильников на вещи тогда живой, как в
+ * 1.07 до запекания; треугольник без нормали - 0, шейдер берёт нормаль грани); dc_raster.vert отдаёт её в v_cn, dc_raster.frag
+ * берёт вместо нормали грани. DC_SMOOTH_NORMALS=0 (pt_renderer.c) - бит не ставится, нормаль грани, как было. */
+extern "C" int dc_smooth_normals_here(void);
+extern "C" int dc_room_current(void);
+static void sm_nrm_frame(void) {
+    if (!s_vmap || !s_pvMap || s_nverts < 3 || !dc_smooth_normals_here()) return;
+    int dox = 0, doy = 0;
+    gpu_get_draw_offset(&dox, &doy);
+    const float ox = g_pt_proj_ofx + (float)dox, oy = g_pt_proj_ofy + (float)doy, H = g_pt_proj_h, Hs = g_pt_proj_h * dc_ws_sq();
+    if (H == 0.f || Hs == 0.f) return;
+    static float cosA = 2.f, angD = 180.f;
+    if (cosA > 1.5f) {
+        const char* e = getenv("DC_SMOOTH_NORMALS_ANG");            /* 15.11: not std:: - this file includes <stdlib.h>, the release compiler (Clang) has no std::getenv without <cstdlib> */
+        angD = e ? (float)atof(e) : 180.f;
+        if (!(angD > 0.f) || angD > 180.f) angD = 180.f;
+        cosA = angD >= 179.9f ? -2.f : cosf(angD * 0.017453293f);
+    }
+    static std::vector<int> tv, grp, nxt, head;
+    static std::vector<float> fp, fn, fa;
+    static std::vector<uint64_t> hk;
+    static std::vector<int> hv;
+    tv.clear(); fp.clear(); fn.clear(); fa.clear();
+    double vote[2] = { 0.0, 0.0 };       /* видимая площадь: нормаль по обходу к глазу / от глаза */
+    const int nv = s_nverts - s_nverts % 3;
+    for (int t = 0; t < nv; t += 3) {
+        const float* v = s_vmap + (size_t)t * VERT_FLOATS;
+        const int fl = (int)(v[11] + 0.5f);
+        if ((fl & 4096) == 0 || (fl & (16 | 512 | 1024 | 8192 | 8388608)) != 0) continue;
+        for (int k = 0; k < 3; k++) s_pvMap[(size_t)t + (size_t)k] &= 0xFFFFu;   /* номер запечённого света - не нормаль: без неё 0 */
+        float p[3][3];
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; k++) {
+            const float* w = v + (size_t)k * VERT_FLOATS;
+            if (!(w[12] >= 1.5f)) { ok = false; break; }
+            p[k][0] = (w[0] - ox) * w[12] / Hs; p[k][1] = (w[1] - oy) * w[12] / H; p[k][2] = w[12];
+        }
+        if (!ok) continue;
+        const float a[3] = { p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2] };
+        const float b[3] = { p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2] };
+        float n[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+        const float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(nl > 1e-6f)) continue;
+        for (int q = 0; q < 3; q++) fn.push_back(n[q] / nl);
+        vote[(n[0] * p[0][0] + n[1] * p[0][1] + n[2] * p[0][2]) < 0.f ? 0 : 1] += (double)nl;
+        for (int k = 0; k < 3; k++) {
+            const float* P0 = p[k]; const float* P1 = p[(k + 1) % 3]; const float* P2 = p[(k + 2) % 3];
+            const float e1[3] = { P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2] }, e2[3] = { P2[0] - P0[0], P2[1] - P0[1], P2[2] - P0[2] };
+            const float l1 = sqrtf(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]), l2 = sqrtf(e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]);
+            float c = (l1 > 1e-9f && l2 > 1e-9f) ? (e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2) : 1.f;
+            c = c < -1.f ? -1.f : (c > 1.f ? 1.f : c);
+            fa.push_back(acosf(c));
+            for (int q = 0; q < 3; q++) fp.push_back(P0[q]);
+        }
+        tv.push_back(t);
+    }
+    const int nt = (int)tv.size(), nc = nt * 3;
+    if (nt <= 0) return;
+    const float sgn = vote[0] >= vote[1] ? 1.f : -1.f;   /* сторона наружу: та, что у большей видимой площади смотрит на глаз */
+    size_t cap = 64;
+    while (cap < (size_t)nc * 2) cap <<= 1;
+    hk.assign(cap, ~0ull); hv.assign(cap, -1);
+    grp.assign((size_t)nc, -1); nxt.assign((size_t)nc, -1); head.clear();
+    for (int c = 0; c < nc; c++) {
+        const long long kx = (long long)floorf(fp[(size_t)c * 3] + 0.5f), ky = (long long)floorf(fp[(size_t)c * 3 + 1] + 0.5f),
+                        kz = (long long)floorf(fp[(size_t)c * 3 + 2] + 0.5f);
+        const uint64_t key = (((uint64_t)kx & 0x1FFFFFull) << 42) | (((uint64_t)ky & 0x1FFFFFull) << 21) | ((uint64_t)kz & 0x1FFFFFull);
+        size_t h = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 20) & (cap - 1);
+        while (hk[h] != ~0ull && hk[h] != key) h = (h + 1) & (cap - 1);
+        if (hk[h] == ~0ull) { hk[h] = key; hv[h] = (int)head.size(); head.push_back(-1); }
+        const int g = hv[h];
+        grp[(size_t)c] = g;
+        nxt[(size_t)c] = head[(size_t)g];
+        head[(size_t)g] = c;
+    }
+    for (int c = 0; c < nc; c++) {
+        const float* nf = &fn[(size_t)(c / 3) * 3];
+        float s[3] = { 0.f, 0.f, 0.f };
+        for (int o = head[(size_t)grp[(size_t)c]]; o >= 0; o = nxt[(size_t)o]) {
+            const float* ng = &fn[(size_t)(o / 3) * 3];
+            if (nf[0] * ng[0] + nf[1] * ng[1] + nf[2] * ng[2] < cosA) continue;
+            const float w = fa[(size_t)o];
+            s[0] += ng[0] * w; s[1] += ng[1] * w; s[2] += ng[2] * w;
+        }
+        float l = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+        if (!(l > 1e-9f)) { s[0] = nf[0]; s[1] = nf[1]; s[2] = nf[2]; l = 1.f; }
+        const float x = sgn * s[0] / l, y = sgn * s[1] / l, z = sgn * s[2] / l, al = fabsf(x) + fabsf(y) + fabsf(z);
+        float u = x / al, v = y / al;
+        if (z < 0.f) {
+            const float u0 = u;
+            u = (1.f - fabsf(v)) * (u0 >= 0.f ? 1.f : -1.f);
+            v = (1.f - fabsf(u0)) * (v >= 0.f ? 1.f : -1.f);
+        }
+        int qu = (int)floorf((u * 0.5f + 0.5f) * 254.f + 0.5f) + 1, qv = (int)floorf((v * 0.5f + 0.5f) * 254.f + 0.5f) + 1;
+        qu = qu < 1 ? 1 : (qu > 255 ? 255 : qu);
+        qv = qv < 1 ? 1 : (qv > 255 ? 255 : qv);
+        const size_t vi = (size_t)tv[(size_t)(c / 3)] + (size_t)(c % 3);
+        s_pvMap[vi] = (s_pvMap[vi] & 0xFFFFu) | ((uint32_t)(qu | (qv << 8)) << 16);
+    }
+    /* 13.11 (raund 10:00): v zhurnale igroka 170 strok za seans - chislo vidimykh treugolnikov skachet s kameroy. Teper
+     * stroka - pri vkhode v komnatu i kogda chislo vyroslo na chetvert protiv napechatannogo v etoy komnate. */
+    static int lastN = -1, lastRoom = -2;
+    { const int rm = dc_room_current(); if (rm != lastRoom) { lastRoom = rm; lastN = -1; } }
+    if (lastN < 0 || nt > lastN + lastN / 4) {
+        lastN = nt;
+        std::fprintf(stderr, "smooth normals: %d triangles of the listed objects, %d welded points, outward side by the visible area "
+                     "%.0f%% (%s the winding), crease limit %.0f deg (DC_SMOOTH_NORMALS_ANG; DC_SMOOTH_NORMALS=0 - the face normal as before)%c",
+                     nt, (int)head.size(), 100.0 * (sgn > 0.f ? vote[0] : vote[1]) / (vote[0] + vote[1] + 1e-30),
+                     sgn > 0.f ? "along" : "against", (double)angD, 10);
+    }
+}
+/* до записи команд кадра (кадра в полёте нет - dcvk_render, async_guard): готовая карта - в образы видеокарты */
+static void lm_frame_prepare(void) {
+    if (!C || !s_dset) return;
+    lm_poll();
+    auto dropStage = [&]() {
+        if (s_lmStage) { vkDestroyBuffer(C->device, s_lmStage, nullptr); s_lmStage = VK_NULL_HANDLE; }
+        if (s_lmStageMem) { vkFreeMemory(C->device, s_lmStageMem, nullptr); s_lmStageMem = VK_NULL_HANDLE; }
+    };
+    if (!s_lmUp) dropStage();                                            /* копия прошлого кадра уже прошла (кадра в полёте нет) */
+    int rebind = s_lmDsetFor != s_dset;
+    if (s_lmWantFree || s_lmPend) {
+        if (s_lmImg[0] || s_lmImg[1] || s_lmImg[2]) rebind = 1;
+        lm_free_gpu();
+        dropStage();
+        if (!s_lmPend && s_lmCur) { delete s_lmCur; s_lmCur = nullptr; s_rlChrFor = nullptr; s_rlChrTH = -1; s_rlShRoom.store(-1); }
+        s_lmWantFree = 0;
+    }
+    if (s_lmPend) {
+        LmMap* J = s_lmPend;
+        s_lmPend = nullptr;
+        rebind = 1;
+        if (!s_lmSampL) {
+            VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+            si.magFilter = si.minFilter = VK_FILTER_LINEAR; si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.maxLod = 0.f;
+            if (vkCreateSampler(C->device, &si, nullptr, &s_lmSampL) != VK_SUCCESS) s_lmSampL = VK_NULL_HANDLE;
+            si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+            if (vkCreateSampler(C->device, &si, nullptr, &s_lmSampN) != VK_SUCCESS) s_lmSampN = VK_NULL_HANDLE;
+        }
+        const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkDeviceSize sz0 = (VkDeviceSize)J->E.size() * 2u, sz1 = (VkDeviceSize)J->M.size() * 4u, sz2 = (VkDeviceSize)J->T.size() * 4u;
+        /* 10.11 ночь: у карты relight под таблицей полигонов - строка ламп для персонажей (rl_chr_row); 11.11 - и для мест комнаты,
+         * которые едут (dc_relight_moving_on) */
+        const int chrRow = (J->relight && (rl_chr_cfg().on || dc_relight_moving_on())) ? 1 : 0;
+        const VkDeviceSize szR = chrRow ? (VkDeviceSize)LM_TW * 16u : 0u;
+        void* map = nullptr;
+        bool ok = s_lmSampL && s_lmSampN && J->W > 0 && J->H > 0 && J->TH > 0
+               && sz0 == (VkDeviceSize)J->W * J->H * 8u && sz1 == (VkDeviceSize)J->W * J->H * 8u && sz2 == (VkDeviceSize)LM_TW * J->TH * 16u
+               && pp_mkImage(VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT, use, VK_IMAGE_ASPECT_COLOR_BIT, J->W, J->H, &s_lmImg[0], &s_lmMem[0], &s_lmView[0])
+               && pp_mkImage(VK_FORMAT_R32G32_UINT, VK_SAMPLE_COUNT_1_BIT, use, VK_IMAGE_ASPECT_COLOR_BIT, J->W, J->H, &s_lmImg[1], &s_lmMem[1], &s_lmView[1])
+               && pp_mkImage(VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, use, VK_IMAGE_ASPECT_COLOR_BIT, LM_TW, J->TH + chrRow, &s_lmImg[2], &s_lmMem[2], &s_lmView[2])
+               && makeBuf(sz0 + sz1 + sz2 + szR, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &s_lmStage, &s_lmStageMem, &map) && map;
+        if (ok) {
+            memcpy(map, J->E.data(), (size_t)sz0);
+            memcpy((char*)map + sz0, J->M.data(), (size_t)sz1);
+            memcpy((char*)map + sz0 + sz1, J->T.data(), (size_t)sz2);
+            float mean[3] = { 0.f, 0.f, 0.f }, tk[3] = { 1.f, 1.f, 1.f };
+            int tsrc = 0;
+            if (J->relight) { rl_map_mean(*J, mean); tsrc = rl_chr_tone(*J, tk); }
+            for (int c = 0; c < 3; c++) s_rlChrK[c] = tk[c];
+            s_rlChrKsrc = tsrc;
+            if (chrRow) rl_chr_row(*J, mean, tk, (float*)((char*)map + sz0 + sz1 + sz2));
+            s_lmOff[0] = 0; s_lmOff[1] = sz0; s_lmOff[2] = sz0 + sz1;
+            s_lmUpW[0] = s_lmUpW[1] = J->W; s_lmUpH[0] = s_lmUpH[1] = J->H; s_lmUpW[2] = LM_TW; s_lmUpH[2] = J->TH + chrRow;
+            s_lmUp = 1;
+            std::vector<uint16_t>().swap(J->E); std::vector<uint32_t>().swap(J->M); std::vector<float>().swap(J->T);
+            delete s_lmCur;
+            s_lmCur = J;
+            s_rlChrFor = chrRow ? J : nullptr;
+            s_rlChrTH = chrRow ? J->TH : -1;
+            if (J->relight) {                                            /* задача D: общий свет карты без ламп - для доли тени */
+                /* 11.11: в тех же единицах, что сила ламп тени (до тона): отражённый из средней карты (она с тоном) - / K */
+                const float ind = rl_chr_cfg().ind;
+                float a[3];
+                for (int c = 0; c < 3; c++) {
+                    a[c] = J->amb[c] + mean[c] * ind / tk[c];
+                    for (int d = 0; d < J->ndir && d < 2; d++) a[c] += 0.5f * J->dir[d][c];
+                }
+                s_rlShAmb.store(0.299f * a[0] + 0.587f * a[1] + 0.114f * a[2]);
+                s_rlShRoom.store(J->room);
+            } else s_rlShRoom.store(-1);
+        } else {
+            std::fprintf(stderr, "lightbake: ST%03X - the map did not fit into the graphics card (%dx%d) - live light as before%c", (unsigned)J->room, J->W, J->H, 10);
+            lm_free_gpu();
+            dropStage();
+            delete s_lmCur; s_lmCur = nullptr; s_rlChrFor = nullptr; s_rlChrTH = -1; s_rlShRoom.store(-1);
+            delete J;
+        }
+    }
+    if (rebind) lm_bind();
+}
+/* в команды кадра, до прохода: копии из промежуточного буфера в образы карты */
+static void lm_frame_upload(VkCommandBuffer cmd) {
+    if (!s_lmUp || !s_lmStage) return;
+    VkImageMemoryBarrier b[3];
+    for (int k = 0; k < 3; k++) {
+        b[k] = VkImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        b[k].image = s_lmImg[k]; b[k].srcQueueFamilyIndex = b[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b[k].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b[k].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b[k].srcAccessMask = 0; b[k].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b[k].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 3, b);
+    for (int k = 0; k < 3; k++) {
+        VkBufferImageCopy bic{};
+        bic.bufferOffset = s_lmOff[k];
+        bic.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bic.imageExtent = { (uint32_t)s_lmUpW[k], (uint32_t)s_lmUpH[k], 1 };
+        vkCmdCopyBufferToImage(cmd, s_lmStage, s_lmImg[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    }
+    for (int k = 0; k < 3; k++) {
+        b[k].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b[k].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b[k].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b[k].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 3, b);
+    s_lmUp = 0; s_lmGpuOk = 1; s_lmUpFrame = 1;
+}
+/* каждый кадр A до gl_lights_build: карты в этом кадре нет (её включает gl_room_out) */
+static void lm_ubo_off(void) {
+    if (!s_shUboMap) return;
+    float* U = s_shUboMap + SH_UBO_LM;
+    U[0] = U[1] = U[2] = U[3] = 0.f;
+    const uint32_t z = 0u;
+    for (int i = 4; i < 8; i++) memcpy(U + i, &z, 4);
+}
+/* 10.11.2026 RELIGHT (игрок: «ты автоматически попробуй свет везде расставить и подменить типы... Все сделать максимально похожим
+ * на игру. Как это в игре сделано. Текстурами и фейковым светом. Так ты сделай реальным светом»): свет комнаты из её файла
+ * RoomBake\lights\STxxx.json ("made_by" auto-light - подбор под нарисованный свет, fit_lights.py; или Bake lights студии; pt_renderer.c
+ * dc_relight_lights) запекается в модель комнаты той же картой, что свет светильников (lm_bake: все полигоны модели, формула вида Lit
+ * студии, тени от стен по форме лампы), и растр берёт его ВМЕСТО нарисованного в вершинах (dc_raster.frag, lmb.y = 1): свет текстуры
+ * × свет карты, до 255/128, как в студии. Живыми остаются персонажи (таблица игры), двери и всё, что едет, полупрозрачное и полигоны
+ * без карты (их свет - нарисованный); тени персонажей ложатся поверх, луна и свет светильников на таком полигоне уже в карте. Новая
+ * карта входит за 0.5 с, лежит на диске (RoomBake\light, второй вход - сразу). DC_ROOM_RELIGHT=0 - как было; DC_ROOM_RELIGHT_ROOMS -
+ * список комнат (по умолчанию все с таким файлом); нужен DC_ROOM_LIGHT_BAKE (номера полигонов модели) */
+static int s_rlFrame = 0;                  /* этот кадр A карту держит relight: lm_room_frame (свет светильников) в стороне */
+static int s_rlWasOn = 0;
+static int rl_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_ROOM_RELIGHT"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "relight: the room's own light (the mod's lights.json from the studio, else RoomBake\\lights: auto-light or the studio's bake) baked into the room model "
+                     "instead of its painted light - %s (DC_ROOM_RELIGHT)%c", v ? "on" : "off, the painted light as before", 10);
+    }
+    return v;
+}
+static int rl_room_ok(int st) {
+    static int all = -1, n = 0, list[64];
+    if (all < 0) {
+        all = 0;
+        const char* e = getenv("DC_ROOM_RELIGHT_ROOMS");
+        const char* s = (e && *e) ? e : "*";
+        if (!strcmp(s, "*") || !_stricmp(s, "all")) all = 1;
+        else
+            while (*s && n < 64) {
+                while (*s == ',' || *s == ' ' || *s == ';') s++;
+                if (!*s) break;
+                if ((s[0] == 'S' || s[0] == 's') && (s[1] == 'T' || s[1] == 't')) s += 2;
+                char* end = nullptr;
+                const long v = strtol(s, &end, 16);
+                if (!end || end == s) { while (*s && *s != ',' && *s != ';') s++; continue; }
+                list[n++] = (int)v; s = end;
+            }
+        std::fprintf(stderr, "relight: rooms - %s (DC_ROOM_RELIGHT_ROOMS)%c", all ? "all with their own light file" : s, 10);
+    }
+    if (st < 0) return 0;
+    if (all) return 1;
+    for (int i = 0; i < n; i++) if (list[i] == st) return 1;
+    return 0;
+}
+/* gl_room_out, светильники без мест (DC_GLOW_ROOM_FIXED): запекание, карта этого кадра, какие источники UBO в ней уже есть,
+ * поправки ламп, чей свет сейчас не такой, как при запекании */
+static void lm_room_frame(const float (*eo)[3], const float (*vo)[3], const float* rr, const int* f2t, const float* fxC, const float* fxB,
+                          const unsigned* fxK, int nf, const unsigned char* td, int no, double now, int lg) {
+    if (!s_shUboMap || !lm_on() || s_rlFrame) return;                   /* 10.11: у комнаты свой свет (relight) - карта его */
+    unsigned msig = 0u, dsig = 0u; int room = -1;
+    const int tot = dc_lm_model(nullptr, nullptr, 0, &msig, &dsig, &room);
+    if (tot > 0 && lm_nan_fix_env()) dsig ^= 0x4E414E46u;                /* 10.11 ночь: карты без не-чисел - новые (DC_LM_NAN_FIX=0 - прежние) */
+    if (tot > 0 && lm_dark_on()) dsig ^= 0x324B5244u;                    /* 15.11.2026: карты с пометками DC_LM_DARK и «полигон плоский» - новые */
+    static int stable = 0;
+    static unsigned stKey = 0u;
+    const int js = s_lmState.load();
+    if (tot <= 0 || !lm_room_ok(room)) {
+        if (tot > 0) {                                                   /* другая комната (не из списка); кадр без модели - карту не трогаем */
+            if (js == 1) s_lmCancel.store(1);
+            if (s_lmCur && (s_lmCur->relight || room != s_lmCur->room || msig != s_lmCur->msig)) s_lmWantFree = 1;
+        }
+        if (s_lmWasOn) { s_lmWasOn = 0; if (lg >= 1) std::fprintf(stderr, "lightbake: the baked map is off - %s%c", tot <= 0 ? "no room model" : "the room is not in the list", 10); }
+        stable = 0;
+        return;
+    }
+    const float LSTR = s_pp[PP_GL_LSTR], flick = s_pp[PP_GL_LFLICK], LRAD = s_pp[PP_GL_LRAD];
+    int el[GLR_FIX], nel = 0;                                            /* светильники для запекания: след жив, обход его рисует, цвет по мешу */
+    unsigned fsig = 2166136261u ^ msig ^ (dsig * 2654435761u) ^ (unsigned)room;
+    for (int f = 0; f < nf && f < GLR_FIX; f++) {
+        const int t = f2t[f];
+        if (t < 0) continue;
+        const GlRTrack& T = s_glr[t];
+        if (!T.alive || T.pw < 0.99f || !T.meshOk) continue;
+        el[nel++] = f;
+        fsig = (fsig ^ fxK[f]) * 16777619u;
+        fsig = (fsig ^ (unsigned)(T.kr * 20.f + 0.5f)) * 16777619u;
+    }
+    if (fsig != stKey) { stKey = fsig; stable = 0; } else if (stable < 100000) stable++;
+    const bool curFor = s_lmCur && !s_lmCur->relight && s_lmCur->room == room && s_lmCur->msig == msig;
+    const bool curExact = curFor && s_lmCur->dsig == dsig;
+    const bool pendFor = s_lmPend && !s_lmPend->relight && s_lmPend->room == room && s_lmPend->msig == msig && s_lmPend->dsig == dsig;
+    const bool jobFor = js == 1 && s_lmJob && !s_lmJob->relight && s_lmJob->room == room && s_lmJob->msig == msig && s_lmJob->dsig == dsig;
+    if (js == 1 && s_lmJob && !(!s_lmJob->relight && s_lmJob->room == room && s_lmJob->msig == msig)) s_lmCancel.store(1);
+    if (s_lmCur && !curFor) s_lmWantFree = 1;                            /* другая комната или модель: прежняя карта уходит */
+    const int bor = dc_lm_model_borrowed();                              /* 25.11.2026 ночь: модель источника подмены - карту только читать (DC_ROOM_SUBST_LIGHT) */
+    if (!curExact && !pendFor && !jobFor && js == 0 && stable >= 6 && nel > 0 && !(bor && lm_bor_tried(fsig))) {
+        LmMap* J = new LmMap();
+        J->room = room; J->msig = msig; J->dsig = dsig; J->tot = tot; J->lstr = LSTR; J->tau = lm_tau_env();
+#ifdef DCME_RELEASE   /* ME 1.08: no exact map of the program - the newest of the same model, for every room (the dev bakes and saves then) */
+        J->noBake = bor; J->anyDsig = !curFor ? 1 : 0; J->borKey = fsig;
+#else
+        J->noBake = bor; J->anyDsig = (bor && !curFor) ? 1 : 0; J->borKey = fsig;
+#endif
+        const float* V2R = s_shUboMap + 260;
+        const float det = V2R[0] * (V2R[5] * V2R[10] - V2R[6] * V2R[9]) - V2R[1] * (V2R[4] * V2R[10] - V2R[6] * V2R[8])
+                        + V2R[2] * (V2R[4] * V2R[9] - V2R[5] * V2R[8]);
+        J->sg = det < 0.f ? -1.f : 1.f;
+        J->v12.resize((size_t)tot * 12u); J->meta.resize((size_t)tot);
+        if (dc_lm_model(J->v12.data(), J->meta.data(), tot, nullptr, nullptr, nullptr) != tot) { delete J; return; }
+        float ln[GLR_FIX][3], lm_[GLR_FIX];                               /* свет горящей фазы: как у вывода, без доли присутствия */
+        for (int k = 0; k < nel; k++) {
+            const GlRTrack& T = s_glr[f2t[el[k]]];
+            for (int q = 0; q < 3; q++) { const float fs = T.vis == 2 ? T.e[q] : T.fast[q]; ln[k][q] = (T.e[q] * (1.f - flick) + fs * flick) * LSTR; if (ln[k][q] < 0.f) ln[k][q] = 0.f; }
+            lm_[k] = gl_max3(ln[k]);
+        }
+        int ord[GLR_FIX];
+        for (int k = 0; k < nel; k++) ord[k] = k;
+        std::sort(ord, ord + nel, [&](int a, int b) { return lm_[a] > lm_[b]; });
+        int nb = 0;
+        for (int oi = 0; oi < nel && nb < LM_FIXMAX; oi++) {
+            const int k = ord[oi], f = el[k];
+            if (lm_[k] < 1e-4f) continue;
+            const GlRTrack& T = s_glr[f2t[f]];
+            LmFix& F = J->fx[nb];
+            F.key = fxK[f];
+            for (int q = 0; q < 3; q++) { F.c[q] = fxC[f * 4 + q]; F.N[q] = ln[k][q]; }
+            for (int q = 0; q < 6; q++) F.b[q] = fxB[f * 6 + q];
+            F.R = LRAD * T.kr;
+            /* точки лампы - по площади её нарисованных треугольников, 16 штук, первые 4 - по всей лампе */
+            float At = 0.f;
+            for (int i = 0; i < s_glrTn; i++) if (s_glrT[i].fix == f && td[i] && s_glrT[i].area > 0.f) At += s_glrT[i].area;
+            F.ns = 0;
+            if (At > 0.f) {
+                for (int s = 0; s < LM_SAMP; s++) {
+                    const int br = ((s & 1) << 3) | ((s & 2) << 1) | ((s & 4) >> 1) | ((s & 8) >> 3);   /* 0, 8, 4, 12, ... */
+                    const float u = ((float)br + 0.5f) / (float)LM_SAMP * At;
+                    float acc = 0.f; int ti = -1;
+                    for (int i = 0; i < s_glrTn; i++) {
+                        if (s_glrT[i].fix != f || !td[i] || s_glrT[i].area <= 0.f) continue;
+                        ti = i; acc += s_glrT[i].area;
+                        if (acc >= u) break;
+                    }
+                    if (ti < 0) break;
+                    const float* v9 = s_glrV9[ti];
+                    float a = fmodf(0.5f + 0.618034f * (float)s, 1.f), b2 = fmodf(0.5f + 0.754878f * (float)s, 1.f);
+                    if (a + b2 > 1.f) { a = 1.f - a; b2 = 1.f - b2; }
+                    for (int q = 0; q < 3; q++) {
+                        const float cx = (v9[q] + v9[3 + q] + v9[6 + q]) / 3.f;
+                        const float pq = v9[q] + a * (v9[3 + q] - v9[q]) + b2 * (v9[6 + q] - v9[q]);
+                        F.sp[F.ns][q] = cx + (pq - cx) * 0.9f;
+                    }
+                    F.ns++;
+                }
+            }
+            if (!F.ns) { for (int q = 0; q < 3; q++) F.sp[0][q] = F.c[q]; F.ns = 1; }
+            nb++;
+        }
+        J->nb = nb;
+        if (!nb) { delete J; return; }
+        if (J->noBake) lm_bor_mark(J->borKey);
+        s_lmJob = J;
+        s_lmCancel.store(0);
+        s_lmState.store(1);
+        try { std::thread(lm_worker, J).detach(); }
+        catch (...) { s_lmState.store(3); }
+        if (lg >= 1) std::fprintf(stderr, bor ? "lightbake: ST%03X - reading the light map of the subst source from the disk (DC_ROOM_SUBST_LIGHT): %d fixtures, %d polygons, model %08X, drawn %08X%c"
+                                              : "lightbake: ST%03X - baking the light of %d fixtures into the room model (%d polygons, model %08X, drawn %08X)%c",
+                                  (unsigned)room, nb, tot, msig, dsig, 10);
+    }
+    if (!curFor || !s_lmGpuOk) {
+        if (s_lmWasOn) { s_lmWasOn = 0; if (lg >= 1) std::fprintf(stderr, "lightbake: ST%03X - the baked map is off until the new one is ready (model %08X)%c", (unsigned)room, msig, 10); }
+        return;
+    }
+    /* карта этого кадра */
+    const LmMap& L = *s_lmCur;
+    if (room != s_lmKRoom || msig != s_lmKSig) { s_lmKRoom = room; s_lmKSig = msig; s_lmK = 0.f; s_lmKPrev = now; memset(s_lmDon, 0, sizeof s_lmDon); }
+    { float dt = (float)(now - s_lmKPrev); if (dt < 0.f) dt = 0.f; if (dt > 0.1f) dt = 0.1f; s_lmKPrev = now;
+      s_lmK = s_lmK + dt / 0.5f > 1.f ? 1.f : s_lmK + dt / 0.5f; }
+    const float g = L.lstr > 1e-6f ? LSTR / L.lstr : 1.f;
+    int bf[LM_FIXMAX], fbk[GLR_FIX];
+    for (int f = 0; f < nf && f < GLR_FIX; f++) fbk[f] = -1;
+    for (int b = 0; b < L.nb; b++) {
+        bf[b] = -1;
+        for (int f = 0; f < nf && f < GLR_FIX; f++) if (fxK[f] == L.fx[b].key) { bf[b] = f; fbk[f] = b; break; }
+    }
+    uint32_t bits = 0u;                                                  /* источники UBO, чей свет уже в карте */
+    for (int j = 0; j < no && j < 32; j++) {
+        const int t = s_glOutT[j];
+        if (t < 0 || t >= GLR_N) continue;
+        const GlRTrack& T = s_glr[t];
+        if (T.fix && T.fi >= 0 && T.fi < nf && T.fi < GLR_FIX && fbk[T.fi] >= 0) bits |= 1u << j;
+    }
+    struct Dl { float m, d[3]; int b, t; };
+    Dl dl[LM_FIXMAX]; int nd = 0;
+    for (int b = 0; b < L.nb; b++) {                                     /* поправки: свет лампы сейчас минус запечённый */
+        const int f = bf[b], t = (f >= 0 && f < GLR_FIX) ? f2t[f] : -1;
+        float cur[3] = { 0.f, 0.f, 0.f };
+        if (t >= 0 && s_glr[t].alive) for (int q = 0; q < 3; q++) cur[q] = eo[t][q] * LSTR * s_glr[t].lw;
+        float m = 0.f, ref = 0.f, d[3];
+        for (int q = 0; q < 3; q++) { d[q] = cur[q] - g * L.fx[b].N[q]; if (fabsf(d[q]) > m) m = fabsf(d[q]); if (g * L.fx[b].N[q] > ref) ref = g * L.fx[b].N[q]; }
+        if (m > (s_lmDon[b] ? 0.02f : 0.03f) * ref + 1e-4f) { Dl& x = dl[nd++]; x.m = m; x.b = b; x.t = t; for (int q = 0; q < 3; q++) x.d[q] = d[q]; }
+    }
+    std::sort(dl, dl + nd, [](const Dl& a, const Dl& b) { return a.m > b.m; });
+    if (nd > LM_DMAX) nd = LM_DMAX;
+    memset(s_lmDon, 0, sizeof s_lmDon);
+    float* U = s_shUboMap + SH_UBO_LM;
+    const float* R2V = s_shUboMap + 272;
+    for (int k = 0; k < nd; k++) {
+        const Dl& x = dl[k];
+        s_lmDon[x.b] = 1;
+        float* P = U + 8 + k * 4;
+        float* Cc = U + 8 + LM_DMAX * 4 + k * 4;
+        if (x.t >= 0 && s_glr[x.t].alive && rr[x.t] > 0.f) { P[0] = vo[x.t][0]; P[1] = vo[x.t][1]; P[2] = vo[x.t][2]; P[3] = rr[x.t]; }
+        else { gl_xf(R2V, L.fx[x.b].c, P); P[3] = L.fx[x.b].R; }
+        Cc[0] = x.d[0]; Cc[1] = x.d[1]; Cc[2] = x.d[2]; Cc[3] = (float)x.b;
+    }
+    /* 15.11.2026 (DC_LM_DARK): пометки «лампы карты не достают» верны, пока каждый источник кадра из карты стоит там же и
+     * светит не шире запаса, с которым пометки ставились; иначе в этом кадре они не действуют (свет считается, как раньше) */
+    int darkOk = (lm_dark_on() && L.ndark > 0) ? 1 : 0;
+    for (int j = 0; darkOk && j < no && j < 32; j++) {
+        if (!((bits >> j) & 1u)) continue;
+        const LmFix& F = L.fx[fbk[s_glr[s_glOutT[j]].fi]];
+        float pv[4];
+        gl_xf(R2V, F.c, pv);
+        const float* gp = gl_slot_p(j);
+        const float dx = gp[0] - pv[0], dy = gp[1] - pv[1], dz = gp[2] - pv[2];
+        if (dx * dx + dy * dy + dz * dz > (float)(LM_DARK_PAD * LM_DARK_PAD) || gp[3] > F.R * LM_DARK_K) darkOk = 0;
+    }
+    U[0] = darkOk ? 2.f : 1.f; U[1] = g; U[2] = (float)nd; U[3] = s_lmK;
+    memcpy(U + 4, &bits, 4);
+    {   static int darkWas = -1;
+        if (lg >= 1 && darkWas != darkOk && s_lmWasOn && L.ndark > 0)
+            std::fprintf(stderr, "lightbake: ST%03X - the marks of the polygons out of reach are %s%c", (unsigned)room,
+                         darkOk ? "in use again" : "not used: a source of the map stands or shines beyond the margin of the marks", 10);
+        darkWas = darkOk; }
+    if (!s_lmWasOn) {
+        s_lmWasOn = 1;
+        if (lg >= 1) std::fprintf(stderr, "lightbake: ST%03X - the baked map is on: %d fixtures from the map, %d sources of the frame skip it, %d corrections; %d polygons out of reach of them all skip the lamps of the frame%s%c",
+                                  (unsigned)room, L.nb, lm_pop(bits), nd, L.ndark, darkOk ? "" : (L.ndark > 0 ? " - NOT NOW (margin)" : " (DC_LM_DARK)"), 10);
+    }
+    if (lg >= 2) {
+        static double lastL = 0.0;
+        if (now - lastL > 2.0) {
+            lastL = now;
+            std::fprintf(stderr, "lightbake2: ST%03X map on, share %.2f, power x%.2f, %d of %d sources in the map, %d corrections%c",
+                         (unsigned)room, s_lmK, g, lm_pop(bits), no, nd, 10);
+        }
+    }
+}
+/* 10.11.2026 RELIGHT: каждый кадр A сразу после lm_ubo_off (до gl_room_out): у комнаты свой свет (pt_renderer.c dc_relight_lights)
+ * и её модель (dc_lm_model) - запекание в потоке (lm_worker: диск, иначе lm_bake с rl_texel), карта этого кадра (lmb.y = 1).
+ * Свет светильников (gl_lights_build) и луна прибавляются поверх карты, как к нарисованному: автосвет подогнан к росписи вершин,
+ * а в ней нет ни луны, ни света светящихся текстур - это наши добавки (без них комната темнее и теряет лунный оттенок).
+ * DC_ROOM_RELIGHT_GLOW=0, DC_ROOM_RELIGHT_MOON=0 - не прибавлять (их свет уже в лампах комнаты) */
+extern "C" int dc_relight_lights(int* st, float* amb3, float* dir12, int* ndir, float* lamps, int cap, unsigned* hash);
+/* 12.11.2026 (S38h): "look" файла света комнаты - сила теней, нарисованная светотень, сглаживание, отражённый свет (-1 - свой);
+ * 1 - не как было */
+extern "C" int dc_relight_look(float* out4);
+enum { RL_STRIDE = 32, RL_MAX = 32 };
+static int rl_glow_keep(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_ROOM_RELIGHT_GLOW"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int rl_moon_keep(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_ROOM_RELIGHT_MOON"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+/* лампа файла (RL_STRIDE чисел dc_relight_lights) -> LmFix: свет - как вид Lit студии (капсула - точка в центре), форма - только для
+ * теней: точки источника (шар - по объёму, капсула - вдоль оси, spot с площадкой - по ней) и рамка, в которой своя арматура не заслоняет */
+static void rl_fix_from(LmFix& F, const float* o) {
+    memset(&F, 0, sizeof F);
+    unsigned k = 2166136261u;
+    for (int q = 0; q < 28; q++) { unsigned b; memcpy(&b, &o[q], 4); k = (k ^ b) * 16777619u; }
+    F.key = k ? k : 1u;
+    for (int q = 0; q < 3; q++) { F.c[q] = o[q]; F.N[q] = o[3 + q]; }
+    F.R = o[6] < 1.f ? 1.f : o[6];
+    const int kind = (int)(o[7] + 0.5f);
+    F.kind = kind == 2 ? 2 : 0;
+    const float size = o[8] > 0.f ? o[8] : 0.f;
+    float lo[3], hi[3];
+    for (int q = 0; q < 3; q++) lo[q] = hi[q] = o[q];
+    auto br4 = [](int s) { return ((s & 1) << 3) | ((s & 2) << 1) | ((s & 4) >> 1) | ((s & 8) >> 3); };   /* 0, 8, 4, 12, ... */
+    if (kind == 2) {
+        for (int q = 0; q < 3; q++) { F.sd[q] = o[13 + q]; F.su[q] = o[16 + q]; F.sv[q] = o[19 + q]; }
+        F.ang[0] = o[22]; F.ang[1] = o[23]; F.soft = o[24]; F.area[0] = o[25]; F.area[1] = o[26]; F.rect = o[27] > 0.5f ? 1 : 0;
+        const float hx = std::max(0.f, F.area[0]) * 0.5f, hy = F.rect ? std::max(0.f, F.area[1]) * 0.5f : hx;
+        if (hx >= 1.f || hy >= 1.f) {
+            for (int s = 0; s < LM_SAMP; s++) {
+                const int b = br4(s);
+                float x, y;
+                if (F.rect) { x = (((float)(b & 3) + 0.5f) / 2.f - 1.f) * hx; y = (((float)(b >> 2) + 0.5f) / 2.f - 1.f) * hy; }
+                else { const float r = sqrtf(((float)b + 0.5f) / (float)LM_SAMP), a = (float)b * 2.3999632f; x = r * cosf(a) * hx; y = r * sinf(a) * hx; }
+                for (int q = 0; q < 3; q++) F.sp[s][q] = o[q] + F.su[q] * x + F.sv[q] * y;
+            }
+            F.ns = LM_SAMP;
+            const float e = std::max(hx, hy);
+            for (int q = 0; q < 3; q++) { lo[q] -= e; hi[q] += e; }
+        }
+    } else if (kind == 1 && o[9] > 0.5f) {
+        const float hl = o[9];
+        for (int s = 0; s < LM_SAMP; s++) {
+            const float t = (((float)br4(s) + 0.5f) / (float)LM_SAMP) * 2.f - 1.f;
+            for (int q = 0; q < 3; q++) F.sp[s][q] = o[q] + o[10 + q] * hl * t;
+        }
+        F.ns = LM_SAMP;
+        for (int q = 0; q < 3; q++) {
+            const float a = o[q] - o[10 + q] * hl, b = o[q] + o[10 + q] * hl;
+            lo[q] = std::min(a, b) - size; hi[q] = std::max(a, b) + size;
+        }
+    } else if (size >= 1.f) {
+        const float r = size * 0.75f;
+        for (int s = 0; s < LM_SAMP; s++) {
+            const int i = br4(s);
+            const float z = 1.f - (2.f * (float)i + 1.f) / (float)LM_SAMP, rr = sqrtf(std::max(0.f, 1.f - z * z)), a = (float)i * 2.3999632f;
+            F.sp[s][0] = o[0] + r * rr * cosf(a); F.sp[s][1] = o[1] + r * z; F.sp[s][2] = o[2] + r * rr * sinf(a);
+        }
+        F.ns = LM_SAMP;
+        for (int q = 0; q < 3; q++) { lo[q] -= size; hi[q] += size; }
+    }
+    if (!F.ns) { for (int q = 0; q < 3; q++) F.sp[0][q] = o[q]; F.ns = 1; }
+    for (int q = 0; q < 3; q++) { F.b[q] = lo[q]; F.b[3 + q] = hi[q]; }
+}
+/* 10.11.2026 вечер (игрок: «Жмешь взаимодействие и переходит на другую локацию... И видно, как освещение применяется. Типа за где-то
+ * секунду, за 2 секунды. А можно сразу как бы это все дело запечь, как ты хотел, чтобы не было видимой смены освещения»): было - 6
+ * кадров ожидания, поток, кадр очереди и 0.5 с перехода от нарисованного света к карте. Теперь в первом же кадре комнаты (карты этой
+ * комнаты и модели на экране нет) карта берётся с диска здесь же, на главном потоке (1-8 мс), и отдаётся видеокарте в этом же кадре,
+ * сразу целиком; нет на диске - запекается здесь же (заминка один раз, карта ложится на диск; заранее запечены все комнаты).
+ * DC_ROOM_RELIGHT_INSTANT=2 - сразу только с диска, иначе в потоке; 0 - как было */
+static int rl_instant_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_ROOM_RELIGHT_INSTANT"); v = e ? atoi(e) : 1; if (v < 0 || v > 2) v = 1;
+        std::fprintf(stderr, "relight: on entering a room its map is %s (DC_ROOM_RELIGHT_INSTANT)%c",
+                     v == 1 ? "taken at once in the same frame - from the disk, else baked there and then (no visible change of the light)"
+                   : v == 2 ? "taken at once from the disk if it is there, else baked in the background"
+                            : "made in the background and blended in over 0.5 s as before", 10);
+        if (v) std::fprintf(stderr, "relight: no exact map on the disk - a map of the same light baked when other places were drawn is "
+                            "taken %s (DC_ROOM_RELIGHT_LOOSE)%c", rl_loose_env() ? "at once, the exact one follows" : "never - off", 10);
+    }
+    return v;
+}
+/* параметры запекания relight, от которых зависит карта (входят в её подпись): отскок, лучи, тон, откуда свет, файл тона */
+static unsigned rl_param_sig(int room, int src) {
+    unsigned h = 2166136261u;
+    float look[4] = { 1.f, 0.f, 0.f, -1.f };                             /* 12.11.2026 (S38h): отражённый свет комнаты из lights.json "look" */
+    const float be = (dc_relight_look(look) && look[3] >= 0.f) ? std::min(0.95f, look[3]) : rl_bounce_env();
+    const int nb = be > 0.f ? rl_bounces_env() : 0;
+    const float b = nb > 0 ? be : 0.f; unsigned bb; memcpy(&bb, &b, 4);
+    h = (h ^ bb) * 16777619u;
+    h = (h ^ (unsigned)(b > 0.f ? rl_bounce_rays_env() : 0)) * 16777619u;
+    if (nb > 1) h = (h ^ (0x4E420000u | (unsigned)nb)) * 16777619u;     /* 10.11 ночь: число отскоков (у одного подпись прежняя) */
+    h = (h ^ (unsigned)rl_tint_env()) * 16777619u;
+    if (rl_tint_env() && rl_tint_split_env() > 0.f) {                    /* 10.11 ночь: тон по окраске (DC_ROOM_RELIGHT_TINT_SPLIT=0 - подпись прежняя) */
+        const float s = rl_tint_split_env(); unsigned ss; memcpy(&ss, &s, 4);
+        h = (h ^ 0x54535054u ^ ss) * 16777619u;
+    }
+    h = (h ^ (unsigned)src) * 16777619u;
+    if (rl_tint_env() && src != 1) h = (h ^ rl_tint_sig(room)) * 16777619u;
+    h = (h ^ 0x33u) * 16777619u;                                         /* формула запекания 3 (10.11 вечер) */
+    if (nb > 0 && rl_edge_in_env() > 0.f) {                              /* 10.11 ночь: стыки (DC_ROOM_RELIGHT_EDGE=0 - подпись прежняя) */
+        const float g = rl_edge_in_env(); unsigned gg; memcpy(&gg, &g, 4);
+        h = (h ^ 0x45444745u ^ gg) * 16777619u;
+    }
+    if (lm_nan_fix_env()) h = (h ^ 0x4E414E46u) * 16777619u;            /* 10.11 ночь: свет без не-чисел (DC_LM_NAN_FIX=0 - подпись прежняя) */
+    if (rl_flat_env() > 0.f) {                                           /* 12.11.2026 (S38j): плоские соседи (DC_ROOM_RELIGHT_FLAT=0 - подпись прежняя) */
+        const float f = rl_flat_env(); unsigned ff; memcpy(&ff, &f, 4);
+        h = (h ^ 0x464C4154u ^ ff) * 16777619u;
+    }
+    return h;
+}
+/* работа relight: модель, материалы, свет комнаты (общая для потока и для входа сразу); nullptr - модели в этом кадре нет */
+static LmMap* rl_job_new(int room, unsigned msig, unsigned want, int tot, float det, const float* amb, const float* dir, int nd,
+                         const float* lamps, int nl, int src) {
+    LmMap* J = new LmMap();
+    J->relight = 1; J->room = room; J->msig = msig; J->dsig = want; J->tot = tot; J->lstr = 1.f; J->tau = lm_tau_env();
+    J->sg = det < 0.f ? -1.f : 1.f;
+    J->v12.resize((size_t)tot * 12u); J->meta.resize((size_t)tot);
+    if (dc_lm_model(J->v12.data(), J->meta.data(), tot, nullptr, nullptr, nullptr) != tot) { delete J; return nullptr; }
+    float look[4] = { 1.f, 0.f, 0.f, -1.f };                             /* 12.11.2026 (S38h): lights.json "look" комнаты */
+    const int lk = dc_relight_look(look);
+    J->src = src; J->bounce = (lk && look[3] >= 0.f) ? std::min(0.95f, look[3]) : rl_bounce_env(); J->nbounce = J->bounce > 0.f ? rl_bounces_env() : 0;
+    if (lk) {
+        J->shadow = std::min(10.f, std::max(0.f, look[0]));
+        J->painted = std::min(1.f, std::max(0.f, look[1]));
+        J->smooth = std::min(90.f, std::max(0.f, look[2]));
+    }
+    if (!J->nbounce) J->bounce = 0.f;                                    /* 10.11 ночь: DC_ROOM_RELIGHT_BOUNCES=0 - как DC_ROOM_RELIGHT_BOUNCE=0 */
+    J->gin = J->nbounce > 0 ? rl_edge_in_env() : 0.f;                    /* 10.11 ночь: стыки стен и пола */
+    J->brays = J->bounce > 0.f ? rl_bounce_rays_env() : 0; J->tint = rl_tint_env();
+    if (J->tint) {
+        J->mat.resize((size_t)tot); J->col.resize((size_t)tot * 12u);
+        if (dc_lm_model_mat(J->mat.data(), J->col.data(), tot) != tot) { delete J; return nullptr; }
+    }
+    for (int q = 0; q < 3; q++) J->amb[q] = amb[q];
+    J->ndir = nd < 0 ? 0 : (nd > 2 ? 2 : nd);
+    for (int d = 0; d < J->ndir; d++) for (int q = 0; q < 6; q++) J->dir[d][q] = dir[d * 6 + q];
+    int nb = 0;
+    for (int i = 0; i < nl && nb < LM_FIXMAX; i++) rl_fix_from(J->fx[nb++], lamps + (size_t)i * RL_STRIDE);
+    J->nb = nb;
+    return J;
+}
+/* 1 - карта для этого кадра готова в очереди (вход сразу): вызвавший отдаёт её видеокарте до прохода и зовёт ещё раз */
+static int lm_relight_frame(void) {
+    s_rlFrame = 0;
+    if (!s_shUboMap || !lm_on() || !rl_on()) return 0;
+    static float lamps[RL_MAX * RL_STRIDE];
+    static int stable = 0, lastWhy = -1, optWas = 1;
+    static unsigned stKey = 0u, instTried = 0u;
+    if (!g_opt_relight) {                                                /* пункт меню Room Lighting выключен: нарисованный свет игры */
+        const int js0 = s_lmState.load();
+        if (js0 == 1 && s_lmJob && s_lmJob->relight) s_lmCancel.store(1);
+        if (s_lmCur && s_lmCur->relight) s_lmWantFree = 1;
+        if (optWas) { optWas = 0; std::fprintf(stderr, "relight: Room Lighting is off in the options menu - the painted light of the game%c", 10); }
+        s_rlWasOn = 0; stable = 0; instTried = 0u; s_lmKRoom = -1;
+        return 0;
+    }
+    if (!optWas) { optWas = 1; std::fprintf(stderr, "relight: Room Lighting is on in the options menu%c", 10); }
+    float amb[3] = { 0.f, 0.f, 0.f }, dir[12] = {};
+    int st = -1, nd = 0;
+    unsigned lh = 0u;
+    const int nl = dc_relight_lights(&st, amb, dir, &nd, lamps, RL_MAX, &lh);
+    unsigned msig = 0u, dsig = 0u; int room = -1;
+    const int tot = dc_lm_model(nullptr, nullptr, 0, &msig, &dsig, &room);
+    const int js = s_lmState.load();
+    const int why = nl < 0 ? 1 : tot <= 0 ? 2 : dc_lm_model_borrowed() ? 5 : room != st ? 3 : !rl_room_ok(room) ? 4 : 0;   /* 25.11 ночь: 5 - DC_ROOM_SUBST_LIGHT */
+    if (why) {
+        if (tot > 0) {                                                   /* кадр без модели (меню, сцена) - карту не трогаем */
+            const int gone = nl < 0 || !rl_room_ok(room);
+            if (js == 1 && s_lmJob && s_lmJob->relight && (gone || room != s_lmJob->room || msig != s_lmJob->msig)) s_lmCancel.store(1);
+            if (s_lmCur && s_lmCur->relight && (gone || room != s_lmCur->room || msig != s_lmCur->msig)) s_lmWantFree = 1;
+        }
+        if (s_rlWasOn) { s_rlWasOn = 0; std::fprintf(stderr, "relight: the room's own light is off - the painted light%c", 10); }
+        if (why == 3 && lastWhy != 3)
+            std::fprintf(stderr, "relight: the light file is of ST%03X, the room model is of ST%03X - waiting%c", (unsigned)st, (unsigned)room, 10);
+        if (why == 5 && lastWhy != 5)
+            std::fprintf(stderr, "relight: the room model is the light model of the subst source (DC_ROOM_SUBST_LIGHT) - the room's own light is not baked on it%c", 10);
+        lastWhy = why;
+        stable = 0;
+        return 0;
+    }
+    lastWhy = 0;
+    s_rlFrame = 1;
+    const int src = dc_relight_src();
+    /* подпись карты: нарисованное, свет комнаты и параметры запекания (10.11 вечер: отскок, тон) */
+    const unsigned lsig = (lh * 2654435761u) ^ (rl_param_sig(room, src) * 0x9E3779B1u) ^ 0x52454C54u;   /* свет без нарисованного */
+    const unsigned want = dsig ^ lsig;
+    const unsigned key = (((2166136261u ^ (unsigned)room) * 16777619u) ^ msig) * 16777619u ^ want;
+    if (key != stKey) { stKey = key; stable = 0; } else if (stable < 100000) stable++;
+    const bool curFor = s_lmCur && s_lmCur->relight && s_lmCur->room == room && s_lmCur->msig == msig;
+    const bool curExact = curFor && s_lmCur->dsig == want;
+    const bool pendFor = s_lmPend && s_lmPend->relight && s_lmPend->room == room && s_lmPend->msig == msig && s_lmPend->dsig == want;
+    const bool jobFor = js == 1 && s_lmJob && s_lmJob->relight && s_lmJob->room == room && s_lmJob->msig == msig && s_lmJob->dsig == want;
+    if (js == 1 && s_lmJob && !(s_lmJob->relight && s_lmJob->room == room && s_lmJob->msig == msig)) s_lmCancel.store(1);
+    if (s_lmCur && !curFor) s_lmWantFree = 1;                            /* карта светильников или другой комнаты уходит */
+    const float* V2R = s_shUboMap + 260;
+    const float det = V2R[0] * (V2R[5] * V2R[10] - V2R[6] * V2R[9]) - V2R[1] * (V2R[4] * V2R[10] - V2R[6] * V2R[8])
+                    + V2R[2] * (V2R[4] * V2R[9] - V2R[5] * V2R[8]);
+    const int inst = rl_instant_env();
+    /* вход сразу: карты этой комнаты и модели на экране нет - взять её с диска (или запечь) здесь же, до прохода кадра */
+    if (inst && !curFor && !jobFor && key != instTried && s_shUboMap[259] > 0.5f && fabsf(det) > 1e-9f && !s_lmUpFrame) {
+        instTried = key;
+        LARGE_INTEGER qf0, qa, qb; QueryPerformanceFrequency(&qf0); QueryPerformanceCounter(&qa);
+        if (s_lmState.load() == 1) {                                     /* поток занят чужой работой: отменить и дождаться (до 0.5 с) */
+            s_lmCancel.store(1);
+            for (int w = 0; w < 500 && s_lmState.load() == 1; w++) Sleep(1);
+        }
+        lm_poll();
+        const bool pend0 = s_lmPend && s_lmPend->relight && s_lmPend->room == room && s_lmPend->msig == msig;
+        if (!pend0 && s_lmState.load() == 0) {
+            LmMap* J = rl_job_new(room, msig, want, tot, det, amb, dir, nd, lamps, nl, src);
+            if (J) {
+                J->lsig = lsig;
+                int ok = 0, baked = 0;
+                try {
+                    if (lm_disk_on()) ok = lm_load(*J);
+                    if (!ok && lm_disk_on() && rl_loose_env()) ok = lm_load_loose(*J);   /* тот же свет, другой набор нарисованного */
+                    if (!ok && inst == 1) {
+                        const HANDLE th = GetCurrentThread();
+                        const int pr = GetThreadPriority(th);
+                        s_lmCancel.store(0);
+                        ok = lm_bake(*J); baked = ok;
+                        SetThreadPriority(th, pr);                       /* потоки запекания понижают себе приоритет - главному вернуть */
+                        if (ok && lm_disk_on()) lm_save(*J);
+                    }
+                } catch (...) { ok = 0; }
+                s_lmCancel.store(0);
+                std::vector<float>().swap(J->v12); std::vector<unsigned char>().swap(J->meta);
+                std::vector<unsigned>().swap(J->mat); std::vector<unsigned char>().swap(J->col);
+                QueryPerformanceCounter(&qb);
+                J->ms = (double)(qb.QuadPart - qa.QuadPart) * 1000.0 / (double)qf0.QuadPart;
+                if (ok) {
+                    J->inst = 1;
+                    std::fprintf(stderr, "relight: ST%03X - the room's own light at once on entering: %s in %.0f ms, in this very frame: %d lamps, %d of %d "
+                                 "polygons in the map (%lld texels %dx%d, step %.0f), %lld rays (model %08X, light %08X)%c", (unsigned)room,
+                                 baked ? "baked here (not on the disk yet; now it is)" :
+                                 J->loose ? "map of the same light from the disk (baked when other places were drawn; the exact one follows)" :
+                                 "map from the disk", J->ms, J->nb, J->npatch, J->tot, J->ntex, J->W, J->H, J->tau, J->nray, msig, J->dsig, 10);
+                    rl_log_finish(J);
+                    delete s_lmPend;
+                    s_lmPend = J;
+                } else {
+                    std::fprintf(stderr, "relight: ST%03X - no map on the disk for this light (model %08X, light %08X) - baking in the background, "
+                                 "the painted light until then (DC_ROOM_RELIGHT_INSTANT=2)%c", (unsigned)room, msig, want, 10);
+                    delete J;
+                }
+            }
+        }
+        if (s_lmPend && s_lmPend->relight && s_lmPend->room == room && s_lmPend->msig == msig) { s_lmPend->inst = 1; return 1; }
+    }
+    if (!curExact && !pendFor && !jobFor && js == 0 && stable >= 6 && s_shUboMap[259] > 0.5f && fabsf(det) > 1e-9f) {
+        LmMap* J = rl_job_new(room, msig, want, tot, det, amb, dir, nd, lamps, nl, src);
+        if (!J) return 0;
+        J->lsig = lsig;
+        s_lmJob = J;
+        s_lmCancel.store(0);
+        s_lmState.store(1);
+        try { std::thread(lm_worker, J).detach(); }
+        catch (...) { s_lmState.store(3); }
+        std::fprintf(stderr, "relight: ST%03X - baking the room's own light into the room model: %d lamps, %d directional, ambient %.2f %.2f %.2f "
+                     "(%d polygons, model %08X, light %08X)%c", (unsigned)room, J->nb, J->ndir, amb[0], amb[1], amb[2], tot, msig, want, 10);
+    }
+    if (!curFor || !s_lmGpuOk) {
+        if (s_rlWasOn) { s_rlWasOn = 0; std::fprintf(stderr, "relight: ST%03X - the painted light until the new map is ready (model %08X)%c", (unsigned)room, msig, 10); }
+        s_lmKRoom = -1;                                                  /* на экране нарисованный: следующая карта - с переходом (если не сразу) */
+        return 0;
+    }
+    LARGE_INTEGER qf, qc; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qc);
+    const double now = (double)qc.QuadPart / (double)qf.QuadPart;
+    const unsigned ks = msig ^ 0x52454C54u;                            /* своя доля входа: не та, что у карты светильников */
+    if (room != s_lmKRoom || ks != s_lmKSig) { s_lmKRoom = room; s_lmKSig = ks; s_lmK = s_lmCur->inst ? 1.f : 0.f; s_lmKPrev = now; }
+    { float dt = (float)(now - s_lmKPrev); if (dt < 0.f) dt = 0.f; if (dt > 0.1f) dt = 0.1f; s_lmKPrev = now;
+      s_lmK = s_lmK + dt / 0.5f > 1.f ? 1.f : s_lmK + dt / 0.5f; }
+    float* U = s_shUboMap + SH_UBO_LM;
+    U[0] = 1.f; U[1] = 1.f; U[2] = 0.f; U[3] = s_lmK;
+    const uint32_t lb[4] = { 0u, 1u, rl_glow_keep() ? 1u : 0u, rl_moon_keep() ? 1u : 0u };
+    memcpy(U + 4, lb, sizeof lb);
+    if (!s_rlWasOn) {
+        s_rlWasOn = 1;
+        std::fprintf(stderr, "relight: ST%03X - the room's own light is on%s: %d lamps, %d of %d polygons from the map (step %.0f); the light of "
+                     "glowing textures on them %s, the moon %s%c", (unsigned)room, s_lmK >= 1.f ? " at once" : ", blended in over 0.5 s",
+                     s_lmCur->nb, s_lmCur->npatch, s_lmCur->tot, s_lmCur->tau,
+                     rl_glow_keep() ? "added as to the painted light" : "is in the room's lamps (DC_ROOM_RELIGHT_GLOW=0)",
+                     rl_moon_keep() ? "added too" : "in the lamps too (DC_ROOM_RELIGHT_MOON=0)", 10);
+    }
+    return 0;
 }
 static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, const float* fxC, const float* fxB, const unsigned* fxK,
                        int nf, const unsigned char* pres, const unsigned char* td, unsigned gen, int walkAge) {
@@ -4414,6 +8604,67 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
         fA[M.fix] += M.area;
         for (int q = 0; q < 3; q++) fC[M.fix][q] += M.col[q] * M.area;
     }
+    /* 09.11: размер света светильника - наибольшая площадь «лицом» из 26 сторон по всем его нарисованным треугольникам (вид камеры
+     * его не меняет); fA остаётся только для тёмной фазы (лицом в кадре, а в потоке нет) */
+    const int fixedOn = gl_room_fixed_on();
+    static float fAx[GLR_FIX], fCx[GLR_FIX][3];                          /* площадь и цвет × площадь со стороны, где светильник крупнее всего */
+    static unsigned fxSig = 0;                                           /* пересчёт - когда сменились сборка, нарисованное или цвет */
+    unsigned sig = 2166136261u ^ gen ^ ((unsigned)(s_glrTick / 60) * 2654435761u) ^ ((unsigned)nf << 20) ^ ((unsigned)s_glrTn << 8);
+    for (int i = 0; i < s_glrTn; i++) sig = (sig ^ td[i]) * 16777619u;
+    if (fixedOn && sig != fxSig) {
+        fxSig = sig;
+        static float fD[GLR_FIX][26], fDc[GLR_FIX][26][3];
+        for (int f = 0; f < nf; f++) {
+            fAx[f] = 0.f;
+            for (int k = 0; k < 26; k++) { fD[f][k] = 0.f; fDc[f][k][0] = fDc[f][k][1] = fDc[f][k][2] = 0.f; }
+        }
+        for (int i = 0; i < s_glrTn; i++) {
+            const GlRTri& M = s_glrT[i];
+            if (!M.ok || !td[i] || M.fix < 0 || M.fix >= nf) continue;
+            for (int k = 0; k < 26; k++)
+                if ((M.dm >> k) & 1u) { fD[M.fix][k] += M.area; for (int q = 0; q < 3; q++) fDc[M.fix][k][q] += M.col[q] * M.area; }
+        }
+        /* цвет - как его видно с той стороны (стороны почти той же площади - вместе): у плафона - светящееся дно, а не тёмные бока */
+        for (int f = 0; f < nf; f++) {
+            for (int k = 0; k < 26; k++) if (fD[f][k] > fAx[f]) fAx[f] = fD[f][k];
+            float sa = 0.f, sc[3] = { 0.f, 0.f, 0.f };
+            for (int k = 0; k < 26; k++)
+                if (fAx[f] > 0.f && fD[f][k] >= 0.98f * fAx[f]) { sa += fD[f][k]; for (int q = 0; q < 3; q++) sc[q] += fDc[f][k][q]; }
+            for (int q = 0; q < 3; q++) fCx[f][q] = sa > 0.f ? sc[q] / sa * fAx[f] : 0.f;
+        }
+        static unsigned lgGen = 0;                                       /* раз на сборку светильников: что взяли */
+        if (lg >= 1 && lgGen != gen && nf > 0) {
+            lgGen = gen;
+            for (int f = 0; f < nf && f < 40; f++) {
+                const float Ax = fAx[f] > 0.f ? fAx[f] : 1.f, A2 = fA2[f] > 0.f ? fA2[f] : 1.f, sz = sqrtf(fAx[f]) / 300.f;
+                std::fprintf(stderr, "glowroom: F%d light from the whole fixture: color %.0f,%.0f,%.0f (all drawn %.0f,%.0f,%.0f), area %.0f of %.0f drawn, power x%.2f, radius x%.2f%c",
+                             f, fCx[f][0] / Ax, fCx[f][1] / Ax, fCx[f][2] / Ax, fC2[f][0] / A2, fC2[f][1] / A2, fC2[f][2] / A2, fAx[f], fA2[f],
+                             sz < 0.35f ? 0.35f : (sz > 1.5f ? 1.5f : sz), sz < 0.6f ? 0.6f : (sz > 1.6f ? 1.6f : sz), 10);
+            }
+        }
+        /* 10.11.2026 вечер (игрок: «Ты неправильные цвета подбираешь. Надо подбирать такие цвета, какие у текстур этих ламп»):
+         * DC_FIXCOL_DUMP=<файл> - цвет светящейся текстуры каждого светильника комнаты, его место и рамка строкой JSON на каждый
+         * пересчёт (~раз в секунду; берётся последняя строка комнаты) - для подбора ламп auto-light (fit_lights.py) */
+        static const char* fcd = (const char*)1;
+        if (fcd == (const char*)1) { const char* e = getenv("DC_FIXCOL_DUMP"); fcd = (e && *e) ? e : nullptr; }
+        if (fcd && nf > 0) {
+            int room = -1; unsigned ms = 0u, ds = 0u;
+            dc_lm_model(nullptr, nullptr, 0, &ms, &ds, &room);
+            FILE* fo = room >= 0 ? fopen(fcd, "ab") : nullptr;
+            if (fo) {
+                std::fprintf(fo, "{\"room\":\"ST%03X\",\"gen\":%u,\"n\":%d,\"fix\":[", (unsigned)room, gen, nf);
+                for (int f = 0; f < nf; f++) {
+                    const float Ax = fAx[f] > 0.f ? fAx[f] : 1.f, A2 = fA2[f] > 0.f ? fA2[f] : 1.f;
+                    std::fprintf(fo, "%s{\"i\":%d,\"key\":%u,\"c\":[%.1f,%.1f,%.1f],\"b\":[%.0f,%.0f,%.0f,%.0f,%.0f,%.0f],\"area\":%.0f,\"area_all\":%.0f,"
+                                 "\"col\":[%.1f,%.1f,%.1f],\"all\":[%.1f,%.1f,%.1f]}", f ? "," : "", f, fxK[f], fxC[f * 4], fxC[f * 4 + 1], fxC[f * 4 + 2],
+                                 fxB[f * 6], fxB[f * 6 + 1], fxB[f * 6 + 2], fxB[f * 6 + 3], fxB[f * 6 + 4], fxB[f * 6 + 5], fAx[f], fA2[f],
+                                 fCx[f][0] / Ax, fCx[f][1] / Ax, fCx[f][2] / Ax, fC2[f][0] / A2, fC2[f][1] / A2, fC2[f][2] / A2);
+                }
+                std::fprintf(fo, "]}\n");
+                fclose(fo);
+            }
+        }
+    }
     /* следы светильников - по ключу */
     static int f2t[GLR_FIX], fcl[GLR_FIX];
     for (int f = 0; f < nf; f++) { f2t[f] = -1; fcl[f] = -1; }
@@ -4467,6 +8718,7 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
             memset(&T, 0, sizeof T);
             T.alive = 1; T.id = s_glrNextId++; T.fix = fxK[f]; T.slot = -1;
             T.fade = 1.f; T.pw = inst ? 1.f : 0.f; T.seen = T.lastOn = T.judged = now;
+            if (fixedOn) T.lw = 1.f;                                     /* 09.11: вход - только присутствие (pw) */
             for (int q = 0; q < 3; q++) T.pos[q] = fxC[f * 4 + q];
             if (lg >= 2) std::fprintf(stderr, "glowroom: new #%d F%d at %.0f,%.0f,%.0f area %.0f%s%c", T.id, f, fxC[f * 4], fxC[f * 4 + 1],
                                       fxC[f * 4 + 2], fxC[f * 4 + 3], inst ? " (instant)" : "", 10);
@@ -4486,10 +8738,12 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
         const float* C = fxC + f * 4;
         const float ap = inst ? 1.f : aE;
         for (int q = 0; q < 3; q++) T.pos[q] += (C[q] - T.pos[q]) * ap;
-        float A = fA[f]; const float* S = fC[f];
-        if (A < 1.f && !T.meshOk) { A = fA2[f]; S = fC2[f]; }
-        if (A >= 1.f) {
-            const float sz = sqrtf(A) / 300.f;
+        float A = fA[f], As; const float* S = fC[f];                   /* S / A - цвет, As - площадь для силы и радиуса */
+        if (fixedOn) { A = fAx[f]; S = fCx[f]; }                        /* 09.11: по всему светильнику, вид не важен */
+        else if (A < 1.f && !T.meshOk) { A = fA2[f]; S = fC2[f]; }
+        As = fixedOn ? fAx[f] : A;
+        if (A >= 1.f && As >= 1.f) {
+            const float sz = sqrtf(As) / 300.f;
             const float ki = sz < 0.35f ? 0.35f : (sz > 1.5f ? 1.5f : sz), kr = sz < 0.6f ? 0.6f : (sz > 1.6f ? 1.6f : sz);
             const float a = (inst || !T.meshOk) ? 1.f : aE;
             for (int q = 0; q < 3; q++) T.e[q] += (S[q] / A * ki / 255.f - T.e[q]) * a;
@@ -4656,6 +8910,21 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
         pri[t] = m * (reach[t] + 0.02f * (1.f - gl_sstep(Rw, 2.f * Rw, out)) + 0.001f);
         if (m > 1e-6f) cand[nt++] = t;
     }
+    int ntAll = nt;
+    if (fixedOn) {                                                       /* 09.11: светильник места не делит, на полной доле */
+        int ng = 0;
+        for (int k = 0; k < nt; k++) {
+            GlRTrack& T = s_glr[cand[k]];
+            if (!T.fix) { cand[ng++] = cand[k]; continue; }
+        }
+        for (int t = 0; t < GLR_N; t++) {
+            GlRTrack& T = s_glr[t];
+            if (!T.alive || !T.fix) continue;
+            if (T.slot >= 0) { if (T.slot < GLR_OUT && s_glrSlot[T.slot] == t) s_glrSlot[T.slot] = -1; T.slot = -1; }
+            T.lw = inst ? 1.f : (T.lw + dt / RAMP > 1.f ? 1.f : T.lw + dt / RAMP);
+        }
+        nt = ng;
+    }
     for (int a = 1; a < nt; a++) {                                       /* по важности; у занявших место - с запасом 1.2 */
         const int k = cand[a]; const float pk = pri[k] * (s_glr[k].slot >= 0 ? 1.2f : 1.f);
         int b = a - 1;
@@ -4688,12 +8957,8 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
     /* вывод в GPU - подряд, по порядку мест, только те, чей свет или дымка достаёт до кадра (прочие держат место, но растр и
      * дымка их не перебирают); дымка - у всех по доле света (цвет уже × lw); пустое - нули (радиус 0 - растр, дымка и пыль его
      * пропускают) */
-    int no = 0, nused = 0;
-    for (int j = 0; j < GLR_OUT; j++) {
-        const int t = s_glrSlot[j];
-        if (t < 0) continue;
-        nused++;
-        if (!ro[t]) continue;
+    int no = 0, nused = 0, nfo = 0, nfdrop = 0;
+    auto put = [&](int t) {
         const GlRTrack& T = s_glr[t];
         float* gp = gl_slot_p(no);
         float* gc = gl_slot_c(no);
@@ -4701,8 +8966,46 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
         for (int q = 0; q < 3; q++) gc[q] = eo[t][q] * s_pp[PP_GL_LSTR] * T.lw;
         gc[3] = gl_chr_smooth() ? 0.25f : -1.25f;                       /* 28.09: знак < 0 - персонажи по граням, как было */
         s_shUboMap[SH_UBO_GL3 + 128 + no] = 1.f;
+        s_glOutT[no] = t;
         no++;
-    }
+    };
+    if (fixedOn) {   /* 09.11: светильники и группы на местах, чей свет достаёт до кадра; больше 32 - по важности (ушедшие в прошлый раз - x1.2) */
+        int fo[GLR_N + GLR_OUT], nfc = 0;
+        for (int t = 0; t < GLR_N; t++) {
+            GlRTrack& T = s_glr[t];
+            if (!T.alive) continue;
+            if (T.fix) { if (ro[t] && gl_max3(eo[t]) > 1e-6f) fo[nfc++] = t; else T.outp = 0; }
+        }
+        for (int j = 0; j < GLR_OUT; j++) {
+            const int t = s_glrSlot[j];
+            if (t < 0) continue;
+            nused++;
+            if (ro[t]) fo[nfc++] = t; else s_glr[t].outp = 0;
+        }
+        if (nfc > GLR_OUT)
+            for (int a = 1; a < nfc; a++) {
+                const int k = fo[a]; const float pk = pri[k] * (s_glr[k].outp ? 1.2f : 1.f);
+                int b = a - 1;
+                while (b >= 0 && pri[fo[b]] * (s_glr[fo[b]].outp ? 1.2f : 1.f) < pk) { fo[b + 1] = fo[b]; b--; }
+                fo[b + 1] = k;
+            }
+        for (int k = 0; k < nfc; k++) {
+            GlRTrack& T = s_glr[fo[k]];
+            if (no >= GLR_OUT) { T.outp = 0; nfdrop++; continue; }
+            T.outp = 1; put(fo[k]); nfo += T.fix ? 1 : 0;
+        }
+        if (nfdrop && lg >= 1) {
+            static double lastW = 0.0;
+            if (now - lastW > 2.0) { lastW = now; std::fprintf(stderr, "glowroom: %d lights reach the frame, %d of them left out (32 at once)%c", nfc, nfdrop, 10); }
+        }
+    } else
+        for (int j = 0; j < GLR_OUT; j++) {
+            const int t = s_glrSlot[j];
+            if (t < 0) continue;
+            nused++;
+            if (!ro[t]) continue;
+            put(t);
+        }
     for (int j = no; j < GLR_OUT; j++) {
         float* gp = gl_slot_p(j);
         float* gc = gl_slot_c(j);
@@ -4714,8 +9017,15 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
         char buf[6000]; int p = 0, npres = 0, ntr = 0;
         for (int f = 0; f < nf; f++) npres += pres[f];
         for (int t = 0; t < GLR_N; t++) ntr += s_glr[t].alive;
-        p += snprintf(buf + p, sizeof buf - p, "glowroom2: t=%.3f fixtures %d present %d tracks %d walk %d inst %d out %d gpu %d%s |",
-                      now, nf, npres, ntr, walkAge, s_glrInst, nused, no, cut ? " SHOT CHANGE" : "");
+        p += snprintf(buf + p, sizeof buf - p, "glowroom2: t=%.3f fixtures %d present %d tracks %d walk %d inst %d out %d gpu %d (fixtures %d, left out %d, lit %d)%s |",
+                      now, nf, npres, ntr, walkAge, s_glrInst, nused, no, nfo, nfdrop, ntAll, cut ? " SHOT CHANGE" : "");
+        if (fixedOn)
+            for (int t = 0; t < GLR_N && p < (int)sizeof buf - 300; t++) {
+                const GlRTrack& T = s_glr[t];
+                if (!T.alive || !T.fix) continue;
+                p += snprintf(buf + p, sizeof buf - p, " F%d e %.4f k %.2f/%.2f pw %.2f f %.2f %s%s;", T.fi, gl_max3(eo[t]) * s_pp[PP_GL_LSTR],
+                              T.ki, T.kr, T.pw, T.fade, T.vis == 1 ? "vis" : T.vis == 2 ? "held" : "out", T.outp ? " gpu" : "");
+            }
         for (int j = 0; j < GLR_OUT && p < (int)sizeof buf - 200; j++) {
             const int t = s_glrSlot[j];
             if (t < 0) continue;
@@ -4744,8 +9054,23 @@ static int gl_room_out(const GlClus* cl, int ncl, const unsigned short* vr, cons
                          f, A, cl[c].c[0] / A, cl[c].c[1] / A, cl[c].c[2] / A, fA[f], fC[f][0] / am, fC[f][1] / am, fC[f][2] / am,
                          fA2[f], fxC[f * 4 + 3], 10);
         }
+    if (fixedOn) lm_room_frame(eo, vo, rr, f2t, fxC, fxB, fxK, nf, td, no, now, lg);   /* 09.11 (пункт 3): запечённый свет комнаты */
     if (s_glrInst > 0) s_glrInst--;
     return no;
+}
+/* 26.11.2026 ночь (DC_GLOW_LIGHT_LOG=2): 12 кадров A после смены сборки светильников или эпохи света (новая комната, быстрая загрузка) -
+ * по строке на кадр: чем кадр светил (свет комнаты по светильникам или ровный свет групп кадра) и горит ли карта запечённого света;
+ * для разбора кадров без карты на смене комнаты */
+static void gl_trace_frame(int lg, const char* path, int nfx, int np, int npres, long ws, int age, unsigned fg) {
+    if (lg < 2 || !s_shUboMap) return;
+    static unsigned g0 = 0u; static int ep0 = -1, left = 0; static long k = 0;
+    const int ep = dc_light_epoch();
+    k++;
+    if (ep != ep0 || (fg && fg != g0)) { ep0 = ep; if (fg) g0 = fg; left = 12; }
+    if (left <= 0) return;
+    left--;
+    std::fprintf(stderr, "glowtrace: frame A #%ld - %s; fixtures %d, in the table %d, drawn by the walk %d; walk %ld (age %d), build %u, "
+                 "epoch %d; baked map %s%c", k, path, nfx, np, npres, ws, age, fg, ep, s_shUboMap[SH_UBO_LM] > 0.5f ? "on" : "off", 10);
 }
 static void gl_lights_build(void) {
     s_glN = 0;
@@ -4865,6 +9190,7 @@ static void gl_lights_build(void) {
     if (lg < 0) { const char* e = getenv("DC_GLOW_LIGHT_LOG"); lg = (e && *e >= '1' && *e <= '9') ? *e - '0' : 0; }
     /* 27.09: ровный свет мигающих ламп — вывод через следы (выше); выкл — как было */
     if (s_pp[PP_GL_LSTEADY] > 0.5f) {
+        int trNp = -1, trPres = -1, trAge = -1; long trWs = -1; unsigned trFg = 0u;   /* 26.11 ночь: DC_GLOW_LIGHT_LOG=2 */
         if (nfx > 0) {   /* 28.10: пока комнату рисует обход растра - все лампы комнаты сразу (gl_room_out) */
             static unsigned char pres[GLR_FIX], td[GLR_TRI]; static long wsLast = -1; static int wsAge = 1000;
             long ws = 0; unsigned fg = 0;
@@ -4872,12 +9198,14 @@ static void gl_lights_build(void) {
             if (ws != wsLast) { wsLast = ws; wsAge = 0; } else if (wsAge < 1000) wsAge++;
             int npres = 0;
             for (int f = 0; f < np; f++) npres += pres[f];
+            trNp = np; trPres = npres; trAge = wsAge; trWs = ws; trFg = fg;
             if (np > 0 && npres > 0 && wsAge <= 10) {
                 if (!s_glrOn) gl_steady_reset();
                 const int n = gl_room_out(cl, ncl, vr, fxC, fxB, fxK, np, pres, td, fg, wsAge);
                 s_glN = n;
                 if (lg && (++k2 % 120) == 1)
                     std::fprintf(stderr, "glowlight: %d sources (room mode: %d fixtures, %d drawn by the walk; %d groups)%c", n, np, npres, ncl, 10);
+                gl_trace_frame(lg, "room light by the fixtures", nfx, np, npres, ws, wsAge, fg);
                 return;
             }
         }
@@ -4885,6 +9213,7 @@ static void gl_lights_build(void) {
         const int n = gl_steady_out(cl, ncl32);
         gl_set_count(n);
         s_glN = n;
+        gl_trace_frame(lg, "steady light of the frame groups", nfx, trNp, trPres, trWs, trAge, trFg);
         if (lg && (++k2 % 120) == 1) {
             std::fprintf(stderr, "glowlight: %d sources (%d groups), steady light for blinking ones%c", n, ncl32, 10);
             for (int j = 0; j < n; j++) {
@@ -5248,7 +9577,7 @@ static void spf_run(int li) {
         }
         vkCmdEndRenderPass(s_cmd);
     };
-    const float A = s_shUboMap[64 + li * 4 + 1], B = s_shUboMap[64 + li * 4 + 2];
+    const float A = s_shUboMap[sh_off_par(li) + 1], B = s_shUboMap[sh_off_par(li) + 2];   /* 27.11.2026: слои 4..7 - хвост блока */
     const float pd[8] = { (float)(s_shSize / s_spfRes), A, B, 0.f, (float)s_spfRes, (float)s_spfRes, 0.f, 0.f };
     const int shr = (s_rpSPFclr != VK_NULL_HANDLE && li >= 0 && li < SH_MAX) ? s_shrSt[li] : SHR_FULL;
     if (shr == SHR_EMPTY) {                        /* 09.10: на слое никого — все уровни просто нули */
@@ -5267,6 +9596,26 @@ static void spf_run(int li) {
         }
         pass(l, s_spfPyrPipe, pp, shr == SHR_RECT ? rc : nullptr, shr == SHR_RECT);
     }
+}
+/* ⭐ 29.11.2026 (слот 64): КУБИЧЕСКИЕ КАРТЫ ЛАМП (pt_renderer.c DC_SHADOW_CUBE, раскладка - у SH_UBO_CVP). Можно, если блок вмещает
+ * хвост граней, слоёв 8 и пирамида теней собралась (растр берёт кубическую карту только через неё). Кадр A пишет грани (cvp768 -
+ * матрицы, cska192 - полуоси полутени, ctile48 - четверть слоя под грань или -1, cc96 - строки «вид -> комната минус точка
+ * карты»), предел уровня пирамиды и общие A и B глубины; on = 0 - кубического режима в этом кадре нет */
+extern "C" int dcvk_shadow_cube_ready(void) {
+    return s_shCubeOk && s_shOk && s_shUboMap && s_spfOk >= 0 && s_shLayersMax >= SH_MAX;
+}
+extern "C" void dcvk_shadow_cube(int on, const float* cvp768, const float* cska192, const float* ctile48, const float* cc96,
+                                 float lodmax, float A, float B) {
+    if (!s_shUboMap) return;
+    s_cubeOn = (on && s_shCubeOk && cvp768 && cska192 && ctile48 && cc96) ? 1 : 0;
+    if (!s_cubeOn) { s_shUboMap[SH_UBO_CCFG] = 0.f; return; }
+    memcpy(s_shUboMap + SH_UBO_CVP, cvp768, sizeof(float) * SH_CUBE_FACES * 16);
+    memcpy(s_shUboMap + SH_UBO_CSKA, cska192, sizeof(float) * SH_CUBE_FACES * 4);
+    memcpy(s_shUboMap + SH_UBO_CTILE, ctile48, sizeof(float) * SH_CUBE_FACES);
+    memcpy(s_shUboMap + SH_UBO_CC, cc96, sizeof(float) * SH_MAX * 12);
+    memcpy(s_cubeTile, ctile48, sizeof s_cubeTile);
+    s_shUboMap[SH_UBO_CCFG + 0] = 1.f; s_shUboMap[SH_UBO_CCFG + 1] = lodmax;
+    s_shUboMap[SH_UBO_CCFG + 2] = A;   s_shUboMap[SH_UBO_CCFG + 3] = B;
 }
 
 // ------------------------------------------------------ pipeline set-up ----
@@ -5288,7 +9637,7 @@ static bool raster_sets(void) {
     // descriptor: binding 0 = VRAM combined image sampler,
     //             binding 1 = hi-res font atlas (see fontHiresInit)
     //             binding 2 = previous hi-res frame (15.09, see s_prevImg; written in ensureTargets)
-    VkDescriptorSetLayoutBinding bnd[9]{};
+    VkDescriptorSetLayoutBinding bnd[12]{};
     bnd[0].binding = 0; bnd[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bnd[0].descriptorCount = 1; bnd[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     bnd[1] = bnd[0]; bnd[1].binding = 1;
@@ -5301,14 +9650,18 @@ static bool raster_sets(void) {
     bnd[6] = bnd[0]; bnd[6].binding = 6;          /* 25.09 ночь: луна гладкой тенью (ужатая и размытая карта луны) */
     bnd[7] = bnd[0]; bnd[7].binding = 7;          /* 27.09 (2): тени без зерна (пирамида карт теней ламп, массив по слоям) */
     bnd[8] = bnd[0]; bnd[8].binding = 8;          /* 05.10: текстуры PNG из mods (s_trepCap картинок, по умолчанию заглушка) */
-    {   /* 24.10.2026: мест столько, сколько видеокарта даёт фрагментному шейдеру: 7 одиночных сэмплеров рядом (биндинги 0-3, 5-7),
+    bnd[9] = bnd[0]; bnd[9].binding = 9;          /* 09.11: запечённый свет комнаты (lm_*): свет, маска видимости ламп, полигоны */
+    bnd[10] = bnd[0]; bnd[10].binding = 10;
+    bnd[11] = bnd[0]; bnd[11].binding = 11;
+    bnd[11].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;   /* 15.11.2026: таблицу полигонов читает вершина (lmVertex) */
+    {   /* 24.10.2026: мест столько, сколько видеокарта даёт фрагментному шейдеру: 10 одиночных сэмплеров рядом (биндинги 0-3, 5-7, 9-11),
          * среди ресурсов ещё блок ламп и цели цвета (до 4 с запасом). NVIDIA и AMD - 512, как было; Intel - 57 */
         VkPhysicalDeviceProperties pr{}; vkGetPhysicalDeviceProperties(C->phys, &pr);
         const VkPhysicalDeviceLimits& L = pr.limits;
         int64_t cap = TREP_MAX;
-        const int64_t lim[5] = { (int64_t)L.maxPerStageDescriptorSamplers - 7, (int64_t)L.maxPerStageDescriptorSampledImages - 7,
-                                 (int64_t)L.maxPerStageResources - 7 - 1 - 4, (int64_t)L.maxDescriptorSetSamplers - 7,
-                                 (int64_t)L.maxDescriptorSetSampledImages - 7 };
+        const int64_t lim[5] = { (int64_t)L.maxPerStageDescriptorSamplers - 10, (int64_t)L.maxPerStageDescriptorSampledImages - 10,
+                                 (int64_t)L.maxPerStageResources - 10 - 1 - 4, (int64_t)L.maxDescriptorSetSamplers - 10,
+                                 (int64_t)L.maxDescriptorSetSampledImages - 10 };   /* 09.11: и 3 запечённого света */
         for (int64_t v : lim) if (v < cap) cap = v;
         if (const char* e = getenv("DC_TREP_CAP")) { const int64_t v = atoi(e); if (v > 0 && v < cap) cap = v; }
         if (cap < 1) cap = 1;
@@ -5320,7 +9673,7 @@ static bool raster_sets(void) {
     }
     bnd[8].descriptorCount = (uint32_t)s_trepCap;
     VkDescriptorSetLayoutCreateInfo dci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dci.bindingCount = 9; dci.pBindings = bnd;
+    dci.bindingCount = 12; dci.pBindings = bnd;
     if (vkCreateDescriptorSetLayout(C->device, &dci, nullptr, &s_dsl) != VK_SUCCESS) {
         s_dsl = VK_NULL_HANDLE; snprintf(s_rasterErr, sizeof s_rasterErr, "the descriptor set layout could not be created"); return false;
     }
@@ -5339,7 +9692,7 @@ static bool raster_sets(void) {
     }
     { void mesh_layouts(void); mesh_layouts(); }   /* 06.10.2026: набор 1 мешей из mods (экземпляры, кости) */
 
-    VkDescriptorPoolSize psz[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7 + (uint32_t)s_trepCap },
+    VkDescriptorPoolSize psz[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10 + (uint32_t)s_trepCap },
                                     { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 } };
     VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpci.maxSets = 1; dpci.poolSizeCount = 2; dpci.pPoolSizes = psz;
@@ -5460,6 +9813,19 @@ static bool buildFixed() {
     /* --- карта теней: цель, проход, конвейер (18.09) ---------------------- */
     /* данные ламп: маленький блок, живёт всегда — даже когда карту создать не
      * удалось, иначе набор дескрипторов невалиден (биндинг 4 пустой) */
+    {   /* ⭐ 27.11.2026 (слот 64): блок с хвостом слоёв 4..7 больше 16 КБ - столько Vulkan обещает каждому устройству; кому
+         * maxUniformBufferRange меньше блока - 4 слоя и первые 16 КБ, как было */
+        VkPhysicalDeviceProperties pr{}; vkGetPhysicalDeviceProperties(C->phys, &pr);
+        const VkDeviceSize need = (VkDeviceSize)SH_UBO_FLOATS * sizeof(float);
+        const VkDeviceSize need8 = (VkDeviceSize)SH_UBO_L4END * sizeof(float);   /* 29.11.2026: без хвоста граней кубических карт */
+        const VkDeviceSize lim = (VkDeviceSize)pr.limits.maxUniformBufferRange;
+        if (lim >= need) { s_shLayersMax = SH_MAX; s_shUboRange = need; s_shCubeOk = 1; }
+        else if (lim >= need8) { s_shLayersMax = SH_MAX; s_shUboRange = need8; s_shCubeOk = 0; }
+        else { s_shLayersMax = 4; s_shUboRange = (VkDeviceSize)SH_UBO_L4 * sizeof(float); s_shCubeOk = 0; }
+        std::fprintf(stderr, "shadow layers: %d (uniform block %u bytes, device limit %u), cube lamp maps %s%c", s_shLayersMax,
+                     (unsigned)s_shUboRange, (unsigned)pr.limits.maxUniformBufferRange,
+                     s_shCubeOk ? "possible" : "not possible (the block does not fit)", 10);
+    }
     if (makeBuf((VkDeviceSize)SH_UBO_FLOATS * sizeof(float),
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -5637,17 +10003,21 @@ static bool buildFixed() {
     std::fprintf(stderr, "raster: options in the shader - shadows %s, materials %s%s%c", (feat0 & 1) ? "on" : "off",
                  (feat0 & 2) ? "on" : "off", feat0 == 3 ? "" : " (what is off is not in the pipelines)", 10);
     /* состояние вершин и прохода — для конвейера карты теней ниже (как у растра) */
-    VkVertexInputBindingDescription vb{ 0, VERT_FLOATS * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription va[5]{
+    /* 04.11.2026 (слот 19): привязка 1 - второй буфер вершин (кость её вершины, узел актёра): заслонившие кадров с долей пути
+     * (dc_shadow.vert, sh_layers_record) */
+    VkVertexInputBindingDescription vb[2]{ { 0, VERT_FLOATS * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX },
+                                           { 1, 4 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX } };
+    VkVertexInputAttributeDescription va[6]{
         { 0, 0, VK_FORMAT_R32G32_SFLOAT,       0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       8 },
         { 2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16 },
         { 3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32 },
         { 4, 0, VK_FORMAT_R32_SFLOAT,          48 },
+        { 5, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
     };
     VkPipelineVertexInputStateCreateInfo vin{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    vin.vertexBindingDescriptionCount = 1; vin.pVertexBindingDescriptions = &vb;
-    vin.vertexAttributeDescriptionCount = 5; vin.pVertexAttributeDescriptions = va;
+    vin.vertexBindingDescriptionCount = 2; vin.pVertexBindingDescriptions = vb;
+    vin.vertexAttributeDescriptionCount = 6; vin.pVertexAttributeDescriptions = va;
 
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -5693,7 +10063,7 @@ static bool buildFixed() {
     { VkDescriptorImageInfo sdi{ s_shSamp ? s_shSamp : s_fontSamp,
                                  s_shView ? s_shView : s_fontView,
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-      VkDescriptorBufferInfo sbi{ s_shUbo, 0, VK_WHOLE_SIZE };
+      VkDescriptorBufferInfo sbi{ s_shUbo, 0, s_shUboRange };   /* 27.11.2026: явный размер - не больше предела устройства */
       VkWriteDescriptorSet sw[2]{};
       sw[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       sw[0].dstSet = s_dset; sw[0].dstBinding = 3; sw[0].descriptorCount = 1;
@@ -5715,6 +10085,7 @@ static bool buildFixed() {
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
       rw.dstBinding = 7; rw.pImageInfo = &pdi;
       vkUpdateDescriptorSets(C->device, 1, &rw, 0, nullptr); }
+    lm_bind();                      /* 09.11 (пункт 3): биндинги 9-11 запечённого света - до первой карты заглушки */
 
     pp_caps();                      /* 25.09: пределы MSAA, метки времени GPU */
     rlog("[VKR] fixed state ready\n");
@@ -5976,6 +10347,13 @@ extern "C" int dcvk_target_w(int dispW, int scale) {
 static float s_streamMinY = 1e9f, s_streamMaxY = -1e9f;
 static int s_vertsLow = 0, s_vertsHigh = 0;   /* VRAM halves y<248 / y>=248 */
 extern "C" int dcvk_stream_count(void) { return s_nverts; }
+/* 11.11.2026: номер сброса потока вершин (dcvk_frame_reset) - обход комнаты (pt_renderer.c, DC_ROOM_CONT_SEQ) отличает по нему вторую
+ * сборку того же кадра от нового кадра, в котором игра сама положила вершин больше, чем было в конце прошлого прохода */
+extern "C" unsigned long long dcvk_frame_seq(void) { return (unsigned long long)s_prim_frame_seq; }
+/* 06.11.2026: DC_ROOM_CALC (pt_renderer.c) - расчёт показа комнаты без экрана: счёт вершин, которые ушли бы в поток (обход
+ * сравнивает его с прошлой сборкой, s_rl_cont_build), без Vulkan */
+extern "C" void dcvk_calc_count(int n) { s_nverts += n; }
+extern "C" void dcvk_calc_reset(void) { s_nverts = 0; }
 extern "C" int dcvk_stream_hits(int y0, int y1) {
     return s_nverts > 0 && s_streamMaxY >= (float)y0 && s_streamMinY <= (float)y1;
 }
@@ -6070,6 +10448,11 @@ extern "C" void gpu_get_draw_offset(int *ox, int *oy);   /* gpu.c, GP0 0xE5 */
 /* 25.09 ночь: полигоны персонажей, которые игра не рисует (за краем кадра, спиной к камере), — в видовом пространстве
  * для карты теней (pt_renderer.c); число вершин */
 extern "C" int pt_shx_take(float* dst, int maxVerts, int vfloats);
+/* 24.11.2026: хвост отражения - куски комнаты за ближней плоскостью обхода (pt_renderer.c rfx_add): вершины в видовом
+ * пространстве, метки кусков; n3 - вершин групп «сложение», B+F/4, прочие */
+extern "C" int  pt_rfx_take(float* dst, uint32_t* tags, float* rv, int maxVerts, int vfloats, int n3[3]);   /* 08.12: rv - второй буфер (HD) */
+extern "C" int  pt_rshx_take(float* dst, uint32_t* tags, float* rv, int maxVerts, int vfloats);   /* 10.12.2026: части тел, не нарисованные игрой */
+extern "C" void pt_rfx_reset(void);
 static int s_submitDrawY = -1;      /* draw offset Y at the last submission start */
 extern "C" void dcvk_note_submission(void) {
     /* translucent-last is PER BUILD (2026-08-30, "тень впереди Регины на
@@ -6082,6 +10465,7 @@ extern "C" void dcvk_note_submission(void) {
         s_semiLate.clear();
     }
     s_submits++;
+    s_hbHave = 0; s_hbDone = 0; s_hbRegDone = 0;   /* 06.12.2026: шкалы здоровья - тела этой сборки игры */
     { int ox = 0, oy = 0; gpu_get_draw_offset(&ox, &oy); s_submitDrawY = oy; }
     s_submitMarkVerts = s_nverts;
     s_submitMarkDraws = (int)s_draws.size();
@@ -6096,6 +10480,14 @@ extern "C" void dcvk_note_submission(void) {
     }
 }
 extern "C" int dcvk_submit_count(void) { return s_submits; }
+/* 05.12.2026 (игрок, слот 37): сколько вершин в потоке от первой сборки игры, начатой на позиции pos или позже (0 - таких сборок
+ * нет). main.cpp DC_WALK_WAIT_ORDER: наш обход, после которого игра положила свой кадр (>= 600 вершин), в показ не попадёт - голову
+ * потока до такой сборки отбрасывает DC_MIXED_TAIL, а без него её закрашивает заливка фона игры. */
+extern "C" int dcvk_game_verts_from(int pos) {
+    for (int i = 0; i < s_markCount; i++)
+        if (s_marks[i].verts >= pos) return s_nverts - s_marks[i].verts;
+    return 0;
+}
 
 
 // Unlocked implementation: callers must hold ptvk_gpu_lock (the PT trace runs
@@ -6311,6 +10703,7 @@ static uint64_t trep_stamp(const std::wstring& p) {
 }
 
 static void trep_worker(void) {
+    dcpr_thread_name(L"dc_mod_textures");
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IWICImagingFactory* fac = nullptr;
     CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
@@ -6399,7 +10792,14 @@ static void trep_queue(int idx) {
     std::lock_guard<std::mutex> lk(s_trepMu);
     r.state = 1;
     s_trepQ.push_back(idx);
-    if (!s_trepThr) { s_trepThr = true; for (int i = 0, n = trep_threads(); i < n; i++) std::thread(trep_worker).detach(); }
+    if (!s_trepThr) {
+        int made = 0;
+        for (int i = 0, n = trep_threads(); i < n; i++) {
+            try { if (dc_thread_test_fail()) throw 1; std::thread(trep_worker).detach(); made++; }
+            catch (...) { dc_thread_fail("a decoder of pictures from mods"); break; }
+        }
+        s_trepThr = made > 0;                        /* 15.11.2026 (E5): ни одного - следующая картинка попробует снова */
+    }
     s_trepCv.notify_one();
 }
 
@@ -6595,6 +10995,17 @@ static void trep_tri(const float* v, float* rv) {
         return;
     }
     trep_stat(why, v);
+}
+/* 08.12.2026 (игрок: «reflections остаются типа старые... их разрешение типа по старым картинкам»): хвост отражения
+ * (pt_renderer.c rfx_add - куски комнаты за ближней плоскостью, их рисует только проход отражения) - та же картинка паков,
+ * что у потока: у вершины хвоста те же 13 чисел. Зовётся из обхода комнаты - в потоке эмуляции, как trep_tri. Меш из mods
+ * (s_repOvSlot) - нет: его места в картинке даны на целый треугольник, а в хвосте - куски за плоскостью */
+extern "C" void dcvk_trep_tri_tail(const float* v, float* rv) {
+    if (s_repOvSlot >= 0) {
+        for (int i = 0; i < 3; i++) { rv[i * 4] = -1.f; rv[i * 4 + 1] = rv[i * 4 + 2] = rv[i * 4 + 3] = 0.f; }
+        return;
+    }
+    trep_tri(v, rv);
 }
 
 static void trep_write_slot(int slot, VkImageView view, bool repeat = false) {
@@ -7014,6 +11425,7 @@ static VkPipeline mesh_pipe(const char* vsPath, VkShaderModule fsm, VkRenderPass
     st[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fsm; st[1].pName = "main";
     st[1].pSpecializationInfo = spec;                  /* 25.10.2026: растр - с опциями (RasterSpec), dc_fx - s_repSpec */
+    st[0].pSpecializationInfo = dcvk_depth_spec();     /* 03.11.2026: K глубины (dc_mesh*.vert) */
     VkVertexInputBindingDescription vb; VkVertexInputAttributeDescription va[7];
     VkPipelineVertexInputStateCreateInfo vin; mesh_vin(vin, vb, va);
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -7270,6 +11682,7 @@ extern "C" void dcvk_mesh_drop(int mesh) {
 }
 /* экземпляр в кадр: inst — 9 vec4 (dc_mesh_common.glsl; порядок и первую кость ставит растр), bones — nb × 10 vec4;
  * occ — персонаж (отбрасывает тень). Draw встаёт в список кадра там, где его позвали (в обходе списка игры). */
+static void mesh_world_note(void);   /* 16.11.2026: a mesh is world geometry too (below, at s_worldDrawn) */
 extern "C" int dcvk_mesh_draw(int mesh, const float* inst, const float* bones, int nb, int occ) {
     if (s_meshState <= 0 || mesh < 0 || mesh >= (int)s_mesh.size() || nb < 1) return 0;
     if (s_mInstN >= MESH_INST_MAX || s_mBoneN + nb > MESH_BONE_MAX) return 0;
@@ -7293,6 +11706,7 @@ extern "C" int dcvk_mesh_draw(int mesh, const float* inst, const float* bones, i
     d.mesh = mesh; d.inst = s_mInstN; d.half = s_mHalf; d.mocc = occ ? 1 : 0;
     s_draws.push_back(d);
     s_mInstN++;
+    mesh_world_note();
     return 1;
 }
 void mesh_frame_reset(void) {
@@ -7358,7 +11772,12 @@ extern "C" void dcvk_prepare_all(void) {
     if (want > 1 && s_pcache && s_msPrewarm.load() == 0) {      /* первый кадр с MSAA возьмёт набор из кэша (msaaEnsure) */
         s_msPrewarm = 1;
         const int feat = raster_feat_goal();
-        mt = std::thread([want, ss, feat] { msaaPrewarm(want, ss, feat); });
+        try { if (dc_thread_test_fail()) throw 1;
+              mt = std::thread([want, ss, feat] { dcpr_thread_name(L"dc_shader_prewarm"); msaaPrewarm(want, ss, feat); }); }
+        catch (...) {                                /* 15.11.2026 (E5): нет потока - набор MSAA здесь же, по очереди */
+            dc_thread_fail("the MSAA shader set at the start");
+            msaaPrewarm(want, ss, feat);
+        }
     }
     const int fxok = fxObjects();
     if (mt.joinable()) mt.join();
@@ -7414,6 +11833,10 @@ extern "C" int  dc_sqdbg_left(void);     /* сколько строк лога �
  * Считаем такие спрайты за кадр; счёт прошлого кадра и есть признак. */
 static int s_fontOverWorld = 0, s_fontOverWorldPrev = 0;
 extern "C" int dc_text_over_world(void) { return s_fontOverWorldPrev > 0; }
+/* 28.11.2026 (DC_PAUSE_CAM_EARLY, слот 72: «Ты паузишь... а игра замирает... Во время паузы все замирает»): шаг камеры идёт на
+ * смене кадра игры, ещё до того, как растр перенёс счёт надписи в «прошлый» - и надпись PAUSE в только что собранном кадре
+ * игры уже посчитана. Камере - этот счёт тоже (см. dc_game_paused_now в main.cpp). */
+extern "C" int dc_text_over_world_now(void) { return s_fontOverWorld > 0 || s_fontOverWorldPrev > 0; }
 /* ⭐ КОПИЯ КАДРА ИЗ VRAM = ПРИЗНАК ПАУЗЫ (12.09.2026, игрок: «в ингейм UI текст
  * не сжался, а картинки сжались — вразнобой»). Правило 09.09 «текст поверх
  * мира не сжимать» ловило ВЕСЬ текст игры в мире — подписи предметов, окна
@@ -7444,11 +11867,36 @@ static int dc_pause_even_on(void) {
 /* 27.09 вечер: буквы кадра сжаты к центральному 4:3 или нет — мышь окна выбора (main.cpp) считает, где варианты на экране */
 static int s_fontSqN = 0, s_fontFlatN = 0, s_fontSqPrev = -1;
 extern "C" int dcvk_font_squeezed_last(void) { return s_fontSqPrev; }   /* 1 — сжаты, 0 — нет, -1 — букв не было */
+/* 27.11.2026 (DC_PICKUP_LAST_SHOWN, main.cpp): букв игры в последнем кадре и в кадре до него - кадр мира без текста идёт под окно
+ * предмета (записка, реплика сцены рисуются буквами, а байт окна текста у них то 0, то держится 2 всю сцену без текста) */
+static volatile int s_fontLastN = 0, s_fontLastN2 = 0;
+extern "C" int dcvk_font_recent(void) { return s_fontLastN + s_fontLastN2; }
 
 /* Был ли в этом кадре хоть один примитив с глубиной, то есть нарисован ли уже
  * мир. Нужен пелене затемнения: та её половина, что идёт ДО мира, всё равно
  * будет закрашена, а поверх мира ложится только вторая. */
 static int s_worldDrawn = 0;
+static int s_gameWorldDrawn = 0;   /* 04.11: то же, но только у игры (не наша комната): main.cpp, смена оружия быстрым слотом */
+/* 16.11.2026 (the player, Game_USA with the mods Aya and House: "just a black screen in this room; when I walk, the room is
+ * there, but it doubles, triples, flickers all the time, at random places"). A mesh from mods on the video card
+ * (dcvk_mesh_draw) is geometry with depth like the triangles of the CPU path (DC_MESH_GPU=0), but only those marked the
+ * frame as one with the world. In ST10C with the House room and the Aya model everything with depth is such a mesh, so each
+ * frame was "a frame without the world" (main.cpp, DC_NOWORLD_HOLD): held with its stream kept, and the next shown frame
+ * drew several frames at once - the game's clears of the later ones over the world (black), on the move the meshes of
+ * several frames (doubled). Now a mesh marks the frame as the CPU path does: the world, and the game's world when it is not
+ * our room's. DC_MESH_WORLD=0 - as before */
+static void mesh_world_note(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = ::getenv("DC_MESH_WORLD");
+        on = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "mods: a mesh on the video card marks its frame as one with the world, as the CPU path does (DC_MESH_WORLD=0 - %s)%c",
+                     on ? "it does not, as before" : "off now", 10);
+    }
+    if (!on) return;
+    s_worldDrawn = 1;
+    if (!g_dcvk_room_pass) s_gameWorldDrawn = 1;
+}
 
 extern "C" void dc_actor_in_flip(void);   /* gpu_sw_renderer.c: счётчик пришедших примитивов персонажа */
 
@@ -7468,14 +11916,23 @@ extern "C" void dcvk_frame_reset(void) {
     s_frameCopy = 0;
     s_pauseDim = 0;
     s_worldDrawn = 0;
+    s_gameWorldDrawn = 0;
     s_nverts = 0;
+    pt_rfx_reset();                                   /* 24.11.2026: и хвост отражения (pt_renderer.c rfx_add) */
     s_awDrawn = 0;                                    /* 29.10.2026 (разбор 1): слоты актёров в потоке кадра */
+    s_hbHave = 0; s_hbDone = 0; s_hbRegDone = 0;      /* 06.12.2026: шкалы здоровья - тела этого кадра */
     s_occCpu.clear();                                 /* 09.10: заслонившие кадра (рамка на картах теней) */
+    s_bfTris.clear(); s_bfRoom.clear();               /* 01.12.2026 ночь: кровь игры и пол комнаты кадра (DC_BLOOD_ON_FLOOR) */
     s_draws.clear();
     s_semiLate.clear();
     s_sqzCands.clear();
     s_m43Cands.clear(); s_monTiles.clear();   /* 21.09 ночь: загадка на мониторе (M43Cand) */
+    if (dc_scap_log() && (s_scapStream || s_scapMissN))   /* 29.11.2026: отладка слота 79 - сводка кадра по ячейкам */
+        std::fprintf(stderr, "scapframe: seq=%llu ws=%llu stream=%d scaps=%d rej=%d tris=%d miss=%d%c",
+                     (unsigned long long)s_prim_frame_seq, scap_ws_frame(), s_scapStream, (int)s_scaps.size(), s_scapRejN, s_scapTris, s_scapMissN, 10);
+    s_scapMissN = 0; s_scapRejN = 0;
     s_scaps.clear(); s_scapNow = 0; s_scapTris = 0;   /* 21.09 вечер: захваты сцены живут один кадр */
+    g_dc_scap_k = -1;                                 /* 05.11 вечер: слот копий - тоже */
     s_scapStream = 0;                                 /* 01.10 вечер: номер ячейки в потоке (DC_SCENE_CAPTURE_SMOOTHT) */
     s_prim_frame_seq++;                               /* 30.09: номер кадра растра */
     s_streamMinY = 1e9f; s_streamMaxY = -1e9f;
@@ -7523,6 +11980,20 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest);
 
 #define NC_NEAR 2.0f     /* view units; our raster has no divider to saturate */
 
+/* ⭐ 01.12.2026 (слот 87, ST506, игрок: «Надо, чтобы все было как в студии со статикой, чтобы этих смещенных полигонов, случайно
+ * смещенных, не было»). Метка pt_renderer.c (rl_emit_poly, bk_twz_of, DC_ROOM_BAKE_TWIN_DEPTH): полигон комнаты, который в
+ * запекании студии проиграл двойнику (twin_lose), несёт в цвет-альфе вершины -1 - прежнее значение (0, блеск 16..17, строка
+ * куска туннеля). Студия (S45) рисует его на месте и отодвигает только глубину теста (clip z x 1.002). Растр - так же: номер
+ * порядка (painter tiebreak, dc_raster.vert zc *= 1 + a * 2e-7) опускается так, что глубина теста в DC_ROOM_DUP_PUSH (1.002) раз
+ * дальше, а w, место на экране и точка для света и теней остаются. Тёмную полосу у краёв панели (и с отступом через w, и с этим)
+ * давало затенение углов: оно видело ступеньку глубины 0,2 % - снимает её метка SSAO (twz_ao_on выше, DC_TWZ_AO). twz_dec7 -
+ * прежнее значение для блеска и строк кусков; метка есть только у треугольников прохода комнаты. */
+static inline float twz_dec7(float a) { return (g_dcvk_room_pass && a < -0.5f) ? -1.0f - a : a; }
+static float twz_seq(float seq) {
+    const float k = twz_k();
+    return ((1.0f + seq * 2e-7f) / k - 1.0f) / 2e-7f;
+}
+
 struct NCv { float x, y, z, u, vv, r, g, b; uint32_t tag; };   /* x,y = VIEW space; z = depth; 26.10: метка куска */
 
 /* 26.10.2026: метки кусков следующего треугольника (gpu_sw_renderer.c - вокруг dcvk_push_tri; пишет dcvk_push_tri_raw) */
@@ -7559,6 +12030,7 @@ static void nc_mix(NCv& o, const NCv& a, const NCv& b, float t) {
  * touched either. DC_UI_SQUEEZE=0 turns it off (interface stretched, as
  * before 2026-09-01). */
 extern "C" int g_dcvk_ui2d;
+extern "C" int g_dc_qsbar_now;            /* 04.11: dc_quickslots.c - рисуется полоса быстрых слотов */
 extern "C" int g_dcvk_gte_line;             /* 01.10 (k): линия между точками GTE (gpu_sw_renderer.c dcvk_mirror_line) */
 extern "C" uint8_t* memory_get_ram_ptr(void);
 extern int g_dc_aiming;                     /* 20.09: main.cpp (C++ linkage), aim held (mouse / trigger) */
@@ -7682,7 +12154,9 @@ static int dc_ui_squeeze_tri(const float* v, float* out, int* would = nullptr) {
         if (x < x0) x0 = x; if (x > x1) x1 = x;
         if (y < y0) y0 = y; if (y > y1) y1 = y;
     }
-    if (x1 <= dx0 || x0 >= dx0 + dw) return 0;                     /* off the display column */
+    /* off the display column. 04.11: the quick slot bar (dc_quickslots.c) stands right of the column on purpose - after
+     * the squeeze it lands at the right edge of the wide screen */
+    if (!g_dc_qsbar_now && (x1 <= dx0 || x0 >= dx0 + dw)) return 0;
     int flat = dc_flat_screen_hint();
     /* плоский кадр показывается 4:3 целиком выводом — здесь ничего не сжимать.
      * 21.09: с would — досчитать правила неплоского кадра: догадка «плоский» берётся по ПРОШЛОМУ кадру и на первом
@@ -7749,27 +12223,35 @@ static float dc_scap_k(void) {           /* множитель X ячейки: �
     if (sq < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_SQ"); sq = (e && *e == '0') ? 0 : 1; }
     return sq ? dc_ws_sq() : 1.0f;   /* 10.10: любая форма картинки */
 }
+extern "C" int g_dc_ot_slot;                 /* dma.c: слот таблицы порядка игры под текущей командой */
+extern "C" void dc_ot_note_copy(void);       /* dma.c: дев-журнал DC_OTSLOT_LOG */
 /* Зовёт зеркало софт-растра на каждой копии VRAM->VRAM (sw_copy_rect): src/dst в координатах VRAM, a* — область рисования */
 extern "C" void dcvk_scene_capture(int sx, int sy, int dx, int dy, int w, int h, int ax1, int ay1, int ax2, int ay2) {
     if (!dcvk_enabled() || !dc_scap_on()) return;
     if (w < 8 || h < 8 || w > 128 || h > 128 || s_scaps.size() >= 120) return;   /* 01.10 вечер: 64 -> 120 (у гладкой ячейки две записи) */
+    dc_ot_note_copy();
     const int sid = s_scapStream++;                   /* 01.10 вечер: номер ячейки — и у отвергнутых (ниже края кадра) */
+    auto rej = [&](const char* why) {                 /* 29.11.2026: отладка слота 79 (DC_SCENE_CAPTURE_LOG=1) */
+        s_scapRejN++;
+        if (dc_scap_log()) std::fprintf(stderr, "scaprej: seq=%llu sid=%d %s src %d,%d dst %d,%d %dx%d area %d,%d-%d,%d%c",
+                                        (unsigned long long)s_prim_frame_seq, sid, why, sx, sy, dx, dy, w, h, ax1, ay1, ax2, ay2, 10); };
     /* ⭐ 30.09 (игрок, слот 6, «третья энергия» в коридоре ST60B: «снизу выплывают необработанные чёрные квады»). Кольцо GP0:
      * игра берёт куски 64x64 и у самого края кадра — (150,504), (90,500)… при низе буфера 495: кусок наполовину за буфером.
      * Такой захват отвергался целиком, и 4 квада его ячейки рисовались из видеопамяти 1x (там комнаты нет) — чёрный квадрат,
      * который «выплывает» снизу вместе с движением ячеек. Теперь достаточно, чтобы кусок ЗАДЕВАЛ буфер рисования: ячейка
      * рисуется из нашего кадра, часть за краем кадра всё равно за экраном. DC_SCENE_CAPTURE_EDGE=0 — как было (целиком внутри). */
     { static int edge = -1; if (edge < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_EDGE"); edge = (e && *e == '0') ? 0 : 1; }
-      if (edge) { if (sx + w - 1 < ax1 || sy + h - 1 < ay1 || sx > ax2 || sy > ay2) return; }
-      else if (sx < ax1 || sy < ay1 || sx + w - 1 > ax2 || sy + h - 1 > ay2) return; }      /* источник — не буфер рисования */
+      if (edge) { if (sx + w - 1 < ax1 || sy + h - 1 < ay1 || sx > ax2 || sy > ay2) { rej("source off the draw area"); return; } }
+      else if (sx < ax1 || sy < ay1 || sx + w - 1 > ax2 || sy + h - 1 > ay2) { rej("source not inside the draw area"); return; } }      /* источник — не буфер рисования */
     auto hits = [&](int rx, int ry, int rw, int rh) {
         return dx < rx + rw && dx + w > rx && dy < ry + rh && dy + h > ry; };
-    if (hits(ax1, ay1, ax2 - ax1 + 1, ay2 - ay1 + 1)) return;                          /* цель — в самом буфере рисования */
+    if (hits(ax1, ay1, ax2 - ax1 + 1, ay2 - ay1 + 1)) { rej("target in the draw area"); return; }   /* цель — в самом буфере рисования */
     GpuDisplayInfo di; gpu_get_display_info(&di);
-    if (hits(di.display_x, di.display_y, (int)di.width, (int)di.height)) return;       /* ...или на экране */
+    if (hits(di.display_x, di.display_y, (int)di.width, (int)di.height)) { rej("target on the display"); return; }   /* ...или на экране */
     { Scap ns{}; ns.sx = sx; ns.sy = sy; ns.dx = dx; ns.dy = dy; ns.w = w; ns.h = h;
-      ns.fx = (float)sx; ns.fy = (float)sy; ns.ax = ax1; ns.ay = ay1; ns.sid = sid;
-      s_scaps.push_back(ns); }
+      ns.fx = (float)sx; ns.fy = (float)sy; ns.ax = ax1; ns.ay = ay1; ns.sid = sid; ns.ot = g_dc_ot_slot;
+      s_scaps.push_back(ns);
+      if (ns.ot >= 0 && (g_dc_scap_k < 0 || ns.ot < g_dc_scap_k)) g_dc_scap_k = ns.ot; }
     s_scapSeenSeq = s_prim_frame_seq;                 /* 30.09: эффект идёт */
     { static int said = 0;
       if (said < 6) { said++;
@@ -7806,25 +12288,70 @@ static int dc_scap_uitop(void) {
     if (on < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_UITOP"); on = (e && *e == '0') ? 0 : 1; }
     return on;
 }
+/* ⭐ 05.11.2026 (игрок, слот 8, коридор ST60B, комната 84, конец первого шота сцены: «Регина утапливается в стену»; потом сам:
+ * «это шейдер третьей энергии... или отрисовка идёт поверх этого шейдера»). Волосы Регины у столба гнуло искажение: с 01.10 все
+ * ячейки шли одним слоем ПОВЕРХ всего кадра. Замер кольца GP0 этого кадра (probe_s8i.py, an_s8i.py): у игры 12 копий и их
+ * квады стоят в потоке ДО персонажей (в режиме консоли - после дальней части комнаты, перед ближней и перед Региной), то есть
+ * у консоли Регина и Рик ложатся поверх искажения целыми. Слой «всё наверх» из 01.10 был ошибкой порядка: дрыжки тогда давала
+ * смесь слоёв в соседних кадрах, а не место ячеек. Теперь ячейка встаёт туда, где её поставила игра: до первого полигона мира -
+ * после нашей комнаты и до персонажей (искажает комнату), среди мира - на своём месте в потоке; поверх всего - только если
+ * игра шлёт её после мира. Один слой в каждом кадре, дрыжек нет. Наша комната целиком рисуется до ячеек (ближняя часть
+ * у консоли поверх них - осталось как было). DC_SCENE_CAPTURE_ORDER=0 - как было (слой поверх всего). */
+static int dc_scap_order(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_ORDER"); on = (e && *e == '0') ? 0 : 1;
+                  std::fprintf(stderr, "raster: scene-capture cells %s%c", on ? "at their place in the game's stream (under the characters drawn after them)" : "on top of the whole frame (DC_SCENE_CAPTURE_ORDER=0)", 10); }
+    return on;
+}
 static int dc_scap_smootht_n(void) {
     static int n = -1;
     if (n < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_SMOOTHT_N"); n = e ? atoi(e) : 4; if (n < 1) n = 1; if (n > 8) n = 8; }
     return n;
 }
+/* ⭐ 29.11.2026 (игрок, слот 79, ST609 -> ST60B, сцена с третьей энергией: «когда на ее фоне персонажа или вообще какой-то
+ * либо объект, она типа лагает... мигает... Медалька в каком-то типа 1 FPS. И особенно после медальки сразу же шот за... Риком.
+ * Она прям дергается, эти текстурки, эти полигоны, этот шейдер. Он должен быть плавным»; и так же «в эндгейме»). Сглаживание
+ * 01.10 делалось под 60 Гц: у ячейки два квада - «кадр A» (середина прошлого и текущего сглаженного) и «кадр B» (текущее). На
+ * частоте игрока между тактами игры идут кадры потока показа (DC_HZ, DC_PRESENT_THREAD) - все они рисовали квад B, то есть
+ * ячейка за такт принимала только два состояния: кадр такта - середину, все кадры между тактами - текущее. Замер кольцом
+ * (слот 79, шот с медалькой): искажение меняется только на кадре такта и на первом кадре между тактами (разница ~1.8-2.0),
+ * дальше стоит (~0.08) - ступеньки ~30 Гц с неровным ритмом 5 + 28 мс, а мир и медалька идут на каждом показе. Теперь ячейка
+ * идёт по доле пути, как всё в кадре: квад A (кадр такта) стоит в начале пути - прошлое сглаженное состояние, оно же конец пути
+ * прошлого такта; кадры между тактами двигают квад B от него к текущему на свою долю (alpha warp_render_impl): вершины квада B
+ * в копии вершин кадра A (s_wsVb) переписываются до прохода (место и сдвиг центра), кусок под ячейкой и push-константы - по
+ * тому же месту. Нужна копия вершин кадра для потока показа (s_wsnap.vcopy); без неё - как было. Общее правило для всех ячеек
+ * захвата сцены. DC_SCENE_CAPTURE_ALPHA=0 - как было (кадр A - середина, кадры между тактами - текущее). */
+static int dc_scap_alpha(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_ALPHA"); on = (e && *e == '0') ? 0 : 1;
+                  std::fprintf(stderr, "raster: scene-capture cells %s%c", on ? "follow the present fraction between the game's ticks (the tick frame starts the path)"
+                                                                               : "take two states per tick (DC_SCENE_CAPTURE_ALPHA=0)", 10); }
+    return on;
+}
+static int scap_alpha_now(void);           /* 29.11.2026: правило выше и копия вершин кадра для потока показа есть (ниже s_wsCopyState) */
+static int dc_scap_log(void);              /* 29.11.2026: ниже; scap_track пишет обрывы следа */
 struct ScapTrack { uint64_t seq = 0; int w = 0, h = 0;
                    int nr = 0; float raw[8][4] = {};   /* последние места/сдвиги как пришли (x, y кадра, Dx, Dy) */
                    int nm = 0; float ma[8][4] = {};    /* ...их скользящие средние */
-                   int hasP = 0; float Sp[4] = {}; };  /* сглаженное состояние прошлого кадра игры */
+                   int hasP = 0; float Sp[4] = {};     /* сглаженное состояние прошлого кадра игры */
+                   int hasPP = 0; float Spp[4] = {}; };   /* 29.11.2026: Sp до его замены в этом кадре (второй вызов в том же кадре) */
 static ScapTrack s_scapTrk[64];
-/* v: x, y в координатах кадра, Dx, Dy. Выход A (кадр A: середина прошлого и текущего) и B (кадр B: текущее). */
-static void scap_track(int sid, int w, int h, const float v[4], float A[4], float B[4]) {
+/* v: x, y в координатах кадра, Dx, Dy. Выход A (кадр A: середина прошлого и текущего) и B (кадр B: текущее).
+ * 29.11.2026: P - начало пути этого такта (сглаженное состояние прошлого кадра игры; без прошлого - текущее), dc_scap_alpha */
+static void scap_track(int sid, int w, int h, const float v[4], float A[4], float B[4], float* P = nullptr) {
     for (int i = 0; i < 4; i++) A[i] = B[i] = v[i];
+    if (P) for (int i = 0; i < 4; i++) P[i] = v[i];
     if (sid < 0 || sid >= 64) return;
     ScapTrack& t = s_scapTrk[sid];
     const int N = dc_scap_smootht_n();
     const int same = (t.seq == s_prim_frame_seq);
     int cont = t.seq && s_prim_frame_seq >= t.seq && s_prim_frame_seq - t.seq <= 4 && t.w == w && t.h == h && t.nr > 0 &&
                fabsf(v[0] - t.raw[t.nr - 1][0]) <= 8.f && fabsf(v[1] - t.raw[t.nr - 1][1]) <= 8.f;
+    if (!cont && t.seq && dc_scap_log())     /* 29.11.2026: отладка слота 79 - где след ячейки рвётся (DC_SCENE_CAPTURE_LOG=1) */
+        std::fprintf(stderr, "scaptrk: seq=%llu sid=%d break: gap %lld, size %dx%d -> %dx%d, place %.1f,%.1f -> %.1f,%.1f D %.1f,%.1f -> %.1f,%.1f%c",
+                     (unsigned long long)s_prim_frame_seq, sid, (long long)(s_prim_frame_seq - t.seq), t.w, t.h, w, h,
+                     t.nr > 0 ? t.raw[t.nr - 1][0] : -1.f, t.nr > 0 ? t.raw[t.nr - 1][1] : -1.f, v[0], v[1],
+                     t.nr > 0 ? t.raw[t.nr - 1][2] : 0.f, t.nr > 0 ? t.raw[t.nr - 1][3] : 0.f, v[2], v[3], 10);
     if (!cont) { t.nr = 0; t.nm = 0; t.hasP = 0; }
     t.seq = s_prim_frame_seq; t.w = w; t.h = h;
     auto push = [&](float (*ring)[4], int& n, const float* x) {
@@ -7841,8 +12368,13 @@ static void scap_track(int sid, int w, int h, const float v[4], float A[4], floa
     float S[4] = { 0, 0, 0, 0 };
     for (int k = 0; k < t.nm; k++) for (int i = 0; i < 4; i++) S[i] += t.ma[k][i];
     for (int i = 0; i < 4; i++) S[i] /= (float)t.nm;
+    float Pv[4];                                                   /* 29.11.2026: начало пути (до замены Sp) */
+    if (!(cont && same)) { for (int i = 0; i < 4; i++) Pv[i] = t.hasP ? t.Sp[i] : S[i];
+                           t.hasPP = t.hasP; memcpy(t.Spp, t.Sp, sizeof t.Spp); }
+    else for (int i = 0; i < 4; i++) Pv[i] = t.hasPP ? t.Spp[i] : S[i];
     for (int i = 0; i < 4; i++) { B[i] = S[i]; A[i] = t.hasP ? 0.5f * (t.Sp[i] + S[i]) : S[i]; }
     if (!(cont && same)) { for (int i = 0; i < 4; i++) t.Sp[i] = S[i]; t.hasP = 1; }
+    if (P) for (int i = 0; i < 4; i++) P[i] = Pv[i];
 }
 /* push-константы 32..64 для ячейки захвата: prevRect подобран так, что q шейдера = место текселя в кадре (0..1) */
 /* DC_SCENE_CAPTURE_LOG=1 — строка на каждую нарисованную ячейку (отладка «дрыжек»): кадр A/B, номер, sid, место, сдвиг */
@@ -7859,8 +12391,8 @@ static int dc_scap_dbg(void) {             /* DC_SCENE_CAPTURE_DBG=1: кадр �
 static unsigned long long s_scapLogN = 0;
 static void scap_log(char ab, const Scap& c) {
     if (!dc_scap_log()) return;
-    std::fprintf(stderr, "scaplog: %c n=%llu sid=%d ab=%d raw=%d,%d f=%.2f,%.2f D=%.2f,%.2f rawD=%.0f,%.0f%c",
-                 ab, s_scapLogN, c.sid, c.ab, c.sx - c.ax, c.sy - c.ay, c.fx - (float)c.ax, c.fy - (float)c.ay, c.uDx, c.uDy, c.Dx, c.Dy, 10);
+    std::fprintf(stderr, "scaplog: %c n=%llu seq=%llu sid=%d ab=%d raw=%d,%d f=%.2f,%.2f D=%.2f,%.2f rawD=%.0f,%.0f%c",
+                 ab, s_scapLogN, (unsigned long long)s_prim_frame_seq, c.sid, c.ab, c.sx - c.ax, c.sy - c.ay, c.fx - (float)c.ax, c.fy - (float)c.ay, c.uDx, c.uDy, c.Dx, c.Dy, 10);
 }
 static void scap_pcp(const Scap& c, int w, int h, int dispX, int dispY, int dispW, int dispH, float* o) {
     const float k = dc_scap_k();
@@ -7945,7 +12477,116 @@ static void scap_switch(const Scap& c, const VkRenderPassBeginInfo& rbi0, int w,
     vkCmdBeginRenderPass(s_cmd, &r2, VK_SUBPASS_CONTENTS_INLINE);
 }
 
+/* ⭐ 12.11.2026 вечер (панель Modern Options): наше меню открыто из родного OPTION и игра под ним идёт (main.cpp
+ * dc_menu_live_now) - буквы OPTION (шрифт игры: страница 768,0, 4 бита) не рисуются, в окошке справа сверху - чистый мир.
+ * Флаг ставит main.cpp раз на развёртку; DC_MENU_LIVE=0 - его нет, как было. */
+extern "C" int g_dcvk_menu_live = 0;
+/* 19.11.2026: замер для страницы цвета крови (WORK_2026-11-19_ROUND\bloodtool; игрок, слот 0: «выведи мне картинку декаля
+ * ... и рядом цветовой круг»): DC_BLOOD_FORCE=hide - проход крови не рисует ничего (пол под кровью), DC_BLOOD_FORCE=r,g,b - каждый
+ * треугольник прохода крови одним цветом (бит 15 - цвет вершины), прозрачность та же. Без переменной - как было. d - три вершины
+ * треугольника в s_vmap; 1 - треугольник не рисовать. */
+static int blood_force(float* d) {
+    static int mode = -1; static float fc[3] = { 0.f, 0.f, 0.f };
+    if (mode < 0) {
+        mode = 0;
+        const char* e = getenv("DC_BLOOD_FORCE");
+        int r = 0, g = 0, b = 0;
+        if (e && !strcmp(e, "hide")) mode = 1;
+        else if (e && std::sscanf(e, "%d,%d,%d", &r, &g, &b) == 3) { mode = 2; fc[0] = (float)r; fc[1] = (float)g; fc[2] = (float)b; }
+        if (mode) std::fprintf(stderr, "blood force (test aid): %s%c", mode == 1 ? "the blood pass draws nothing"
+                                                                              : "every blood-pass triangle painted one colour", 10);
+    }
+    if (mode == 1) return 1;
+    if (mode == 2)
+        for (int i = 0; i < 3; i++) {
+            float* o = d + (size_t)i * VERT_FLOATS;
+            o[4] = fc[0]; o[5] = fc[1]; o[6] = fc[2];
+            if (!(((int)(o[11] + 0.5f)) & 32768)) o[11] += 32768.0f;
+        }
+    return 0;
+}
+/* ⭐ 19.11.2026 вечер (игрок, страница цвета крови: «Кровь: краска 49,0,0, свежая +130%»): ОДИН ТОН на всю кровь прохода крови -
+ * краска поверх пола по прозрачности (бит 15: цвет = цвет вершины = тон, прозрачность - та же, от яркости текселя). Свежая кровь
+ * (поток игры, не наш обход комнаты, общая страница эффектов x>=768 y>=256 - лужа под раненым раптором) - тон x(1 + свежая/100).
+ * Материал 6 - только с красной палитрой (та же проверка, что bloodPal шейдера; вода и слизь - как было) и только 4 бита.
+ * Засохшая кровь игры (50/50, не проход крови) не задета. DC_BLOOD_TONE=0 - как было (тон палитры x свет вершины, пятна
+ * ST114/ST204 - 69,0,0), DC_BLOOD_TONE=r,g,b - другой тон; DC_BLOOD_FRESH=N - процент свежей (130). d - три вершины в s_vmap,
+ * v - вход dcvk_push_tri, decal - бит 15 уже стоит (пятна ST114/ST204, кровь сцен dc_blood_decal_gp0). */
+/* палитра 4 бит треугольника v: 0 - не 4 бита или не красная, 1 - красная (светлейший цвет красный, зелёный и синий меньше 0.6
+ * красного: та же проверка, что bloodPal шейдера), 2 - красная, но в ней два и больше чисто серых цвета - краска, не кровь.
+ * ⭐ 21.11.2026 (игрок, ST107: «знак «Покрась» нормально. То есть верни ему нормально цвет и маску... Это не кровь, это значок,
+ * это знак»). Знак на полу ST107 (группа 110804, 16 квадов, страница 0x017, палитра 848,508; тот же знак - ST206 10CD64) -
+ * «средний» 4-битный квад комнаты с красной палитрой, и правило 20.11 (DC_BLOOD_SEMI_RED) красило его кровью 49,0,0 с
+ * прозрачностью от яркости. Его палитра: 24,8,0 56,0,0 96,8,0 144,8,0 и три чисто серых - 40, 72, 104. Обзор всех файлов
+ * комнат (scratchpad body_rt\semi_red_disc.py): «средних» 4-битных наборов с красной палитрой - 40; у луж и брызг крови (ST102,
+ * ST103, ST108, ST10D, ST10E, ST113, ST114, ST308, ST400, ST605 пол, ST609, ST60F ...) серых нет или один тёмный (ST307/ST707
+ * 24, ST30C 8, ST604/ST904 24); два и больше - только у красок: знак ST107/ST206 (3), красно-серое ST503/ST507/ST511/ST807 (9),
+ * красное под потолком ST605/ST615/ST905 на высоте 5 м (9). Общее правило: такая палитра - не кровь, полигон рисуется так, как
+ * его рисует игра (никакой тон, никакая прозрачность от яркости). DC_BLOOD_GREY_SIGN=0 - как было (кровь). */
+static int blood_pal_kind(const float* v) {
+    static int gs = -1;
+    if (gs < 0) { const char* e = getenv("DC_BLOOD_GREY_SIGN"); gs = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+        std::fprintf(stderr, "blood: a red palette with two or more pure greys is paint (a sign), not blood - %s (DC_BLOOD_GREY_SIGN=0 - "
+                             "blood, as before)%c", gs ? "on" : "off", 10); }
+    const int tp = (int)(v[8] + 0.5f);
+    if (((tp >> 7) & 3) != 0) return 0;
+    const unsigned short* vr = sw_vram_base();
+    if (!vr) return 0;
+    const int cx = (int)(v[9] + 0.5f) & 0x3FF, cy = (int)(v[10] + 0.5f) & 0x1FF;
+    float pm = 0.f, pr = 0.f, pg = 0.f, pb = 0.f;
+    int ngrey = 0;
+    for (int i = 0; i < 16; i++) {
+        const unsigned c = vr[(size_t)cy * 1024 + (size_t)((cx + i) & 0x3FF)];
+        if (!c) continue;
+        const unsigned r5 = c & 31u, g5 = (c >> 5) & 31u, b5 = (c >> 10) & 31u;
+        if (r5 && r5 == g5 && g5 == b5) ngrey++;                  /* чисто серый, не чёрный */
+        const float r8 = (float)(r5 << 3), g8 = (float)(g5 << 3), b8 = (float)(b5 << 3);
+        const float m = r8 > g8 ? (r8 > b8 ? r8 : b8) : (g8 > b8 ? g8 : b8);
+        if (m > pm) { pm = m; pr = r8; pg = g8; pb = b8; }
+    }
+    if (!(pm >= 8.f && pr >= pm - 0.5f && (pg + pb) * 0.5f < 0.6f * pr)) return 0;
+    if (ngrey >= 2 && gs) {
+        static long ns = 0;
+        if (++ns <= 4) std::fprintf(stderr, "blood: a red palette with %d pure greys - paint, not blood: tp %04X clut %d,%d%c", ngrey, tp & 0xFFFF,
+                                    cx, cy, 10);
+        return 2;
+    }
+    return 1;
+}
+static int blood_pal_red(const float* v) { return blood_pal_kind(v) == 1; }
+static void blood_tone(float* d, const float* v, int decal) {
+    static int on = -1; static float tc[3] = { 49.f, 0.f, 0.f }; static float kf = 2.3f;
+    if (on < 0) {
+        on = 1;
+        const char* e = getenv("DC_BLOOD_TONE");
+        int r = 0, g = 0, b = 0;
+        if (e && e[0] == '0' && !e[1]) on = 0;
+        else if (e && std::sscanf(e, "%d,%d,%d", &r, &g, &b) == 3) { tc[0] = (float)r; tc[1] = (float)g; tc[2] = (float)b; }
+        const char* f = getenv("DC_BLOOD_FRESH");
+        if (f && *f) kf = 1.f + (float)atof(f) / 100.f;
+        if (on) std::fprintf(stderr, "blood tone: all blood of the blood pass painted %.0f,%.0f,%.0f, fresh (game stream, effect page) x%.2f"
+                                     " (DC_BLOOD_TONE=0 - as before)%c", tc[0], tc[1], tc[2], kf, 10);
+        else std::fprintf(stderr, "blood tone: off (DC_BLOOD_TONE=0) - the palette tone x the vertex light, as before%c", 10);
+    }
+    if (!on) return;
+    const int tp = (int)(v[8] + 0.5f);
+    if (!decal && !blood_pal_red(v)) return;                 /* не 4 бита или палитра не красная - как было */
+    const int fresh = !decal && !g_dcvk_room_pass && (tp & 0xF) >= 12 && ((tp >> 4) & 1);
+    const float k = fresh ? kf : 1.f;
+    if (fresh) { static long nf = 0;
+        if (++nf == 1) std::fprintf(stderr, "blood tone: the first fresh blood - tp %04X clut %d,%d -> %.0f,%.0f,%.0f%c", tp & 0xFFFF,
+                                    (int)(v[9] + 0.5f) & 0x3FF, (int)(v[10] + 0.5f) & 0x3FF, tc[0] * k, tc[1] * k, tc[2] * k, 10); }
+    for (int i = 0; i < 3; i++) {
+        float* o = d + (size_t)i * VERT_FLOATS;
+        for (int c = 0; c < 3; c++) { const float t = tc[c] * k; o[4 + c] = t > 255.f ? 255.f : t; }
+        if (!(((int)(o[11] + 0.5f)) & 32768)) o[11] += 32768.0f;
+    }
+}
 extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
+    if (g_dcvk_menu_live) {
+        const int tpf = (int)(v[8] + 0.5f), flf = (int)(v[11] + 0.5f);
+        if ((flf & 1) && (tpf & 0xF) == 12 && ((tpf >> 4) & 1) == 0 && ((tpf >> 7) & 3) == 0) return;
+    }
     /* 10.10: копия кадра паузы (полупрозрачный квад 15 bpp из видеопамяти на полэкрана и больше) в мире - не рисуется, вместо
      * неё ровная плита (s_pauseDim, dcvk_render). Приходит и с глубиной (PGXP), поэтому - до разбора по ztest. */
     if (semi_mode >= 0 && dc_pause_even_on()) {
@@ -8055,14 +12696,36 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
                 if (c.mode == 0) {
                     c.mode = 2; c.bx = (int)bx; c.by = (int)by;
                     if (dc_scap_smooth() && (c.w % 4) == 0 && (c.h % 4) == 0) {
+                        /* ⭐ 29.11.2026 (игрок, слот 79, коридор ST60B: «Шейдер все еще не исправен, он все еще глючный, и в нем есть
+                         * дрожание, мигание, сбрасывание его»). Повтор его забега (DC_SCENE_CAPTURE_LOG=1, строки scapirr): угол ячейки
+                         * иногда попадает экранной точкой ровно на вершину мира этого кадра, и зеркало PGXP (поиск по значению точки)
+                         * отдаёт ему место и глубину той вершины - до полутора точек в сторону. Глубину правило выше уже снимает (ztest:
+                         * ячейка всегда 2D), а место оставалось: угол «не на месте», ячейка не узнавалась гладкой и на один такт рисовалась
+                         * квадами игры без сглаживания (место и сдвиг как пришли) - блок 64x64 прыгал и на следующем такте возвращался.
+                         * Теперь у треугольника ячейки с ложной глубиной углы проверяются с допуском 2 точки, а сдвиг центра берётся целым,
+                         * как у самой игры (вершины ячейки игра считает в целых точках). DC_SCENE_CAPTURE_FALSEPOS=0 - как было. */
+                        static int fpos = -1;
+                        if (fpos < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_FALSEPOS"); fpos = (e && *e == '0') ? 0 : 1; }
+                        const int pgx = fpos && ztest;
+                        const float tol = pgx ? 2.f : 1.f;
                         int ci = -1, regular = 1;
                         for (int i = 0; i < 3; i++) {
                             const float ur = bx + v[i * VERT_FLOATS + 2] - (float)c.dx, vr = by + v[i * VERT_FLOATS + 3] - (float)c.dy;
                             const float ex = v[i * VERT_FLOATS] - ((float)c.sx + ur + 0.5f), ey = v[i * VERT_FLOATS + 1] - ((float)c.sy + vr + 0.5f);
-                            if (fabsf(ur - (float)c.w * 0.5f) < 0.75f && fabsf(vr - (float)c.h * 0.5f) < 0.75f) { ci = i; c.Dx = ex; c.Dy = ey; }
-                            else if (fabsf(ex) > 1.f || fabsf(ey) > 1.f) regular = 0;
+                            if (fabsf(ur - (float)c.w * 0.5f) < 0.75f && fabsf(vr - (float)c.h * 0.5f) < 0.75f) {
+                                ci = i; c.Dx = pgx ? floorf(ex + 0.5f) : ex; c.Dy = pgx ? floorf(ey + 0.5f) : ey; }
+                            else if (fabsf(ex) > tol || fabsf(ey) > tol) regular = 0;
                         }
                         if (ci >= 0 && regular) c.mode = 1;
+                        else if (dc_scap_log()) {                /* 29.11.2026: отладка слота 79 - почему ячейка не гладкая */
+                            std::fprintf(stderr, "scapirr: seq=%llu sid=%d src %d,%d ci=%d regular=%d ztest=%d", (unsigned long long)s_prim_frame_seq, c.sid, c.sx, c.sy, ci, regular, ztest ? 1 : 0);
+                            for (int i = 0; i < 3; i++) {
+                                const float ur = bx + v[i * VERT_FLOATS + 2] - (float)c.dx, vr = by + v[i * VERT_FLOATS + 3] - (float)c.dy;
+                                std::fprintf(stderr, " | xy %.3f,%.3f uv %.1f,%.1f e %.3f,%.3f", v[i * VERT_FLOATS], v[i * VERT_FLOATS + 1], ur, vr,
+                                             v[i * VERT_FLOATS] - ((float)c.sx + ur + 0.5f), v[i * VERT_FLOATS + 1] - ((float)c.sy + vr + 0.5f));
+                            }
+                            std::fprintf(stderr, "%c", 10);
+                        }
                         { static int zr = -1;                    /* 01.10: DC_SCENE_CAPTURE_ZERO=1 — ячейка без сдвига (сверка: кадр как без ячеек) */
                           if (zr < 0) { const char* e = ::getenv("DC_SCENE_CAPTURE_ZERO"); zr = (e && *e == '1') ? 1 : 0; }
                           if (zr) { c.Dx = 0.f; c.Dy = 0.f; } }
@@ -8101,16 +12764,25 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
                         /* 01.10 вечер: сглаживание по времени (см. scap_track) — квад A и квад B; без него — как пришло */
                         if (dc_scap_smootht() && c.sid >= 0) {
                             const float v4[4] = { (float)(c.sx - c.ax), (float)(c.sy - c.ay), c.Dx, c.Dy };
-                            float A[4], B[4];
-                            scap_track(c.sid, cw, ch, v4, A, B);
+                            float A[4], B[4], P0[4];
+                            scap_track(c.sid, cw, ch, v4, A, B, P0);
+                            const int canB = s_scaps.size() < 128;
+                            /* 29.11.2026 (dc_scap_alpha): квад A - начало пути такта, квад B кадры между тактами ведут от него к текущему */
+                            const int alp = canB && scap_alpha_now();
+                            if (alp) for (int i = 0; i < 4; i++) A[i] = P0[i];
                             const int ia = (int)s_scaps.size();
                             c.ab = 1; c.fx = A[0] + (float)c.ax; c.fy = A[1] + (float)c.ay; c.uDx = A[2]; c.uDy = A[3];
                             Scap cb = c; cb.ab = 2; cb.fx = B[0] + (float)c.ax; cb.fy = B[1] + (float)c.ay; cb.uDx = B[2]; cb.uDy = B[3];
                             const float aFx = c.fx, aFy = c.fy;
+                            const int va0 = s_nverts;
                             emitCell(ia, aFx, aFy, A[2], A[3]);
-                            if (s_scaps.size() < 128) {
+                            s_scaps[(size_t)ia - 1].vq = (s_nverts - va0 == 6) ? va0 : -1;
+                            if (canB) {
+                                cb.vq = -1; cb.pa = alp ? ia : 0;
                                 s_scaps.push_back(cb);                   /* ⛔ ссылка c дальше недействительна */
+                                const int vb0 = s_nverts;
                                 emitCell((int)s_scaps.size(), cb.fx, cb.fy, B[2], B[3]);
+                                s_scaps.back().vq = (s_nverts - vb0 == 6) ? vb0 : -1;
                             } else s_scaps[(size_t)ia - 1].ab = 0;
                             return;
                         }
@@ -8145,6 +12817,13 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
           const int recent = (s_scapSeenSeq && s_prim_frame_seq - s_scapSeenSeq <= 120);
           static long nmiss = 0, nskip = 0; nmiss++;
           if (skip && cellcol && recent) nskip++;
+          s_scapMissN++;
+          if (dc_scap_log())                          /* 29.11.2026: отладка слота 79 - каждый треугольник ячейки без захвата */
+              std::fprintf(stderr, "scapmiss: seq=%llu ws=%llu stream=%d scaps=%d col=%d,%d,%d tp=%d xy=%.0f,%.0f %.0f,%.0f %.0f,%.0f uv=%.0f,%.0f %.0f,%.0f %.0f,%.0f %s%c",
+                           (unsigned long long)s_prim_frame_seq, scap_ws_frame(), s_scapStream, (int)s_scaps.size(), r8, g8, b8, tpm,
+                           v[0], v[1], v[VERT_FLOATS], v[VERT_FLOATS + 1], v[2 * VERT_FLOATS], v[2 * VERT_FLOATS + 1],
+                           v[2], v[3], v[VERT_FLOATS + 2], v[VERT_FLOATS + 3], v[2 * VERT_FLOATS + 2], v[2 * VERT_FLOATS + 3],
+                           (skip && cellcol && recent) ? "skipped" : "drawn", 10);
           if (nmiss <= 8 || (nmiss % 300) == 0)
               std::fprintf(stderr, "raster: scene-capture cell NOT recognized (#%ld, skipped %ld, captures this frame %d) - %s%c",
                            nmiss, nskip, (int)s_scaps.size(), (skip && cellcol && recent) ? "not drawn (DC_SCENE_CAPTURE_SKIPMISS)" : "drawn from VRAM 1x", 10);
@@ -8271,6 +12950,7 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
         return;
     }
     s_worldDrawn = 1;              /* дальше идёт геометрия с глубиной = мир */
+    if (!g_dcvk_room_pass) s_gameWorldDrawn = 1;
     /* 14.09 (игрок: «в брифинге модель доктора смещена»): плоский кадр с 3D
      * (страницы досье, dc_copyflat_now) показывается 4:3 целиком, а GTE под
      * DC_WIDESCREEN ужал проекцию по X на 3/4 вокруг центра — бюст уезжал к
@@ -8325,7 +13005,9 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
      * клином на полэкрана. Стены и пол клип по-прежнему достраивает (иначе дыры у края кадра), а декаль, луч,
      * ореол, стекло, у которых есть вершина за камерой, пропускаются целиком — консоль с родных ракурсов их
      * так не видела никогда. DC_SEMI_NEAR_DROP=0 — резать, как раньше. */
-    if (semi_mode >= 0) {
+    /* 02.12.2026 (слот 108): поднятая лужа крови игры (gpu.c dc_blood_pool_up) - точная геометрия мира на полу, как пол: режется
+     * по плоскости камеры, а не выбрасывается (иначе в ближнем ракурсе сцены, где её край позади камеры игры, она пропадала) */
+    if (semi_mode >= 0 && !g_dc_blood_pool_up) {
         static int snd = -1;
         if (snd < 0) { const char* e = ::getenv("DC_SEMI_NEAR_DROP"); snd = (e && *e == '0') ? 0 : 1; }
         if (snd) {
@@ -8371,8 +13053,10 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
     const uint32_t pin[3] = { s_pairTri[0], s_pairTri[1], s_pairTri[2] };   /* 26.10: метки - у каждого куска обрезки свои */
     /* 30.10.2026: строка куска туннеля (одна на треугольник, piece_warp_make) переживает обрезку - иначе обрезанные грани у
      * камеры стояли бы кадром A, а соседние ехали */
-    const float prow7 = (v[7] > 63.5f + (float)ACTW_ROWS && v[7] < 63.5f + (float)(ACTW_ROWS + PIECEW_ROWS) &&
-                         v[7 + VERT_FLOATS] == v[7] && v[7 + 2 * VERT_FLOATS] == v[7]) ? v[7] : 0.0f;
+    const float a7 = twz_dec7(v[7]);                       /* ⭐ 01.12: без метки twin_lose запекания; сама метка переживает обрезку */
+    const float prow7 = (a7 > 63.5f + (float)ACTW_ROWS && a7 < 63.5f + (float)(ACTW_ROWS + PIECEW_ROWS) &&
+                         twz_dec7(v[7 + VERT_FLOATS]) == a7 && twz_dec7(v[7 + 2 * VERT_FLOATS]) == a7) ? a7 : 0.0f;
+    const float o7 = (twz_dec7(v[7]) != v[7]) ? -1.0f - prow7 : prow7;
 
     /* per-primitive lanes (texture page, clut, flags) belong to the whole
      * triangle, so they come across untouched */
@@ -8385,7 +13069,7 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
             o[0] = ox + H * p.x / p.z * wsx;
             o[1] = oy + H * p.y / p.z;
             o[2] = p.u;  o[3] = p.vv;
-            o[4] = p.r;  o[5] = p.g;  o[6] = p.b;  o[7] = prow7;
+            o[4] = p.r;  o[5] = p.g;  o[6] = p.b;  o[7] = o7;
             o[8] = v[8]; o[9] = v[9]; o[10] = v[10]; o[11] = v[11];
             o[12] = p.z;
             s_pairTri[j] = p.tag;
@@ -8403,6 +13087,15 @@ extern "C" void dcvk_push_tri(const float* v, int semi_mode, int ztest) {
 // One triangle: v = 3 x [x,y,u,v,r,g,b,_,tpage,clutx,cluty,flags,w].
 // semi_mode -1 = opaque; ztest/zwrite mirror the CPU zt semantics.
 static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
+#ifndef DCME_RELEASE
+    if (g_rr_stat && g_dcvk_room_pass) {   /* 04.11.2026 (dev, DC_ROOM_REUSE_STAT): what the room walk pushes, bit for bit */
+        const uint32_t* w = (const uint32_t*)v; unsigned long long hv = g_rr_hash;
+        for (int i = 0; i < 3 * VERT_FLOATS; i++) hv = (hv ^ w[i]) * 1099511628211ull;
+        g_rr_hash = ((hv ^ (unsigned long long)(semi_mode + 2)) * 1099511628211ull) ^ (unsigned long long)ztest;
+        g_rr_tris++;
+        s_rr_cur.insert(s_rr_cur.end(), v, v + 3 * VERT_FLOATS);
+    }
+#endif
     /* ⏱ Честный счёт вершин персонажа, дошедших до потока: без гейта по Y,
      * который стоит у s_actorVerts (тот считает только видимую полосу кадра
      * и потому даёт мнимую «потерю» на близкой камере). */
@@ -8432,12 +13125,39 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
      * 1024x512; eight screens of overhang is already far more than a close
      * camera legitimately needs. The !(fabs < MAX) form also catches NaN.
      * This is the one choke point every submitter goes through (game prims,
-     * our room, the billboard rebuilders, blits). DC_XY_MAX=0 disables. */
-    { static float xymax = -1.f;
+     * our room, the billboard rebuilders, blits). DC_XY_MAX=0 disables.
+     * ⭐ 04.11.2026 (игрок, слоты 0 и 1: «справа стена исчезает, появляется, пропадает»; «чтобы близкая к камере геометрия не
+     * пропадала, не обрезалась»). Сетка выбрасывала ЧЕСТНО обрезанную стену у камеры. С тонкой камерой (03.11, memory.c
+     * dc_cam_thin) комнату режет плоскость 12 вместо 160 (pt_renderer.c rr_znear): стена вдоль взгляда после обрезки получает
+     * вершину на плоскости у глаза с высотой стены над ней - H·Y/w = 320·2000/12 ≈ 53000 по экрану, больше 32768, и стена
+     * пропадала целиком; камера шагнула - вершина в пределе, стена снова есть (замер слот 0, ход вперёд и назад: справа чёрное
+     * в 8 кадрах из 27, с DC_XY_MAX=0 - ни в одном). Это не «взорванная» проекция. У 3D-вершины (ztest, глубина w уже после
+     * ближнего клипа) предел - в координатах вида: не меньше 16 x 16384 = 262144 ед. (больше любой комнаты), то есть по экрану
+     * 32768 x 16 (H/2) / w, пока это больше 32768 (w < 16 H/2 = 2560); дальше - 32768, как было. x16 - потому что точка обрезки
+     * большого пола или потолка у самой плоскости уходит вбок и за 16384 (предел ровно «как при плоскости 160» оставлял ~2000
+     * выпавших треугольников за проход слота 0). Интерфейс (ztest 0) и чужие полупрозрачные (декали, вспышки, «билборд в
+     * глаз» игры) - как было; полупрозрачные нашей комнаты (стекло, свет на стенах) - по новому пределу. NaN и бесконечность
+     * отсекаются по-прежнему. DC_XY_NEAR=0 - как было. */
+    { static float xymax = -1.f; static int xynear = -1;
       if (xymax < 0.f) { const char* e = getenv("DC_XY_MAX"); xymax = e ? (float)atof(e) : 32768.f; }
-      if (xymax > 0.f)
-          for (int i = 0; i < 3; i++)
-              if (!(fabsf(v[i * VERT_FLOATS]) < xymax) || !(fabsf(v[i * VERT_FLOATS + 1]) < xymax)) return; }
+      if (xynear < 0) { const char* e = getenv("DC_XY_NEAR"); xynear = (e && *e == '0') ? 0 : 1; }
+      if (xymax > 0.f) {
+          const float wfar = 16.f * ((g_pt_proj_h > 0.f) ? g_pt_proj_h * 0.5f : 160.f);
+          const int near_ok = xynear && ztest && (g_dcvk_room_pass || semi_mode < 0 || g_dc_blood_pool_up);   /* 02.12: и поднятая лужа */
+          for (int i = 0; i < 3; i++) {
+              float lim = xymax;
+              if (near_ok) { const float w = v[i * VERT_FLOATS + 12]; if (w > 0.f && w < wfar) lim = xymax * (wfar / w); }
+              if (!(fabsf(v[i * VERT_FLOATS]) < lim) || !(fabsf(v[i * VERT_FLOATS + 1]) < lim)) {
+                  static long nd = 0, lastlog = -1;
+                  if (near_ok) { ++nd;
+                      if (nd / 512 != lastlog && lastlog < 32) { lastlog = nd / 512;
+                          std::fprintf(stderr, "raster: 3D triangle over the view-space limit dropped (#%ld, w=%.1f,%.1f,%.1f xy=%.0f,%.0f room=%d)%c",
+                                       nd, v[12], v[VERT_FLOATS + 12], v[2 * VERT_FLOATS + 12], v[i * VERT_FLOATS], v[i * VERT_FLOATS + 1],
+                                       g_dcvk_room_pass, 10); } }
+                  return;
+              }
+          }
+      } }
     if (s_nverts + 3 > MAX_VERTS) { if (ACTOR_TRI(v)) s_alost_full++; return; }   // stream full: drop
     /* DC_BIGSEMI_LOG=1 - forensic aid for "декали лезут мусором в экран":
      * any see-through triangle spanning most of the frame gets logged with
@@ -8470,13 +13190,15 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
     if (s_pvMap) for (int i = 0; i < 3; i++) s_pvMap[(size_t)s_nverts + (size_t)i] = (ztest && !s_fuse_replaying) ? s_pairTri[i] : 0u;
     /* 12.10.2026: блеск предметов - место вдоль диагонали предмета (pt_renderer.c rl_glint_*: цвет-альфа 16..17) в четвёртое
      * число второго буфера (шейдер - v_glint 1..2); цвет-альфу ниже перепишет номер вывода */
-    for (int i = 0; i < 3; i++) { const float gq = v[i * VERT_FLOATS + 7];
+    for (int i = 0; i < 3; i++) { const float gq = twz_dec7(v[i * VERT_FLOATS + 7]);   /* 01.12: без метки twin_lose */
         if (gq >= 15.5f && gq <= 17.5f) s_rvMap[((size_t)s_nverts + (size_t)i) * 4 + 3] = gq - 15.0f;
         else if (gq >= 31.5f && gq <= 63.5f) s_rvMap[((size_t)s_nverts + (size_t)i) * 4 + 3] = -(gq - 31.0f);     /* 20.10: её кость -> -(кость + 1) */
         else if (gq > 63.5f && gq < 63.5f + (float)(ACTW_ROWS + PIECEW_ROWS)) {                                    /* 29.10: строка актёра */
             s_rvMap[((size_t)s_nverts + (size_t)i) * 4 + 3] = -(gq + 1.0f);                                       /* -> -(65 + строка) */
-            if (gq < 63.5f + (float)ACTW_ROWS)                                            /* 30.10: строки 240.. - куски туннеля */
-                s_awDrawn |= 1u << ((int)(gq - 63.5f) / ACTW_NMAX); } }                   /* разбор 1: его слот нарисован в этом кадре */
+            if (gq < 63.5f + (float)ACTW_ROWS) {                                          /* 30.10: строки 240.. - куски туннеля */
+                s_awDrawn |= 1u << ((int)(gq - 63.5f) / ACTW_NMAX);                       /* разбор 1: его слот нарисован в этом кадре */
+                if ((s_hbOn & 2) && !s_hbPush && !s_fuse_replaying && ztest)              /* 06.12: шкалы здоровья - тело этого кадра */
+                    hb_note(v + (size_t)i * VERT_FLOATS, (int)(gq - 63.5f), s_pairTri[i]); } } }
     occ_note(v, 3);                                /* 09.10: заслонивший — и в память процессора (рамка на картах теней) */
 
     /* LIFT THE GAME'S DECALS OFF THE FLOOR.
@@ -8493,7 +13215,8 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
      * GAME's are touched: our own room and every opaque thing - characters,
      * creatures, props - keep their depth exactly.
      * DC_DECAL_LIFT is the factor on w (smaller = nearer); 1.0 disables. */
-    if (!g_dcvk_room_pass && semi_mode >= 0 && semi_mode != 8) {   /* 01.10 вечер: стекло (8) — не декаль, к камере не тянем */
+    if (!g_dcvk_room_pass && semi_mode >= 0 && semi_mode != 8 &&   /* 01.10 вечер: стекло (8) — не декаль, к камере не тянем */
+        !g_dc_blood_pool_up) {                                     /* 02.12: поднятая над полом лужа - глубина своя, точная */
         static float lift = -1.f, liftcap = 240.f;
         if (lift < 0.f) { const char* e = getenv("DC_DECAL_LIFT"); lift = e ? (float)atof(e) : 0.97f;
                           e = getenv("DC_DECAL_LIFT_CAP"); if (e) liftcap = (float)atof(e); }
@@ -8544,6 +13267,9 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
          * лежат друг на друге. По умолчанию 0 — как было. */
         if (g_dcvk_room_pass && g_dcvk_room_seq_mode == 1) seq = (float)(-100 - rseq);
         else if (g_dcvk_room_pass && g_dcvk_room_seq_mode == 2) seq = (float)ROOM_SEQ_BASE;
+        else if (g_dcvk_room_pass && g_dcvk_room_seq_side)   /* ⭐ 11.12 вечер: сдвиг запекания студии - номер на стороне сдвига */
+            seq = (float)(g_dcvk_room_seq_side > 0 ? ROOM_SEQ_BASE + (-ROOM_SEQ_BASE - 100) : ROOM_SEQ_BASE);
+        if (twz_dec7(v[7]) != v[7]) seq = twz_seq(seq);   /* ⭐ 01.12: twin_lose запекания - позади двойника только по глубине теста */
         float* dst = s_vmap + (size_t)s_nverts * VERT_FLOATS;
         dst[7]                  = seq;
         dst[7 + VERT_FLOATS]     = seq;
@@ -8622,6 +13348,7 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
     }
     if (semi_mode < 0) {
         int kind = ztest ? 0 : 1;   // opaque: depth test+write, or no-depth
+        if (g_dcvk_room_pass && ztest && !g_dcvk_wire_pass && bf_on()) bf_note_room(v);   /* 01.12.2026 ночь: пол для крови игры */
         if (!s_draws.empty()) {
             Draw& d = s_draws.back();
             /* 06.10.2026 (игрок: «у окружающих NPC пропадают полигоны, выворачиваются наизнанку»): draw меша из mods
@@ -8630,6 +13357,7 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
             if (d.mesh < 0 &&
                 d.kind == kind && d.pass == 0 && d.first + d.count == s_nverts && d.ui == g_dcvk_ui2d &&
                 d.scap == s_scapNow &&                       /* 21.09 вечер: ячейка захвата сцены — свой draw (обычно 0 == 0) */
+                d.rnear == g_dcvk_room_near &&               /* 05.11 вечер: ближняя часть комнаты при «третьей энергии» - свой draw */
                 d.clip == s_clipNow && (!s_clipNow || memcmp(d.cr, s_clipRect, sizeof d.cr) == 0)) {
                 /* 21.09: слияние — как раньше (порядок вывода ниже смотрит на габариты draw: ведущая заливка кадра,
                  * «интерфейс наверх»; отдельный draw под кандидата дал чёрный первый кадр мира после инвентаря).
@@ -8641,8 +13369,81 @@ static void dcvk_push_tri_raw(const float* v, int semi_mode, int ztest) {
             }
         }
         s_draws.push_back({ s_nverts, 3, kind, 0, g_dcvk_room_pass, g_dcvk_wire_pass, 0, g_dcvk_ui2d });
+        s_draws.back().rnear = g_dcvk_room_near;
         clipInto(s_draws.back());
     } else {
+        /* 05.11.2026 ночь (игрок: «тебе нужно превратить его было в градиент прозрачности, по сути»): ПОЛОСА БЫСТРЫХ СЛОТОВ
+         * (dc_quickslots.c, флаг F_UIEDGE - бит 13) - один draw конвейером 11 (смешивание с предумноженной альфой, как у
+         * стекла; проход 2 - шейдеру): доля края MLAA и прозрачность тёмных краёв плашек ложатся плавно, а не «пусто /
+         * половина / целиком» режима 0. Глубина у неё 1 (dc_raster.vert) - проверка глубины конвейера проходит всегда.
+         * Порядок - как у прочего интерфейса (ui). DC_QS_BAR_ALPHA=0 - как было (режим 0). */
+        { static int qa = -1;
+          if (qa < 0) { const char* e = getenv("DC_QS_BAR_ALPHA"); qa = (e && *e == '0') ? 0 : 1;
+              std::fprintf(stderr, "quickslots: bar %s (DC_QS_BAR_ALPHA=0 - semi mode 0)%c",
+                           qa ? "blended with a real alpha (pipeline 11)" : "in semi mode 0", 10); }
+          if (qa && g_dc_qsbar_now && !ztest && !g_dcvk_wire_pass && (((int)(v[11] + 0.5f)) & 8192)) {
+              s_draws.push_back({ s_nverts, 3, 11, 2, g_dcvk_room_pass, 0, 0, g_dcvk_ui2d });
+              clipInto(s_draws.back());
+              s_nverts += 3;
+              return;
+          } }
+        /* 13.11.2026 (игрок, слот 5, ST113: «Найди в текстурах игры декали крови и у них ... переход с белого в черный это
+         * прозрачность, а не просто маска. То есть ты должен градиентом прозрачности это сделать ... сейчас она просто, супер
+         * обрезанный выглядит»): КРОВЬ - полупрозрачная «средняя» текстура материала 6 (жидкость, dc_material_user.cfg; биты 21..22
+         * и 20 страницы) с глубиной - один проход конвейером 11 после всего непрозрачного, как стекло (предумноженная альфа,
+         * проход 2 - шейдеру): прозрачность - от яркости текселя (dc_raster.frag bloodAlpha), тёмный край тает, а не режется.
+         * Персонажи, двойники, рабица - мимо. В режиме O материалов нет (dc_tex_class) - как было. DC_BLOOD_ALPHA=0 - как было
+         * («среднее» 50/50, край по прозрачному текселю). */
+        /* 14.11.2026 вечер (игрок, ST204: «покрасить их в цвет крови. И прозрачность добавить так же, как ты добавил ... пятнам
+         * крови»): пятна пола ST204 (бит 15 F_BLOODDEC, pt_renderer.c bdec / gpu_sw_renderer.c) - тем же проходом, что лужи крови:
+         * конвейер 11 после непрозрачного, проход 2 - шейдеру (прозрачность от яркости текселя, цвет вершины). DC_BLOOD_DECAL=0 -
+         * бита нет, как у игры. */
+        if ((((int)(v[11] + 0.5f)) & 32768) && ztest && !g_dcvk_wire_pass) {
+            static long nbd = 0;
+            if (++nbd == 1) std::fprintf(stderr, "blood decal: the first stain in the blood pass - tp %04X clut %d,%d%c",
+                                         (int)(v[8] + 0.5f) & 0xFFFF, (int)(v[9] + 0.5f) & 0x3FF, (int)(v[10] + 0.5f) & 0x3FF, 10);
+            blood_tone(s_vmap + (size_t)s_nverts * VERT_FLOATS, v, 1);         /* 19.11 вечер: один тон крови */
+            if (blood_force(s_vmap + (size_t)s_nverts * VERT_FLOATS)) return;   /* 19.11: замер страницы цвета крови */
+            if (!g_dcvk_room_pass && !g_dc_blood_pool_up && bf_on()) s_bfTris.push_back(s_nverts);     /* 01.12.2026 ночь: на пол комнаты (DC_BLOOD_ON_FLOOR) */
+            s_semiLate.push_back({ s_nverts, 3, 11, 2, g_dcvk_room_pass, 0, 1, 0 });
+            clipInto(s_semiLate.back());
+            s_nverts += 3;
+            return;
+        }
+        { static int bla = -1;
+          if (bla < 0) { const char* e = getenv("DC_BLOOD_ALPHA"); bla = (e && *e == '0') ? 0 : 1;
+              std::fprintf(stderr, "blood: liquid decals (material 6, semi average, a red palette) - %s (DC_BLOOD_ALPHA=0 - as before)%c",
+                           bla ? "alpha from the texel brightness, pipeline 11" : "semi average 50/50 with a hard edge", 10); }
+          if (bla && semi_mode == 0 && ztest && !g_dcvk_wire_pass) {
+              const int tpb = (int)(v[8] + 0.5f), flb = (int)(v[11] + 0.5f);
+              const int matb = ((tpb >> 21) & 3) | (((tpb >> 20) & 1) << 2);
+              /* ⭐ 20.11.2026 ночь (игрок, слот 16, ST108: «Почему плашки крови другие? Почему ты их не сделал такими же, как
+               * сделал до этого в других комнатах?»). Лужи на полу ST108 - «средние» 4-битные квады комнаты (страница 0x017,
+               * палитры 976,507 / 992,507 / 816,508 / 832,508, тон вершин 47) материала 1 (кафель): проход крови брал только
+               * материал 6, и они шли «средним» 50/50 - тёмные тексели темнят пол вдвое, рваный край маски (как следы ST114 до
+               * 18.11). Теперь общее правило для всей игры: «средний» 4-битный полигон комнаты (наш обход) с красной палитрой -
+               * кровь любого материала: проход крови, один тон, прозрачность от яркости текселя. DC_BLOOD_SEMI_RED=0 - как было. */
+              static int bsr = -1;
+              if (bsr < 0) { const char* e = getenv("DC_BLOOD_SEMI_RED"); bsr = (e && *e == '0') ? 0 : 1;
+                  std::fprintf(stderr, "blood: a semi-average 4-bit room polygon with a red palette is blood of any material - %s"
+                                       " (DC_BLOOD_SEMI_RED=0 - only material 6, as before)%c", bsr ? "on" : "off", 10); }
+              const int pk = ((flb & 1) && (matb == 6 || (bsr && g_dcvk_room_pass))) ? blood_pal_kind(v) : 0;   /* 21.11: 2 - краска, не кровь */
+              const int semired = bsr && matb != 6 && g_dcvk_room_pass && pk == 1;
+              if ((flb & 1) && !(flb & (8 | 16 | 256 | 1024 | 8192 | 2097152 | 8388608 | 16777216)) && ((matb == 6 && pk != 2) || semired)) {
+                  static long nb = 0, nr = 0;
+                  if (++nb == 1) std::fprintf(stderr, "blood: the first decal - tp %04X clut %d,%d%c", tpb & 0xFFFF,
+                                              (int)(v[9] + 0.5f) & 0x3FF, (int)(v[10] + 0.5f) & 0x3FF, 10);
+                  if (semired && ++nr <= 6) std::fprintf(stderr, "blood: a red semi room polygon of material %d drawn as blood - tp %04X clut %d,%d%c",
+                                                         matb, tpb & 0xFFFF, (int)(v[9] + 0.5f) & 0x3FF, (int)(v[10] + 0.5f) & 0x3FF, 10);
+                  blood_tone(s_vmap + (size_t)s_nverts * VERT_FLOATS, v, 0);         /* 19.11 вечер: один тон крови */
+                  if (blood_force(s_vmap + (size_t)s_nverts * VERT_FLOATS)) return;   /* 19.11: замер страницы цвета крови */
+                  if (!g_dcvk_room_pass && !g_dc_blood_pool_up && bf_on()) s_bfTris.push_back(s_nverts);     /* 01.12.2026 ночь: на пол комнаты (DC_BLOOD_ON_FLOOR) */
+                  s_semiLate.push_back({ s_nverts, 3, 11, 2, g_dcvk_room_pass, 0, 1, 0 });
+                  clipInto(s_semiLate.back());
+                  s_nverts += 3;
+                  return;
+              }
+          } }
         /* 01.10 вечер: СТЕКЛО (semi_mode 8, gpu_sw_renderer.c dc_glass_prim) — один проход конвейером 11 после всего
          * непрозрачного, с проверкой глубины; без глубины — как «среднее» */
         if (semi_mode == 8) {
@@ -8731,6 +13532,12 @@ extern "C" int dcvk_last_flat_final(void) { return (dc_aspect_nolag() & 2) ? s_l
 extern "C" int dcvk_last_mon_final(void) { return s_lastMon; }   /* 21.09 ночь: кадр — загадка на мониторе (4:3 и в режиме «16:9») */
 
 static void dcvk_primdump_write(int drawFrom);   /* defined near dcvk_dump_last */
+static int dcvk_primdump_late(void) {            /* 09.12.2026: DC_PRIMDUMP_LATE=1 - дамп примитивов после прохода нормалей кадра */
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_PRIMDUMP_LATE"); v = (e && *e == '1') ? 1 : 0; }
+    return v;
+}
+static void dcvk_pv_card_scan(int drawFrom, int dispW, int dispH);   /* 21.11.2026 (E): карточка подобранного предмета - там же */
 extern "C" volatile int  g_dcvk_primdump;        /* определены там же */
 extern "C" char          g_dcvk_primdump_path[260];
 /* ⭐ 17.09.2026 вечер — КАДР B: ТОТ ЖЕ КАДР С КАМЕРОЙ НА ПОЛПУТИ (игрок: «плечо как сейчас жёстко привязано к Регине, но
@@ -8753,26 +13560,162 @@ struct WarpSnap {
     std::vector<Draw> draws;
     std::vector<size_t> order;
     std::vector<Scap> scaps;               /* 21.09 вечер: захваты сцены этого кадра */
+    std::vector<float> scapV;              /* 29.11.2026 (dc_scap_alpha): вершины квадов B и A ячеек (по 6), Scap::vo */
     unsigned long long frame = 0;
     int vcopy = 0;                         /* 25.10: вершины кадра скопированы в s_wsVb / s_wsRv */
     std::vector<MeshRef> mrefs;            /* 25.10: меши его draw (Draw::mref) */
     int pairs = 0;                         /* 26.10: пары кусков собраны (s_pairSet, pair_build) */
     int set = 0;                           /* 29.10.2026 (async): набор потоков вершин кадра A */
     unsigned amask = 0;                    /* 29.10.2026 (разбор 1): слоты актёров с вершинами со строкой (s_awDrawn) */
+    /* 04.11.2026 (слот 19): карта теней кадра между тактами - хвост shx за вершинами кадра, ламп с картой, слой луны + 1
+     * (0 - без гладкой луны) и слои пирамид (s_spfMask; 0 - без них) кадра A */
+    int nshx = 0, nsh = 0, mpf = 0, spf = 0;
+    int nrfx = 0, rfxN[3] = { 0, 0, 0 };   /* 24.11.2026: хвост отражения за хвостом shx (fx_geom_pass) */
 };
 static WarpSnap s_wsnap;
+static unsigned long long scap_ws_frame(void) { return s_wsnap.frame; }   /* 29.11.2026: см. объявление у s_scapStream */
 /* 29.10.2026 (async): потоки вершин снимка - набор его кадра A (без DC_VK_ASYNC набор один, это те же s_vmap и прочие) */
 static float*    snap_vmap(void)  { return s_asyncMode ? s_vmapS[s_wsnap.set & 1] : s_vmap; }
 static uint32_t* snap_pvmap(void) { return s_asyncMode ? s_pvMapS[s_wsnap.set & 1] : s_pvMap; }
 static VkBuffer  snap_vbuf(void)  { return s_asyncMode ? s_vbufS[s_wsnap.set & 1] : s_vbuf; }
 static VkBuffer  snap_rvbuf(void) { return s_asyncMode ? s_rvBufS[s_wsnap.set & 1] : s_rvBuf; }
 static VkBuffer  snap_pvbuf(void) { return s_asyncMode ? s_pvBufS[s_wsnap.set & 1] : s_pvBuf; }
+/* 25.11.2026 вечер (dev, DC_WARP_HERVTX_DBG=1; игрок: «Регина теперь вся дрожит»): её НАСТОЯЩИЕ вершины на экране - формула
+ * dc_raster.vert на процессоре (кости, доворот, сдвиг, камера) на каждый показанный кадр: A - из живого потока, B - из копии её
+ * вершин кадра A. Строка hervtx: - центр всех её вершин и корпуса (кость 0) в координатах кадра. Строка warpshown (25.11) брала её
+ * расчётную точку без костей. */
+static int hervtx_dbg(void) { static int v = -1; if (v < 0) { const char* e = getenv("DC_WARP_HERVTX_DBG"); v = (e && *e == '1') ? 1 : 0; } return v; }
+static std::vector<float> s_hvA;                                     /* её вершины кадра A: x, y, w, кость (-1 - нет) */
+static void hervtx_take(const float* vm, const float* rv, int n) {
+    s_hvA.clear();
+    if (!vm) return;
+    for (int i = 0; i < n; i++) {
+        const float* v = vm + (size_t)i * VERT_FLOATS;
+        if (!((int)v[11] & 16) || v[12] < 1.5f) continue;
+        const float rw = rv ? rv[(size_t)i * 4 + 3] : 0.f;
+        s_hvA.push_back(v[0]); s_hvA.push_back(v[1]); s_hvA.push_back(v[12]);
+        s_hvA.push_back(rw < -0.5f ? (float)(int)(-rw + 0.5f) - 1.f : -1.f);
+    }
+}
+static inline void hv_qrot(const float* q, const double* v, double* o) {   /* qrot dc_raster.vert */
+    const double cx = q[1] * v[2] - q[2] * v[1] + q[3] * v[0], cy = q[2] * v[0] - q[0] * v[2] + q[3] * v[1],
+                 cz = q[0] * v[1] - q[1] * v[0] + q[3] * v[2];
+    o[0] = v[0] + 2.0 * (q[1] * cz - q[2] * cy); o[1] = v[1] + 2.0 * (q[2] * cx - q[0] * cz); o[2] = v[2] + 2.0 * (q[0] * cy - q[1] * cx);
+}
+static void hervtx_log(char kind, const float* wpc, int warp, float alpha, unsigned long long fr, unsigned long long fn, double ox, double oy) {
+    if (s_hvA.empty()) return;
+    const float* U = s_shUboMap;
+    const int rigid = warp && wpc[11] > 0.5f, hturn = warp && !rigid && U && U[535] > 0.5f;
+    double sx = 0.0, sy = 0.0, tx = 0.0, ty = 0.0; int n = 0, nt = 0, nb = 0;
+    const size_t N = s_hvA.size() / 4;
+    /* 28.11.2026 (dev, слот 72: «Регина, камера могут дергаться... надо, чтобы это было бесшовно... и выход из него»): сдвиг
+     * каждой её вершины на экране от прошлого показанного кадра с ней - d (среднее |сдвига|) и pose (то же без общего сдвига,
+     * то есть только поза). Кадры без неё (окно предмета, экран предметов) не в счёт: первый кадр мира после окна меряется
+     * от картинки под окном. */
+    static std::vector<float> s_hvPrev; std::vector<float> hvCur(N * 2, NAN);
+    /* 28.11 вечер (dev, слот 72): её корпус (кость 0) по шагам формулы - сырое место кадра A, после костей, после доворота,
+     * после её сдвига (wpc 8..10), после камеры - какой шаг уводит её от картинки под окном в первом кадре мира */
+    double stg[5][2] = {}; int nstg = 0;
+    for (size_t i = 0; i < N; i++) {
+        const float* a = &s_hvA[i * 4];
+        double X = a[0], Y = a[1];
+        if (warp) {
+            const double w = a[2];
+            double p[3] = { (a[0] - wpc[12]) * w / wpc[15], (a[1] - wpc[13]) * w / wpc[14], w }, o[3];
+            double sp[5][2]; const int tor = (int)a[3] == 0;
+            sp[0][0] = a[0] - ox; sp[0][1] = a[1] - oy;
+            const int bi = (int)a[3];
+            if (bi >= 0 && bi < 16 && U && U[600 + bi * 4 + 3] > 0.5f) {
+                hv_qrot(U + 536 + bi * 4, p, o); for (int k = 0; k < 3; k++) p[k] = o[k] + U[600 + bi * 4 + k]; nb++; }
+            #define HV_STG(s) do { if (p[2] > 1.0) { sp[s][0] = wpc[12] + wpc[15] * p[0] / p[2] - ox; sp[s][1] = wpc[13] + wpc[14] * p[1] / p[2] - oy; } \
+                                   else { sp[s][0] = sp[s][1] = 0.0; } } while (0)
+            HV_STG(1);
+            if (!rigid) {
+                if (hturn) { const double d[3] = { p[0] - U[532], p[1] - U[533], p[2] - U[534] };
+                             hv_qrot(U + 528, d, o); for (int k = 0; k < 3; k++) p[k] = U[532 + k] + o[k]; }
+                HV_STG(2);
+                for (int k = 0; k < 3; k++) p[k] += wpc[8 + k];
+                HV_STG(3);
+                hv_qrot(wpc, p, o); for (int k = 0; k < 3; k++) p[k] = o[k] + wpc[4 + k];
+            } else { HV_STG(2); HV_STG(3); }
+            #undef HV_STG
+            if (p[2] < 1.0) continue;
+            X = wpc[12] + wpc[15] * p[0] / p[2]; Y = wpc[13] + wpc[14] * p[1] / p[2];
+            if (tor) { sp[4][0] = X - ox; sp[4][1] = Y - oy; for (int s = 0; s < 5; s++) { stg[s][0] += sp[s][0]; stg[s][1] += sp[s][1]; } nstg++; }
+        }
+        X -= ox; Y -= oy;                                            /* от центра проекции: без сдвига буфера рисования */
+        sx += X; sy += Y; n++;
+        hvCur[i * 2] = (float)X; hvCur[i * 2 + 1] = (float)Y;
+        if ((int)a[3] == 0) { tx += X; ty += Y; nt++; }
+    }
+    if (!n) return;
+    double dm = -1.0, dp = -1.0; int dn = 0;
+    if (s_hvPrev.size() == hvCur.size()) {
+        double mx = 0.0, my = 0.0;
+        for (size_t i = 0; i < N; i++) {
+            const float cx = hvCur[i * 2], cy = hvCur[i * 2 + 1], px = s_hvPrev[i * 2], py = s_hvPrev[i * 2 + 1];
+            if (std::isnan(cx) || std::isnan(px)) continue;
+            mx += cx - px; my += cy - py; dn++;
+        }
+        if (dn) {
+            mx /= dn; my /= dn; dm = 0.0; dp = 0.0;
+            for (size_t i = 0; i < N; i++) {
+                const float cx = hvCur[i * 2], cy = hvCur[i * 2 + 1], px = s_hvPrev[i * 2], py = s_hvPrev[i * 2 + 1];
+                if (std::isnan(cx) || std::isnan(px)) continue;
+                const double ex = cx - px, ey = cy - py;
+                dm += std::sqrt(ex * ex + ey * ey); dp += std::sqrt((ex - mx) * (ex - mx) + (ey - my) * (ey - my));
+            }
+            dm /= dn; dp /= dn;
+        }
+    }
+    s_hvPrev.swap(hvCur);
+    LARGE_INTEGER qf, qc; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qc);
+    std::fprintf(stderr, "hervtx: %c fr %llu fn %llu a %.3f w %d r %d t %d n %d b %d all %.2f,%.2f torso %d %.2f,%.2f d %.2f pose %.2f m %d o %.2f,%.2f wpc %.2f,%.2f,%.2f,%.2f at %.3f%c",
+                 kind, fr, fn, alpha, warp, rigid, hturn, n, nb, sx / n, sy / n, nt, nt ? tx / nt : 0.0, nt ? ty / nt : 0.0,
+                 dm, dp, dn, ox, oy, wpc ? wpc[12] : 0.f, wpc ? wpc[13] : 0.f, wpc ? wpc[14] : 0.f, wpc ? wpc[15] : 0.f, (double)qc.QuadPart * 1000.0 / (double)qf.QuadPart, 10);
+    if (nstg && warp) {                                              /* 28.11 вечер (dev): шаги формулы для корпуса */
+        for (int s = 0; s < 5; s++) { stg[s][0] /= nstg; stg[s][1] /= nstg; }
+        std::fprintf(stderr, "hervstg: %c fr %llu fn %llu a %.3f raw %.2f,%.2f bones %.2f,%.2f turn %.2f,%.2f shift %.2f,%.2f cam %.2f,%.2f "
+                             "wpc8 %.2f,%.2f,%.2f wpc4 %.2f,%.2f,%.2f q %.5f,%.5f,%.5f,%.5f ax %.1f,%.1f,%.1f%c",
+                     kind, fr, fn, alpha, stg[0][0], stg[0][1], stg[1][0], stg[1][1], stg[2][0], stg[2][1], stg[3][0], stg[3][1], stg[4][0], stg[4][1],
+                     wpc[8], wpc[9], wpc[10], wpc[4], wpc[5], wpc[6], wpc[0], wpc[1], wpc[2], wpc[3],
+                     U ? U[532] : 0.f, U ? U[533] : 0.f, U ? U[534] : 0.f, 10);
+    }
+}
 /* 26.10.2026: пары кусков (gte.cpp - учёт проекций по проходам; сборка - pair_build у warp_pc_make) */
 extern "C" int g_dc_pair_track, g_dc_dma_pass, g_dc_pass_id;
 extern "C" int dc_pair_pass_get(int pass, int* nproj);
 extern "C" int dc_pair_run_get(int pass, int i, uint32_t* key, int* n, double M[9], double t[3]);
+extern "C" int dc_pair_run_var(int pass, int i);   /* gte.cpp: 22.11 - run of polygons whose depth our walk pushed (not the body pair) */
 extern "C" int dc_pair_vetoed(int passA);   /* gte.cpp: у кадров между тактами A -> A+1 пар нет (pt_renderer.c, смена ракурса в сцене) */
-static int pair_build(int passA, unsigned long long frame);
+static int pair_build(int passA, unsigned long long frame, const std::vector<Draw>& draws, float ox, float oy, float H, float Hs);
+static int pair_pc_make(float alpha, float wpc[16], float* pr, int* stand);
+static void pair_floor_put(float alpha, int thread);
+static void pair_ubo_put(float alpha, int thread);
+/* ⭐ 29.11.2026 - КАДР ТАКТА НА СВОЮ ДОЛЮ ПУТИ И В СЦЕНАХ С КАМЕРОЙ ИГРЫ (слот 79, ST609 -> ST60B, комната 84; игрок: «И особенно
+ * после медальки сразу же шот за... Риком. Она прям дергается, эти текстурки, эти полигоны, этот шейдер. Он должен быть плавным»).
+ * Кадр такта показывается на доле aA пути такта (DC_HZ, main.cpp s_hz_aA: у 165 Гц 0.05-0.25), а рисовался на доле 0 везде, где
+ * нет нашей камеры (пары кусков: сцены, двери) и где в кадре ячейки «третьей энергии» (условие s_scaps.empty() у своей камеры):
+ * шаг к кадру такта был короче на aA, шаг к первому кадру между тактами - длиннее на aA. Замер кольца на слоте 79 (шот за Риком,
+ * разница целого кадра): кадр такта 0.5-2.4, первый кадр между тактами 5.2-9.7, остальные ~4 - рывок раз в такт по всему кадру.
+ * Теперь кадр такта ставит пары сам, на свою долю aA (те же пары, что снимок отдаёт кадрам между тактами, - pair_build того же
+ * прохода и тех же вершин), с ячейками идёт и своя камера, а квад ячейки кадра такта - на доле aA пути от квада A к кваду B
+ * (как у кадров между тактами, DC_SCENE_CAPTURE_ALPHA). Тени у пар - карта такта, как у кадров между тактами. Все комнаты, любая
+ * сцена. DC_TICK_FRAME_ALPHA=0 - как было (кадр такта на доле 0 в этих сценах). */
+static int dc_tick_frame_alpha(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_TICK_FRAME_ALPHA"); v = (e && *e == '0') ? 0 : 1;
+                 std::fprintf(stderr, "raster: the tick frame goes its own present fraction in scenes with the game camera (piece pairs) and "
+                                      "with scene-capture cells too, as the frames between ticks do - %s (DC_TICK_FRAME_ALPHA=0 - at the tick, as before)%c",
+                              v ? "on" : "off", 10); }
+    return v;
+}
+/* ...кадр такта сдвигает вершины своих квадов A ячеек на свою долю пути, а снимку (начало пути кадров между тактами) нужны исходные:
+ * s_scapA0of[индекс квада A] - начало его 6 исходных вершин в s_scapA0 (-1 - не сдвигался), s_scapA0b - индекс его квада B,
+ * s_scapAA - доля кадра такта (0 - квады не сдвигались) */
+static std::vector<float> s_scapA0;
+static std::vector<int> s_scapA0of, s_scapA0b;
+static float s_scapAA = 0.f;
 /* ⭐ 25.10.2026 - КОПИЯ ВЕРШИН КАДРА A В ПАМЯТИ ВИДЕОКАРТЫ (поток показа, main.cpp DC_PRESENT_THREAD). Кадры между тактами
  * перерисовывают треугольники кадра A, а поток s_vbuf / s_rvBuf эмуляция следующего такта пишет с нуля. Здесь в конце кадра A
  * видеокарта копирует вершины кадра (s_nverts) в свои буферы - кадры между тактами (и кадр B) берут их оттуда, пока эмуляция
@@ -8798,6 +13741,7 @@ static bool ws_copy_ready(void) {                  /* под замком вид
     }
     return s_wsCopyState > 0;
 }
+static int scap_alpha_now(void) { return dc_scap_alpha() && s_wsCopyOn && s_wsCopyState > 0; }   /* 29.11.2026 (слот 79) */
 
 /* ===== 09.10.2026 (игрок: «максимально оптимизировать, качество не должно падать») — РАМКА ЗАСЛОНИВШИХ НА КАРТЕ ЛАМПЫ =====
  * На слое карты теней — только персонажи (dc_shadow.vert), остальное — глубина 1 (пусто). Ужатие луны (3 прохода 1024²) и
@@ -8827,7 +13771,7 @@ static void sh_occ_rects(int nShx) {
     const int nv = (int)(s_occCpu.size() / 5);
     /* матрицы ламп — копией: блок ShadowUBO тоже в памяти видеокарты, поэлементное чтение из него стоило 13 мс на кадр */
     float Mv[SH_MAX][16];
-    memcpy(Mv, s_shUboMap, sizeof Mv);
+    for (int li = 0; li < nL; li++) memcpy(Mv[li], s_shUboMap + sh_off_vp(li), sizeof Mv[li]);   /* 27.11.2026: слои 4..7 - хвост блока */
     for (int t = 0; t + 2 < nv; t += 3) {                 /* треугольники, в которых есть вершина заслонившего */
         const float* tv[3] = { s_occCpu.data() + (size_t)t * 5, s_occCpu.data() + (size_t)(t + 1) * 5,
                                s_occCpu.data() + (size_t)(t + 2) * 5 };
@@ -8865,7 +13809,9 @@ static void sh_occ_rects(int nShx) {
             }
         }
     }
+    const int moonL = (s_shUboMap[115] > -0.5f) ? (int)(s_shUboMap[115] + 0.5f) : -1;
     for (int li = 0; li < nL; li++) {
+        if (s_cubeOn && li != moonL) continue;                    /* 29.11.2026: слой граней кубических карт - весь (его четверти) */
         if (bad[li]) continue;                                    /* за плоскостью лампы — весь слой */
         if (!any[li]) { s_shrSt[li] = SHR_EMPTY; continue; }
         if (mn[li][0] < -1e6f || mx[li][0] > 1e6f || mn[li][1] < -1e6f || mx[li][1] > 1e6f) continue;
@@ -8884,12 +13830,175 @@ static void sh_occ_rects(int nShx) {
                            s_shrSt[li] == SHR_RECT ? "frame" : s_shrSt[li] == SHR_EMPTY ? "empty" : "whole",
                            s_shrRc[li][0], s_shrRc[li][1], s_shrRc[li][2], s_shrRc[li][3], s_shSize, 10); }
 }
+/* ⭐ 04.11.2026 (игрок, слот 19: «бежишь вправо-влево, смотришь на тень в стороне от Регины... на зелёном фоне тень дрожит.
+ * Сделай, чтобы тень была постоянной»). КАРТА ТЕНЕЙ НА ДОЛЮ ПУТИ. Карту снимал только кадр A, с позы такта, а кадр между
+ * тактами (и кадр A с долей DC_HZ) рисует персонажей и камеру на долю пути к следующему такту: тень на полу стояла в мире до
+ * такта и прыгала на нём (кольцо, комната 62, бег: шаг тени против мира 6.5 точки четверти кадра на кадре такта и 1 - между
+ * тактами, на экране - вперёд-назад через кадр). Теперь проход карты - общий: wpc - константы кадра с долей пути (warp_pc_make),
+ * заслонившие идут ту же долю пути в виде кадра A (dc_shadow.vert: её кости, доворот и пивот, в прицеле - за камерой; враги и
+ * NPC - строки актёров); nullptr - поза такта, как было. Кадр между тактами снимает карту заново (warp_render_impl), рамки
+ * заслонивших - кадра A с запасом на путь. vb/rv - вершины кадра и второй буфер, nv - вершин с хвостом shx, wp4 - проекция
+ * кадра A, draws/mrefs - его draw (меши из mods - с позы такта, как было). DC_SHADOW_WARP=0 - как было. */
+static int s_shWarpOn = -1;
+static int sh_warp_on(void) {
+    if (s_shWarpOn < 0) { const char* e = getenv("DC_SHADOW_WARP"); s_shWarpOn = (e && *e == '0') ? 0 : 1;
+                          std::fprintf(stderr, "shadow warp: shadow maps of in-between frames from the casters' in-between pose %s "
+                                       "(DC_SHADOW_WARP=0 - from the tick pose, as before)%c", s_shWarpOn ? "on" : "off", 10); }
+    return s_shWarpOn;
+}
+static int s_shxLast = 0;                         /* хвост shx (dc_shadow.vert метка u = -1000) последнего кадра A */
+static int s_rfxLast = 0, s_rfxN[3] = { 0, 0, 0 };   /* 24.11.2026: хвост отражения за хвостом shx (вершин; группы fx_geom_pass) */
+static void sh_layers_record(VkBuffer vb, VkBuffer rv, uint32_t nv, const float wp4[4], const float* wpc,
+                             const std::vector<Draw>& draws, const std::vector<MeshRef>* mrefs, int nL) {
+    const VkViewport svp{ 0.f, 0.f, (float)s_shSize, (float)s_shSize, 0.f, 1.f };
+    const VkRect2D ssc{ { 0, 0 }, { (uint32_t)s_shSize, (uint32_t)s_shSize } };
+    /* wq, wt (w: 1 - заслонившие на долю пути, 2 - и она в прицеле), wd (xyz - её пивот, w - номер лампы), wp */
+    float wb[16] = { 0.f, 0.f, 0.f, 1.f,  0.f, 0.f, 0.f, 0.f,  0.f, 0.f, 0.f, 0.f,  wp4[0], wp4[1], wp4[2], wp4[3] };
+    if (wpc) { for (int i = 0; i < 11; i++) wb[i] = wpc[i]; wb[7] = wpc[11] > 0.5f ? 2.f : 1.f; }
+    const VkBuffer vbs[2] = { vb, rv }; const VkDeviceSize vofs[2] = { 0, 0 };
+    /* ⭐ 29.11.2026 (слот 64): КУБИЧЕСКИЕ КАРТЫ ЛАМП (s_cubeOn, dcvk_shadow_cube): слой делится на 4 четверти по s_shSize / 2, в
+     * четверти - грань одной лампы (tq: четверть -> грань, -1 - пусто); заслонившие рисуются в неё матрицей грани (wd.w = 8 + грань,
+     * dc_shadow.vert / dc_mesh_sh.vert). Слой луны - как был */
+    int tq[SH_MAX * 4];
+    for (int i = 0; i < SH_MAX * 4; i++) tq[i] = -1;
+    if (s_cubeOn)
+        for (int fi = 0; fi < SH_CUBE_FACES; fi++)      /* 29.11.2026: у грани четверти t0..t0+tn-1 (окна по группам), код t0 + 64 * tn */
+            if (s_cubeTile[fi] > -0.5f) {
+                const int code = (int)(s_cubeTile[fi] + 0.5f), t0 = code & 63, tn = code >> 6;
+                for (int k = 0; k < tn; k++) if (t0 + k >= 0 && t0 + k < SH_MAX * 4) tq[t0 + k] = t0 + k;
+            }
+    const int moonL = (s_cubeOn && s_shUboMap && s_shUboMap[115] > -0.5f) ? (int)(s_shUboMap[115] + 0.5f) : -1;
+    const uint32_t hs = (uint32_t)(s_shSize / 2);
+    /* ⛔ 18.09 вечер: слои проходим ВСЕ, даже пустые. Слой, который в этом
+     * кадре не рисовали, держит мусор видеопамяти, а шейдер читает его,
+     * как только ламп стало больше — по кадру расползались чёрные блоки. */
+    for (int li = 0; li < SH_MAX; li++) {
+        /* номер лампы едет в свободном поле wd.w — из него вершинная ступень берёт матрицу этой лампы; wp нужен ей для
+         * восстановления видовой точки */
+        wb[11] = (float)li;
+        vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 64, 64, wb);
+        VkClearValue scv{}; scv.depthStencil = { 1.0f, 0 };
+        VkRenderPassBeginInfo srbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        srbi.renderPass = s_shRp; srbi.framebuffer = s_shFb[li];
+        srbi.renderArea = { { 0, 0 }, { (uint32_t)s_shSize, (uint32_t)s_shSize } };
+        srbi.clearValueCount = 1; srbi.pClearValues = &scv;
+        vkCmdBeginRenderPass(s_cmd, &srbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(s_cmd, 0, 1, &svp);
+        vkCmdSetScissor(s_cmd, 0, 1, &ssc);
+        vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_shPipe);
+        if (s_cubeOn && li != moonL) {                             /* 29.11.2026: четверти слоя - грани кубических карт */
+            for (int q = 0; q < 4 && li < nL && hs > 0; q++) {
+                const int fi = tq[li * 4 + q];
+                if (fi < 0) continue;
+                const VkViewport qv{ (float)((q & 1) * hs), (float)((q >> 1) * hs), (float)hs, (float)hs, 0.f, 1.f };
+                const VkRect2D qs{ { (int32_t)((q & 1) * hs), (int32_t)((q >> 1) * hs) }, { hs, hs } };
+                vkCmdSetViewport(s_cmd, 0, 1, &qv);
+                vkCmdSetScissor(s_cmd, 0, 1, &qs);
+                wb[11] = (float)(8 + fi);
+                vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 64, 64, wb);
+                if (nv > 0) {
+                    vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_shPipe);
+                    vkCmdBindVertexBuffers(s_cmd, 0, 2, vbs, vofs);
+                    vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_plLay, 0, 1, &s_dset, 0, nullptr);
+                    vkCmdDraw(s_cmd, nv, 1, 0, 0);
+                }
+                if (s_shMeshPipe != VK_NULL_HANDLE)
+                    for (const Draw& dm : draws)
+                        if (dm.mesh >= 0 && dm.mocc) {
+                            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_plLay, 0, 1, &s_dset, 0, nullptr);
+                            medx_record(s_cmd, s_shMeshPipe, dm, mrefs ? mesh_ref_of(dm, *mrefs) : nullptr);
+                        }
+            }
+            vkCmdEndRenderPass(s_cmd);
+            continue;
+        }
+        if (li < nL && nv > 0) {
+            vkCmdBindVertexBuffers(s_cmd, 0, 2, vbs, vofs);
+            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_plLay, 0, 1, &s_dset, 0, nullptr);
+            vkCmdDraw(s_cmd, nv, 1, 0, 0);
+        }
+        if (li < nL && s_shMeshPipe != VK_NULL_HANDLE)             /* 06.10.2026: меш-персонаж из mods тоже отбрасывает тень */
+            for (const Draw& dm : draws)
+                if (dm.mesh >= 0 && dm.mocc) {
+                    vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_plLay, 0, 1, &s_dset, 0, nullptr);
+                    medx_record(s_cmd, s_shMeshPipe, dm, mrefs ? mesh_ref_of(dm, *mrefs) : nullptr);
+                }
+        vkCmdEndRenderPass(s_cmd);
+    }
+}
+/* 04.11.2026 (слот 19): РАМКИ ЗАСЛОНИВШИХ ДЛЯ КАРТЫ НА ДОЛЮ ПУТИ. Рамки (sh_occ_rects) считает только кадр A - вершины в памяти
+ * процессора есть только у него, и они с позы такта, а карта на долю пути снята с заслонившими дальше по пути. Рамка - рамка
+ * кадра A, раздвинутая на ход её краёв от прошлого кадра A (за такт заслонившие проходят примерно столько же) + 16 текселей;
+ * хода не знаем (у прошлого кадра A рамок не было, у слоя не было рамки) или он больше 256 текселей - весь слой, как без рамок
+ * (луна и пирамида теней вне рамки отдают пустое место - узкая рамка обрезала бы тень). have - рамки этого кадра A посчитаны. */
+static int s_shrStB[SH_MAX] = {}, s_shrRcB[SH_MAX][4] = {};
+static int s_shrStP[SH_MAX] = {}, s_shrRcP[SH_MAX][4] = {}, s_shrPrevOk = 0;
+static void sh_rects_between(int have) {
+    for (int li = 0; li < SH_MAX; li++) {
+        s_shrStB[li] = SHR_FULL;
+        if (!have) continue;
+        if (s_shrSt[li] == SHR_EMPTY) { if (s_shrPrevOk && s_shrStP[li] == SHR_EMPTY) s_shrStB[li] = SHR_EMPTY; continue; }
+        if (s_shrSt[li] != SHR_RECT || !s_shrPrevOk || s_shrStP[li] != SHR_RECT) continue;
+        int d = 0;
+        for (int k = 0; k < 4; k++) { const int e = abs(s_shrRc[li][k] - s_shrRcP[li][k]); if (e > d) d = e; }
+        if (d > 256) continue;
+        const int m = d + 16;
+        int r[4] = { s_shrRc[li][0] - m, s_shrRc[li][1] - m, s_shrRc[li][2] + m, s_shrRc[li][3] + m };
+        if (r[0] < 0) r[0] = 0; if (r[1] < 0) r[1] = 0; if (r[2] > s_shSize) r[2] = s_shSize; if (r[3] > s_shSize) r[3] = s_shSize;
+        memcpy(s_shrRcB[li], r, sizeof r);
+        s_shrStB[li] = SHR_RECT;
+    }
+    if (have) { memcpy(s_shrStP, s_shrSt, sizeof s_shrStP); memcpy(s_shrRcP, s_shrRc, sizeof s_shrRcP); }
+    s_shrPrevOk = have;
+}
 /* 10.10.2026 (DC_HZ, кадры с частотой монитора): кадр A рисуется с камерой на момент своего показа - доля пути Dp -> D
  * задаётся из main.cpp перед dcvk_render и действует на один кадр (как у кадра B: основной проход, свечение, отражения,
  * объёмный свет). 0 - как раньше, без поправки. */
 static float s_frame_alpha = 0.f, s_frame_alpha_used = 0.f;
 extern "C" void dcvk_set_frame_alpha(float a) { s_frame_alpha = (a > 0.f && a < 1.f) ? a : 0.f; }
 extern "C" float dcvk_frame_alpha_used(void) { return s_frame_alpha_used; }   /* какую долю кадр A применил на деле */
+/* ⭐ 25.11.2026 ночь - КАДРЫ УДЕРЖАНИЯ НА ПОДГРУЗКЕ КОМНАТЫ НА ЛЕСТНИЦЕ (DC_STAIRS_BURST_SHOW, memory.c dc_stairs_burst_show_on;
+ * main.cpp bshow_frame; игрок: «так и не убрал рывок камеры. При подъемах, спусках по лестницам»). Прогон смены комнаты
+ * (около 60-80 мс) экран стоял, а камера крутилась дальше - по журналу копии слота 38 первый кадр после прогона догонял её
+ * рывком (пропуск 77 мс, скорость глаза 39 -> 0.8 -> 20 -> 41 ед. за такт). Фаза 0 - обычный показ: warp_pc_make только
+ * запоминает курс и наклон показанной камеры и живую орбиту (memory.c dc_nots_cam_get). Фаза 1 - кадры удержания на прогоне
+ * (снимок последнего кадра, видеокарта и VRAM на прогоне не меняются): показанная камера поворачивается вокруг своего пивота
+ * на ход живой орбиты с прошлого показанного кадра (мышь, стик). Фаза 2 - стыковка после прогона: разница курса и наклона
+ * показанного и настоящей камеры уходит экспонентой за DC_STAIRS_BURST_SHOW_TAU мс (60); разница больше 0.5 рад - смена
+ * ракурса, без стыковки. */
+struct BShow { int ph, first, have, hold; double sy, sp, ly, lp, ey, ep, t; long n, nd; double t1, y1, p1; };   /* t1, y1, p1 - первый кадр удержания */
+static BShow s_bs = { 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 0.0 };
+/* ⭐ 25.11.2026 ночь (DC_STAIRS_BURST_SHOW_EDGES; прогон rr_bs7, курс показанной камеры по кадрам; игрок: «И так и не убрал рывок
+ * камеры. При подъемах, спусках по лестницам...»). Края кадров удержания. Обычный показ (кадры между тактами) ведёт камеру по пути
+ * двух тактов игры и от живой орбиты отстаёт на такт (30 Гц: около 0.024 рад при повороте 0.72 рад/с). Первый кадр удержания брал
+ * живую орбиту и срезал это отставание разом: 0.016 рад за 5.7 мс при обычных 0.0044 за кадр. Теперь первый кадр удержания - путь
+ * кадра A на своё обновление, как у обычного показа, а дальше ход орбиты с него (отставание на прогоне то же, что до него).
+ * Первый кадр стыковки брал ход живой орбиты с последнего кадра удержания, а после прогона орбита снова идёт шагами развёрток
+ * (0.012 рад за шаг): 0.0135 рад за 9.4 мс, потом пять кадров медленнее. Теперь он идёт со скоростью кадров удержания (ход с первого
+ * до последнего, не короче 20 мс), разница с настоящей камерой уходит, как была. =0 - как было. */
+static int bshow_edges_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_STAIRS_BURST_SHOW_EDGES"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+extern "C" int dc_stairs_burst_show_on(void);
+extern "C" void dc_nots_cam_get(float* yaw, float* pitch, float* dist);
+static double bshow_tau(void) {
+    static double t = -1.0;
+    if (t < 0.0) { const char* e = getenv("DC_STAIRS_BURST_SHOW_TAU"); t = e ? atof(e) : 60.0; if (t < 1.0) t = 1.0; }
+    return t;
+}
+static double bs_wrap(double a) {
+    const double P = 3.14159265358979323846;
+    while (a > P) a -= 2.0 * P;
+    while (a < -P) a += 2.0 * P;
+    return a;
+}
+extern "C" void dcvk_bshow_phase(int ph) {   /* main.cpp: 1 - начало кадров удержания, 2 - прогон кончился (стыковка) */
+    if (ph == 1 && s_bs.ph != 1) { s_bs.ph = 1; s_bs.n = 0; }
+    else if (ph == 2 && s_bs.ph == 1) { s_bs.ph = 2; s_bs.first = 1; s_bs.nd = 0; }
+    else if (ph == 0) s_bs.ph = 0;
+}
 /* ⭐ 25.10.2026 - ВХОДЫ ПЕРЕПРОЕЦИРОВАНИЯ ОДНИМ СНИМКОМ (игрок: «процессор и видеокарта одновременно»). Камеры Dp и D, её
  * курс, прицел, кости рук - состояние игры (memory.c, pt_anim.c, pt_renderer.c), которое эмуляция следующего такта
  * перезаписывает. Поток показа (main.cpp DC_PRESENT_THREAD) рисует кадры между тактами вместе с эмуляцией - он берёт эти
@@ -8899,7 +14008,9 @@ extern "C" float dcvk_frame_alpha_used(void) { return s_frame_alpha_used; }   /*
 struct ActIn {
     unsigned mask, model, sig; int kind, nn, dh, load; int scl[3]; signed char par[ACTW_NMAX];
     float r[ACTW_NMAX][9], t[ACTW_NMAX][3], D[9], T[3];
+    int mh; unsigned m[3];                                  /* 24.11: его анимация - клип, такт, смешивание игры (pt_act_get_motion) */
 };
+static const int WG_SL = 8;                                 /* 25.11 вечер (DC_WARP_QS_GLIDE): камер тактов в срезе одной пары */
 struct WarpIn {
     int cams; float Nr[9], er[3], tr[3], Nn[9], en3[3], tn[3]; unsigned long long fr, fn;   /* dc_nots_warp_cams */
     int aim, tank, strafe, turn; float dcam, dher;           /* прицел, Tank / RE4, стрейф, её поворот (dc_nots_warp_turn) */
@@ -8909,12 +14020,66 @@ struct WarpIn {
     int okW; float rw[9], tw[3];                            /* корпус прохода A «миром» (строка armwarp) */
     int actOn; unsigned actMask; ActIn act[2][ACTW_SLOTS];  /* 29.10: враги и NPC проходов A и N (DC_ACTOR_WARP); маска - кадр A */
     int pwN, dnN; unsigned char pwOk[PIECEW_ROWS]; unsigned pwGp[PIECEW_ROWS];   /* 30.10: куски туннеля (pt_piece_get), dnN - есть D N */
+    int pwTread;                                            /* 21.11 вечер: 1 - комната дорожки, 0 - куски, что едут по комнате (двери) */
     float pwD[9], pwT[3], dN[9], tN[3];                     /* переприцел кадра A (обход) и прохода N (dc_nots_delta_next) */
     float pwRa[PIECEW_ROWS][9], pwTa[PIECEW_ROWS][3], pwRn[PIECEW_ROWS][9], pwTn[PIECEW_ROWS][3];
+    int so; float sN[9], se[3], st[3], sa0;                 /* 13.11 (4c): своё начало пути камеры этой пары (dcvk_warp_cont_arm) */
+    int gl; long long gk0, gkr; double gq0, gd0, gW;        /* 25.11 вечер (DC_WARP_QS_GLIDE): плавный возврат показа; камеры тактов gk0.. */
+    float gN[WG_SL][9], ge[WG_SL][3], gt[WG_SL][3];
+    int hl, hon; float lr[3], ln[3];                        /* 25.11 вечер (DC_WARP_HER_OWN): лаг камеры на Dp и D (memory.c dc_nots_warp_lag) */
+    int mhA, mhN; unsigned mA[6], mN[6];                    /* 24.11: её анимация проходов A и N (pt_skel_get_motion) */
+    int rv, kP, dhP, mhP; unsigned okP, mP[6];              /* 28.11 (DC_PICKUP_POSE_BLEND): поза картинки под окном - начало пути */
+    float rP[16][9], tPb[16][3], dP9[9], tPd[3];            /* её кости прохода картинки (вид GTE) и его переприцел в нашу камеру */
+    int hold, cut;                                          /* 06.12.2026 (DC_ORIG_CUT_HOLD): настоящая смена ракурса - камера стоит */
+    int hgo; float hN[9], he[3];                            /* 08.12.2026 (DC_ORIG_CUT_HOLD_GO): при hold - конец пути показанной камеры */
 };
+/* 13.11 (4c): начало пути камеры одной пары после ускоренной загрузки оружия (dcvk_warp_cont_arm) */
+static struct { int on; unsigned long long fr, fn; float N[9], e[3], t[3], a0;
+                int gl; long long gk0, gkr; double gq0, gd0, gW; float gN[WG_SL][9], ge[WG_SL][3], gt[WG_SL][3]; } s_wo;   /* 25.11 вечер: gl */
 static void warp_in_take(WarpIn* w);
 static int warp_pc_make(float alpha, float wpc[16], int* stand, int dbg, double* o_ang, double* o_de, double* o_dt,
                         unsigned long long* o_fr, unsigned long long* o_fn, const WarpIn* in = nullptr);
+/* ⭐ 06.12.2026 - ВХОДЫ КАДРОВ МЕЖДУ ТАКТАМИ - ОТ ИХ КАДРА A (DC_WARP_IN_FRAME_A; игрок, слот 37 = ST306, 10 рапторов: «дрожит и
+ * лагает изображение, все персонажи... чем их больше, тем больше все лагает»). Кадр B главного потока (warp_render_impl) и снимок
+ * для потока показа после кадра B (dcvk_warp_pub) брали входы перепроецирования живыми (warp_in_take): пару наших камер Dp -> D,
+ * проходы A и N её костей и врагов, куски туннеля. Пара сдвигается, когда игра считает камеру следующего кадра (memory.c, первый
+ * D флипа). В лёгкой комнате это та же развёртка, что и кадр A (кольцо r1130\rt_s64_g0: пара сменилась 73 раза, все - на кадре A),
+ * а с десятью рапторами кадр игры тяжелее, и камеру следующего кадра она считает уже к развёртке кадра B (кольцо r1203\rt_s37_ring1:
+ * 59 раз из 59 - на кадре B). Тогда кадр B и все кадры потока показа после него двигали картинку кадра A ПАРОЙ СЛЕДУЮЩЕГО ТАКТА:
+ * на ровном повороте шаг тот же и ошибки не видно, а на каждом изменении скорости поворота - скачок. Сдвиг показанных кадров
+ * (ringshift2.py, верхняя полоса): на старте поворота кадр B -154 и -180 px при ровном шаге -30, следующий кадр A +220 и +218 px
+ * назад; на остановке наоборот (кадр A -220 вперёд). Враги и её кости между тактами шли от прохода N к следующему поверх вершин
+ * прохода A. Теперь входы снимаются вместе со снимком вершин кадра A (конец его рендера) и держатся до следующего кадра A: кадр B
+ * и снимок потока показа берут их. Где пара на кадре B та же (лёгкая комната), ничего не меняется. DC_WARP_IN_FRAME_A=0 - как было. */
+static WarpIn s_wiA;
+static unsigned long long s_wiAFrame = ~0ull;
+static int wia_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DC_WARP_IN_FRAME_A"); v = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "warp: the frames between ticks take their inputs (our two cameras, the passes of her bones and of the "
+                             "enemies, the pieces) from their frame A and keep them till the next frame A (DC_WARP_IN_FRAME_A=%d; 0 - "
+                             "as before: live, after a heavy game frame already the next tick's pair)%c", v, 10);
+    }
+    return v;
+}
+static const WarpIn* wia_get(void) { return (wia_on() && s_wiAFrame == s_wsnap.frame) ? &s_wiA : nullptr; }
+/* ⭐ 06.12.2026 - ПЕРВЫЙ КАДР НОВОГО РАКУРСА (main.cpp DC_CUT_PRESENT_VSYNC; игрок, слот 32: «меняется не одним кадром, не
+ * полностью... Что-то еще мелькает»). Пара камер кадра A - настоящая смена ракурса (memory.c dc_nots_warp_cams_hc, cut): следующий
+ * кадр A - первый кадр нового ракурса (dcvk_canvas_cut), его показ ждёт обновления монитора. */
+extern "C" int dc_nots_warp_cams_hc(float Nr[9], float er[3], float tr[3], float Nn[9], float en_[3], float tn[3],
+                                    unsigned long long* flip_r, unsigned long long* flip_n, int* hold_o, int* cut_o);
+extern "C" int dc_nots_warp_hold_go(float Nx[9], float ex[3]);   /* 08.12.2026 (DC_ORIG_CUT_HOLD_GO, memory.c) */
+static unsigned long long s_cutNext = ~0ull, s_cutCanvas = ~0ull;
+static void cut_canvas_mark(void) {                                 /* конец рендера кадра A, после s_wsnap.frame++ */
+    if (s_wsnap.frame == s_cutNext) s_cutCanvas = s_wsnap.frame;
+    int cut = 0;
+    if (const WarpIn* wa = wia_get()) cut = wa->cut;
+    else { float a9[9], a3[3], b3[3], c9[9], c3[3], d3[3]; int h = 0;
+           dc_nots_warp_cams_hc(a9, a3, b3, c9, c3, d3, nullptr, nullptr, &h, &cut); }
+    if (cut) s_cutNext = s_wsnap.frame + 1;
+}
+extern "C" int dcvk_canvas_cut(void) { return s_wsnap.frame == s_cutCanvas; }
 /* ⭐ 12.10.2026 — БЛЕСК ПРЕДМЕТОВ (игрок: «раз в 5 секунд волной подсвечивает предметы, как в Resident Evil»; опция GAME ->
  * Item Highlight, main.cpp g_dc_item_glint). Блок теней 456..459 (dc_raster.frag sh.glint): x сила (0 - полосы нет), y где полоса
  * вдоль диагонали предмета (0..1; до и после прохода - за краем), z общий отсвет за проход (0..1..0), w полуширина полосы. Период
@@ -8960,6 +14125,7 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         s_draws.insert(s_draws.end(), s_semiLate.begin(), s_semiLate.end());
         s_semiLate.clear();
     }
+    bf_frame(s_vmap);   /* 01.12.2026 ночь: кровь игры под полом нашей комнаты - на пол по глубине (DC_BLOOD_ON_FLOOR) */
     if (!raster_init_impl()) return nullptr;
     int w = dcvk_target_w(dispW, scale), h = dispH * scale;   /* 10.10: ширина по форме картинки */
     if (w <= 0 || h <= 0) return nullptr;
@@ -9053,6 +14219,35 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         }
         if (mi >= 0) {
             drawFrom = s_marks[mi].draws;
+            /* ⭐ 27.11.2026 (игрок, слот 62: «Карта может быть смещена немного на пиксель относительно друг друга, типа
+             * относительно обводки и фона обводки этой»; «после кат-сцены, когда сразу переводит на эту камеру
+             * автоматически в сцене, она вот так разъезжена, она разъезжается немножечко»). Журнал растра его сессии: все
+             * кадры карты - смешанный поток («6 submissions, tail-only from draw 1 (verts 3738..5598, mark 5 of 6)»: в
+             * одном показе 2-3 сборки карты), и треугольники хвоста слились в draw, начатый ДО отметки (слияние в
+             * dcvk_push_tri на начало сборки не смотрит). drawFrom указывал за этот draw - из кадра не рисовалось ничего,
+             * игрок видел только фон из видеопамяти, где программный растр клал заливки на точку правее и ниже обводки.
+             * Теперь draw, через который проходит отметка, делится на голову до неё и хвост от неё - хвост рисуется
+             * целиком, как задумано правилом. DC_MIXED_TAIL_SPLIT=0 - как было. */
+            { static int tsplit = -1;
+              if (tsplit < 0) { const char* e = getenv("DC_MIXED_TAIL_SPLIT"); tsplit = (e && *e == '0') ? 0 : 1; }
+              const int mv = s_marks[mi].verts;
+              if (tsplit && drawFrom > 0 && drawFrom <= (int)s_draws.size()) {
+                  Draw& hd = s_draws[(size_t)drawFrom - 1];
+                  if (hd.mesh < 0 && hd.first < mv && hd.first + hd.count > mv) {
+                      Draw tl = hd;                                  /* хвост - те же свойства, вершины от отметки */
+                      tl.first = mv;
+                      tl.count = hd.first + hd.count - mv;
+                      hd.count = mv - hd.first;                      /* голова - до отметки (ссылка - до вставки) */
+                      s_draws.insert(s_draws.begin() + drawFrom, tl);
+                      for (int k = mi + 1; k < s_markCount; k++)
+                          if (s_marks[k].draws >= drawFrom) s_marks[k].draws++;
+                      if (s_submitMarkDraws >= drawFrom && s_submitMarkVerts > mv) s_submitMarkDraws++;
+                      static long nsp = 0;
+                      if (++nsp <= 20 || nsp % 1000 == 0)
+                          rlog("[VKR] mixed stream: draw %d crosses the mark at vert %d - split, the tail drawn from its "
+                               "start (#%ld; DC_MIXED_TAIL_SPLIT=0 - as before)\n", drawFrom - 1, mv, nsp);
+                  }
+              } }
             voteLow  = s_vertsLow  - s_marks[mi].low;
             voteHigh = s_vertsHigh - s_marks[mi].high;
             rlog("[VKR] mixed stream: %d submissions, tail-only from draw %d "
@@ -9066,7 +14261,8 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                  "(verts %d..%d)\n", s_submits, drawFrom, s_submitMarkVerts, s_nverts);
         }
     }
-    dcvk_primdump_write(drawFrom);   /* one-shot forensic CSV if armed */
+    if (!dcvk_primdump_late()) dcvk_primdump_write(drawFrom);   /* one-shot forensic CSV if armed */
+    dcvk_pv_card_scan(drawFrom, dispW, dispH);   /* 21.11.2026 (E): окно подобранного предмета - картинка и буквы сообщения */
     { /* ВРЕМЕННО (22.09): состав каждого отрисованного кадра — DC_FRAME_DBG=1 */
       static int fdbg = -1; static long nfd = 0;
       if (fdbg < 0) { const char* e = getenv("DC_FRAME_DBG"); fdbg = (e && *e == '1') ? 1 : 0; }
@@ -9167,11 +14363,40 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
      * the display column black, on top of the whole stream. Remember the
      * frame's flatness for the next frame's push-time decisions. */
     {
-        int had3d = 0;
-        for (size_t di = (size_t)drawFrom; di < s_draws.size() && !had3d; di++) {
-            int k = s_draws[di].kind;
-            if (k == 0 || (k >= 2 && k < 6)) had3d = 1;
+        int had3d = 0, had3dSolid = 0;
+        for (size_t di = (size_t)drawFrom; di < s_draws.size() && !had3dSolid; di++) {
+            const Draw& dd = s_draws[di];
+            int k = dd.kind;
+            if (k == 0 || (k >= 2 && k < 6)) { had3d = 1; if (!dd.late || dd.room) had3dSolid = 1; }
         }
+        /* ⭐ 28.11.2026 (игрок, слот 62: «Сразу после сценки с переходом в карту есть мусорный кадр, надо от него
+         * избавиться»). Замер (копия слота 62, DC_ORDER_DBG=1, DC_CARRY_LOG=1): render 576 - первый кадр карты, плоский;
+         * render 577 - второй кадр карты: сама карта (интерфейс) и 12 draw с глубиной - зелёная лампа комнаты (эффект мира
+         * игры, полупрозрачный квад с w от GTE: пары «непрозрачная часть + B+F/4», отложенные late). Игра в такте смены
+         * экрана ещё раз отправила эффекты мира в кадр экрана карты. Из-за них кадр считался кадром мира: правило 19.11
+         * (DC_ROOM_CARRY_WORLD) переносило в него комнату прошлого показа (её взяли из кадра 576 - обход до отметки сборки
+         * с камерой экрана карты, y -91178..64370), а вывод решал «wide 16:9». С 27.11 (DC_CAM_TAKEOVER_MENU) кадры меню
+         * показываются, и этот кадр стал виден. Общее правило: на экране 5 игры (инвентарь, карта, аварийный ящик - экран
+         * игры вместо мира) кадр, в котором с глубиной только отложенные полупрозрачные пары игры (эффекты мира - блики,
+         * лампы), - плоский, как и весь экран: мир - это непрозрачная геометрия с глубиной (комната, Регина, враги) или
+         * наша комната. Экран 4 (сцена проигрыша) - 3D, не трогается; в мире (3) и прочих экранах - как было.
+         * DC_FLAT_SCREEN_FX=0 - как было. */
+        {   static int fxf = -1;
+            if (fxf < 0) { const char* e = ::getenv("DC_FLAT_SCREEN_FX"); fxf = (e && *e == '0') ? 0 : 1; }
+            if (fxf && had3d && !had3dSolid) {
+                const uint8_t* rfx = memory_get_ram_ptr();
+                if (rfx && rfx[0xB7878] == 5) {
+                    had3d = 0;
+                    static long said = 0;
+                    if (++said <= 20 || said % 500 == 0) {
+                        int nl = 0;
+                        for (size_t di = (size_t)drawFrom; di < s_draws.size(); di++) if (s_draws[di].late) nl++;
+                        std::fprintf(stderr, "raster: game screen 5 (inventory, map, box) - the only depth-tested primitives are the "
+                                             "world's see-through effects (%d late draws) - a flat frame like the screen "
+                                             "(DC_FLAT_SCREEN_FX=0 - as before) #%ld%c", nl, said, 10);
+                    }
+                }
+            } }
         static int sq_env = -1;
         if (sq_env < 0) {
             const char* e = ::getenv("DC_UI_SQUEEZE");
@@ -9281,7 +14506,8 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
             }
             { int fs = s_fontSqN, ff = s_fontFlatN;             /* 27.09: буквы кадра после решения кадра — сжаты или нет */
               for (const SqzCand& c : s_sqzCands) if (c.font) { if (c.sq_now == 1) fs++; else ff++; }
-              if (fs + ff > 0) s_fontSqPrev = (fs > ff) ? 1 : 0; }
+              if (fs + ff > 0) s_fontSqPrev = (fs > ff) ? 1 : 0;
+              s_fontLastN2 = s_fontLastN; s_fontLastN = fs + ff; }   /* 27.11: см. dcvk_font_recent */
             if (dc_aspdbg())
                 std::fprintf(stderr, "aspdbg: render had3d=%d copyflat=%d flat=%d hint=%d pb=%d run=%d scr=%d cands=%d flipped=%d draws=%d%c",
                              had3d, copyflat, flat, (s_prev_copyflat || s_prev_no3d) ? 1 : 0, s_pb_frame, pb_run, scrpb,
@@ -9359,6 +14585,17 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     const int maskFrame = aoFrame || volFrame || aaMode;
     if (s_shUboMap) {                                /* плоскость и параметры отражения — в блок теней (dc_raster.frag) */
         for (int i = 0; i < 4; i++) s_shUboMap[120 + i] = s_rfPlane[i];
+        s_shUboMap[460] = s_rfCull;                  /* 04.11.2026: rfx.x - отсечение пола проходом отражения */
+        /* ⭐ 20.11.2026 ночь (игрок: «два источника света... ослабляют тени, исходящие от персонажа, от каждого из них. Они, это
+         * мультипликация, но на ослабление тени»): rfx.y = 1 - там, где тени разных ламп легли друг на друга, они умножаются
+         * ((1 - доля A) x (1 - доля B)); каждая - по-прежнему доля света своей лампы (dc_raster.frag «ДОЛЯ СВЕТА»).
+         * DC_SHADOW_MUL=0 - доли складываются (1 - A - B), как было */
+        { static float s_shMul = -1.f;
+          if (s_shMul < 0.f) { const char *e = getenv("DC_SHADOW_MUL"); s_shMul = (e && *e == '0') ? 0.f : 1.f;
+              std::fprintf(stderr, "shadow: where the shadows of different lamps overlap they multiply, each one only its lamp's share"
+                                   " of the light - %s (DC_SHADOW_MUL=0 - the shares add up, as before)%c", s_shMul > 0.5f ? "on" : "off", 10); }
+          s_shUboMap[461] = s_shMul; }
+        s_shUboMap[462] = spec_veil_on() ? 1.f : 0.f;   /* 08.12.2026 ночь: rfx.z - блики материалов под пеленой игры (DC_SPEC_VEIL) */
         /* 29.09 поздно: rfc.x/.y (были не заняты) — время и сила мигания текстуры, выделенной в приложении («Найти в игре»,
          * dc_highlight_user.cfg -> бит 19 страницы, dc_raster.frag «ПОДСВЕТКА ТЕКСТУРЫ»). DC_HL_TEX — сила (0.22; 0 — выкл) */
         static float s_hlStr = -1.f;
@@ -9391,10 +14628,12 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     s_mpfFrame = mpfFrame;
     /* 27.09 (2): тени без зерна — пирамида карт теней ламп (объекты собираются до записи команд) */
     const int spfFrame = s_shOk && s_shN > 0 && s_spfWant && s_spfMask && s_shUboMap && spfEnsure();
-    VkPipeline* const P  = (msN > 1) ? s_pipesMS : raster_pipes_1x();   /* 30.10.2026: без вспышки - набор без её рельефа */
+    VkPipeline* P  = (msN > 1) ? s_pipesMS : raster_pipes_1x();   /* 30.10.2026: без вспышки - набор без её рельефа */
     const VkPipeline  BG = (msN > 1) ? s_bgPipeMS : s_bgPipe;
 
     trep_frame_prepare();     /* 05.10: образы текстур PNG из mods, декодированных к этому кадру (до записи команд) */
+    s_lmUpFrame = 0;
+    lm_frame_prepare();       /* 09.11 (пункт 3): готовая карта запечённого света - в образы видеокарты */
     cmdBegin();
     pp_ts_reset();
     pp_ts(3);                 /* 09.10: начало кадра на GPU (DC_VK_STAGES) */
@@ -9451,6 +14690,7 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     font_stage_sync();        /* 29.10.2026 (async): копия атласа - в промежуточный буфер (кадра в полёте нет) */
     fontHiresUpload(s_cmd);   /* hi-res атлас шрифта, если пришёл новый */
     trep_frame_upload(s_cmd); /* 05.10: и текстуры PNG из mods */
+    lm_frame_upload(s_cmd);   /* 09.11 (пункт 3): и карта запечённого света */
     if (s_prevImg && !s_prevOnGpu) {   /* 15.09: новый образ прошлого кадра — сразу в SHADER_READ_ONLY */
         VkImageMemoryBarrier pb{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
         pb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9490,8 +14730,20 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
      * (обычно 0,256), и восстановленная видовая точка уезжала на четверть
      * экрана: тень ложилась мимо, хотя карта была верной. */
     const int glLightFrame = fxWorld && g_dc_gfx_materials && s_pp[PP_GL_LON] > 0.5f;   /* 25.09 поздно: свет от светящихся текстур */
-    if (s_shUboMap) gl_set_count(0);
-    if ((s_shOk && s_shN > 0) || s_flOn || glowFrame || reflFrame || glLightFrame || specFrame) {   /* 25.09: видовая точка нужна и вспышке, свечению, отражению, бликам */
+    if (s_shUboMap) { gl_set_count(0); lm_ubo_off();          /* 09.11 (пункт 3): карту запечённого света включает gl_room_out; */
+        if (lm_relight_frame() && !s_lmUpFrame) {            /* 10.11: у комнаты свой свет - карта relight; вечер: при входе - в этом же */
+            lm_frame_prepare();                               /* кадре (копии карты ещё не записаны, проход кадра не начат; */
+            lm_frame_upload(s_cmd);                           /* набор s_dset в этих командах ещё не привязан) */
+            lm_ubo_off();
+            lm_relight_frame();
+        }
+        rl_chr_frame(); }                                     /* 10.11 ночь: свет ламп комнаты на персонажах (гладкие нормали) */
+    sm_nrm_frame();                                           /* 13.11 ночь: гладкие нормали вещи комнаты из списка DC_SMOOTH_EDGES */
+    if (dcvk_primdump_late()) dcvk_primdump_write(drawFrom);  /* 09.12.2026: дамп с нормалями этого прохода (DC_PRIMDUMP_LATE=1) */
+    /* 10.11 ночь: карта света (relight, светильники) тоже берёт видовую точку (dc_raster.vert needView): без теней, вспышки и Materials
+     * проекция wp не уходила в шейдер, точка была без неё */
+    const bool lmWp = s_shUboMap && s_shUboMap[SH_UBO_LM] > 0.5f;
+    if ((s_shOk && s_shN > 0) || s_flOn || glowFrame || reflFrame || glLightFrame || specFrame || lmWp) {   /* 25.09: видовая точка нужна и вспышке, свечению, отражению, бликам */
         int dox = 0, doy = 0; gpu_get_draw_offset(&dox, &doy);
         { static int fd = -1; static long nf = 0;       /* DC_SHCAM_DBG=1: сдвиг рисования против вершин кадра */
           if (fd < 0) { const char* e = getenv("DC_SHCAM_DBG"); fd = (e && *e == '1') ? 1 : 0; }
@@ -9537,6 +14789,82 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
               }
           } }
     }
+    if (s_shUboMap) s_shUboMap[664] = 0.f;   /* 26.10.2026: кадр A - без пар кусков (их ставит только кадр между тактами) */
+    /* 10.10.2026 (DC_HZ): кадр A с камерой на момент показа - только кадр мира, как у снимка для кадра B
+     * 04.11.2026 (слот 19): до прохода карты теней - заслонившим та же доля пути (sh_layers_record) */
+    float wpcA[16]; int warpA = 0; unsigned long long frA = 0, fnA = 0;   /* 25.11 вечер (dev): пара камер кадра A - строке hervtx */
+    const int tfa = dc_tick_frame_alpha();               /* 29.11.2026 (слот 79): своя камера кадра такта - и с ячейками в кадре */
+    if ((s_frame_alpha > 0.001f || s_wo.on || s_bs.ph == 2) && g_pt_proj_h > 0.f && !s_flat_frame && !s_frameCopy && !s_prev_copyflat && !s_mon_frame &&   /* 13.11 (4c): и своё начало пути; 25.11 ночь: и стыковка DC_STAIRS_BURST_SHOW */
+        (s_scaps.empty() || tfa)) {
+        int had3dA = 0;
+        for (size_t di = (size_t)drawFrom; di < s_draws.size() && !had3dA; di++) { int k = s_draws[di].kind; if (k == 0 || (k >= 2 && k < 6)) had3dA = 1; }
+        int standA = 0;
+        s_awLive = 1;                                    /* 29.10.2026 (разбор 1): кадр A - маска актёров его живого потока */
+        const int warpOkA = had3dA && warp_pc_make(s_frame_alpha, wpcA, &standA, 0, nullptr, nullptr, nullptr, &frA, &fnA, nullptr);
+        s_awLive = 0;
+        if (warpOkA && !standA) {
+            int dxA = 0, dyA = 0; gpu_get_draw_offset(&dxA, &dyA);
+            wpcA[12] = g_pt_proj_ofx + (float)dxA; wpcA[13] = g_pt_proj_ofy + (float)dyA;
+            wpcA[14] = g_pt_proj_h; wpcA[15] = g_pt_proj_h * dc_ws_sq();
+            warpA = 1;
+        }
+    }
+    /* 29.11.2026 (слот 79, dc_tick_frame_alpha): нашей камеры нет (сцена с камерой игры, двери) - пары кусков кадра такта на его
+     * долю пути: та же сборка, что снимок отдаст кадрам между тактами (проход кадра A и следующий такт уже посчитаны), строки - в
+     * общий UBO (кадры между тактами ставят свои под тем же замком), камера - единичная с перепроецированием. Карта теней - такта,
+     * как у кадров между тактами с парами. Пар нет или ни один кусок не движется - кадр такта как был. */
+    int pairA = 0;
+    if (!warpA && tfa && s_frame_alpha > 0.001f && s_shUboMap && g_dc_pair_track && g_pt_proj_h > 0.f && !s_flat_frame && !s_frameCopy &&
+        !s_prev_copyflat && !s_mon_frame) {
+        static int pen = -1, pdb = -1;
+        if (pen < 0) { const char* e = getenv("DC_PAIR_WARP"); pen = (e && *e == '0') ? 0 : 1;
+                       e = getenv("DC_PAIR_DBG"); pdb = e ? atoi(e) : 0; }
+        int had3dP = 0;
+        for (size_t di = (size_t)drawFrom; di < s_draws.size() && !had3dP; di++) { int k = s_draws[di].kind; if (k == 0 || (k >= 2 && k < 6)) had3dP = 1; }
+        int dxP = 0, dyP = 0; gpu_get_draw_offset(&dxP, &dyP);
+        const float oxP = g_pt_proj_ofx + (float)dxP, oyP = g_pt_proj_ofy + (float)dyP, HP = g_pt_proj_h, HsP = g_pt_proj_h * dc_ws_sq();
+        int standP = 0;
+        const int okP = pen && had3dP && pair_build(g_dc_dma_pass, s_wsnap.frame + 1, s_draws, oxP, oyP, HP, HsP);
+        if (okP && pair_pc_make(s_frame_alpha, wpcA, s_shUboMap + 668, &standP) && !standP) {
+            wpcA[12] = oxP; wpcA[13] = oyP; wpcA[14] = HP; wpcA[15] = HsP;
+            pair_ubo_put(s_frame_alpha, 2);
+            pairA = 1;
+        }
+        if (pdb >= 1) { static long nl = 0; static int lastA = -1;
+            if (pairA != lastA || ++nl % 120 == 0 || pdb >= 3) { lastA = pairA;
+                std::fprintf(stderr, "pairwarp-a: f=%llu alpha %.3f pass %d frame %llu built %d stand %d -> %s%c", (unsigned long long)s_frame_count,
+                             s_frame_alpha, g_dc_dma_pass, s_wsnap.frame + 1, okP, standP, pairA ? "pairs at the tick frame's fraction" : "as the tick", 10); } }
+    }
+    /* 29.11.2026 (слот 79, dc_tick_frame_alpha): квад ячейки «третьей энергии» кадра такта - на его доле пути от квада A (начало пути
+     * такта) к кваду B, как у кадров между тактами (dc_scap_alpha): вершины - здесь, место для захвата и констант - в проходе ниже;
+     * снимку - исходные вершины квада A (s_scapA0) */
+    s_scapA0.clear(); s_scapA0of.assign(s_scaps.size(), -1); s_scapA0b.assign(s_scaps.size(), -1); s_scapAA = 0.f;
+    if (tfa && s_frame_alpha > 0.001f && s_vmap && !s_scaps.empty()) {
+        const float aS = s_frame_alpha > 1.f ? 1.f : s_frame_alpha;
+        for (size_t j = 0; j < s_scaps.size(); j++) {
+            const Scap& q = s_scaps[j];
+            if (q.ab != 2 || q.pa <= 0 || (size_t)q.pa > s_scaps.size() || q.vq < 0 || q.vq + 6 > s_nverts) continue;
+            const size_t ia = (size_t)q.pa - 1;
+            const Scap& qa = s_scaps[ia];
+            if (qa.ab != 1 || qa.vq < 0 || qa.vq + 6 > s_nverts || s_scapA0of[ia] >= 0) continue;
+            s_scapA0of[ia] = (int)s_scapA0.size(); s_scapA0b[ia] = (int)j;
+            float* va = s_vmap + (size_t)qa.vq * VERT_FLOATS;
+            const float* vb = s_vmap + (size_t)q.vq * VERT_FLOATS;
+            s_scapA0.insert(s_scapA0.end(), va, va + 6 * VERT_FLOATS);
+            for (int i = 0; i < 6; i++) {
+                float* dv = va + i * VERT_FLOATS; const float* sv = vb + i * VERT_FLOATS;
+                dv[0] += (sv[0] - dv[0]) * aS; dv[1] += (sv[1] - dv[1]) * aS;        /* место */
+                dv[9] += (sv[9] - dv[9]) * aS; dv[10] += (sv[10] - dv[10]) * aS;     /* сдвиг центра (x16 + 32768) */
+            }
+        }
+        if (!s_scapA0.empty()) s_scapAA = aS;
+    }
+    if (hervtx_dbg()) { int dxH = 0, dyH = 0; gpu_get_draw_offset(&dxH, &dyH);   /* 25.11 вечер (dev) */
+                        hervtx_take(s_vmap, s_rvMap, s_nverts);
+                        hervtx_log('A', wpcA, warpA, s_frame_alpha, frA, fnA, g_pt_proj_ofx + (double)dxH, g_pt_proj_ofy + (double)dyH); }
+    s_frame_alpha_used = (warpA || pairA || s_scapAA > 0.f) ? s_frame_alpha : 0.f;
+    s_frame_alpha = 0.f;
+    s_shxLast = 0;
     if (s_shOk && s_shN > 0) {
         /* 25.09 ночь (игрок: «за кадром полигоны персонажей режутся и с ними режется их тень»): полигоны персонажей, которые
          * игра не рисует (за краем кадра, спиной к камере), дописываются за вершинами кадра — ни один draw их не касается,
@@ -9553,45 +14881,16 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                 occ_note(shxCpu.data(), nShx);
             }
         }
-        VkViewport svp{ 0.f, 0.f, (float)s_shSize, (float)s_shSize, 0.f, 1.f };
-        VkRect2D ssc{ { 0, 0 }, { (uint32_t)s_shSize, (uint32_t)s_shSize } };
-        VkDeviceSize soff = 0;
-        /* ⛔ 18.09 вечер: слои проходим ВСЕ, даже пустые. Слой, который в этом
-         * кадре не рисовали, держит мусор видеопамяти, а шейдер читает его,
-         * как только ламп стало больше — по кадру расползались чёрные блоки. */
-        for (int li = 0; li < SH_MAX; li++) {
-            /* номер лампы едет в свободном поле wd.w — из него вершинная
-             * ступень берёт матрицу этой лампы; wp нужен ей для восстановления
-             * видовой точки (обычный кадр этот блок обнуляет) */
-            const float idx = (float)li;
-            vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               108, 4, &idx);
-            vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               112, 16, s_shWp);
-            VkClearValue scv{}; scv.depthStencil = { 1.0f, 0 };
-            VkRenderPassBeginInfo srbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-            srbi.renderPass = s_shRp; srbi.framebuffer = s_shFb[li];
-            srbi.renderArea = { { 0, 0 }, { (uint32_t)s_shSize, (uint32_t)s_shSize } };
-            srbi.clearValueCount = 1; srbi.pClearValues = &scv;
-            vkCmdBeginRenderPass(s_cmd, &srbi, VK_SUBPASS_CONTENTS_INLINE);
-            vkCmdSetViewport(s_cmd, 0, 1, &svp);
-            vkCmdSetScissor(s_cmd, 0, 1, &ssc);
-            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_shPipe);
-            if (li < s_shN && s_nverts + nShx > 0) {
-                vkCmdBindVertexBuffers(s_cmd, 0, 1, &s_vbuf, &soff);
-                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_plLay, 0, 1, &s_dset, 0, nullptr);
-                vkCmdDraw(s_cmd, (uint32_t)(s_nverts + nShx), 1, 0, 0);
-            }
-            if (li < s_shN && s_shMeshPipe != VK_NULL_HANDLE)          /* 06.10.2026: меш-персонаж из mods тоже отбрасывает тень */
-                for (const Draw& dm : s_draws)
-                    if (dm.mesh >= 0 && dm.mocc) {
-                        vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_plLay, 0, 1, &s_dset, 0, nullptr);
-                        medx_record(s_cmd, s_shMeshPipe, dm);
-                    }
-            vkCmdEndRenderPass(s_cmd);
-        }
+        s_shxLast = nShx;
+        sh_layers_record(s_vbuf, s_rvBuf, (uint32_t)(s_nverts + nShx), s_shWp, (warpA && sh_warp_on()) ? wpcA : nullptr, s_draws, nullptr,
+                         s_shN);
+        if (warpA && sh_warp_on()) wpcA[7] = 2.f;          /* 04.11.2026 (слот 19): dc_raster.vert - карта на ту же долю пути */
         pp_ts(8);             /* 09.10 (2): после карт ламп (DC_VK_STAGES) */
         if (mpfFrame || spfFrame) sh_occ_rects(nShx);   /* 09.10: рамки заслонивших на слоях — луна и пирамиды только в них */
+        sh_rects_between(mpfFrame || spfFrame);          /* 04.11.2026 (слот 19): рамки кадру между тактами - с запасом на путь */
+        if (warpA && sh_warp_on() && (mpfFrame || spfFrame)) {   /* и самому кадру A, если его карта снята на долю пути (DC_HZ) */
+            memcpy(s_shrSt, s_shrStB, sizeof s_shrSt); memcpy(s_shrRc, s_shrRcB, sizeof s_shrRc);
+        }
         /* 25.09 ночь: луна гладкой тенью — её слой ужать и размыть (растр берёт с биндинга 6) */
         if (mpfFrame) {
             mpf_run((int)(s_shUboMap[115] + 0.5f));
@@ -9605,33 +14904,32 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
             s_shUboMap[368] = 1.f;
         }
     } else { pp_ts(8); pp_ts(9); }
-    pp_ts(4);                 /* 09.10: после заливок и теней (DC_VK_STAGES) */
-    if (s_shUboMap) s_shUboMap[664] = 0.f;   /* 26.10.2026: кадр A - без пар кусков (их ставит только кадр между тактами) */
-    /* 10.10.2026 (DC_HZ): кадр A с камерой на момент показа - только кадр мира, как у снимка для кадра B */
-    float wpcA[16]; int warpA = 0;
-    if (s_frame_alpha > 0.001f && g_pt_proj_h > 0.f && !s_flat_frame && !s_frameCopy && !s_prev_copyflat && !s_mon_frame &&
-        s_scaps.empty()) {
-        int had3dA = 0;
-        for (size_t di = (size_t)drawFrom; di < s_draws.size() && !had3dA; di++) { int k = s_draws[di].kind; if (k == 0 || (k >= 2 && k < 6)) had3dA = 1; }
-        int standA = 0;
-        s_awLive = 1;                                    /* 29.10.2026 (разбор 1): кадр A - маска актёров его живого потока */
-        const int warpOkA = had3dA && warp_pc_make(s_frame_alpha, wpcA, &standA, 0, nullptr, nullptr, nullptr, nullptr, nullptr);
-        s_awLive = 0;
-        if (warpOkA && !standA) {
-            int dxA = 0, dyA = 0; gpu_get_draw_offset(&dxA, &dyA);
-            wpcA[12] = g_pt_proj_ofx + (float)dxA; wpcA[13] = g_pt_proj_ofy + (float)dyA;
-            wpcA[14] = g_pt_proj_h; wpcA[15] = g_pt_proj_h * dc_ws_sq();
-            warpA = 1;
+    /* ⭐ 24.11.2026 (слот 37): хвост отражения - куски комнаты за ближней плоскостью (pt_renderer.c rfx_add) - за хвостом shx;
+     * рисует его только проход отражения (fx_geom_pass), метки кусков - те же, что у потока (пары кадра B) */
+    s_rfxLast = 0; s_rfxN[0] = s_rfxN[1] = s_rfxN[2] = 0;
+    if (reflFrame && s_vmap && s_nverts + s_shxLast + 3 <= MAX_VERTS) {
+        const size_t rb0 = (size_t)(s_nverts + s_shxLast);
+        s_rfxLast = pt_rfx_take(s_vmap + rb0 * VERT_FLOATS, s_pvMap ? s_pvMap + rb0 : nullptr,
+                                s_rvMap ? s_rvMap + rb0 * 4 : nullptr,                 /* 08.12.2026: и HD-картинки паков */
+                                MAX_VERTS - (int)rb0, VERT_FLOATS, s_rfxN);
+        /* ⭐ 10.12.2026 (слот 19: «Все должно отображаться всегда... как с тенью»): за ним - полигоны персонажей, которые игра не
+         * нарисовала (за краем кадра, повёрнутые от камеры; pt_renderer.c pt_rshx_take) - в третью группу хвоста (непрозрачные):
+         * их рисует только проход отражения, кадру B они идут копией хвоста с метками кусков */
+        const size_t rb1 = rb0 + (size_t)s_rfxLast;
+        if ((int)rb1 + 3 <= MAX_VERTS) {
+            const int nc = pt_rshx_take(s_vmap + rb1 * VERT_FLOATS, s_pvMap ? s_pvMap + rb1 : nullptr,
+                                        s_rvMap ? s_rvMap + rb1 * 4 : nullptr, MAX_VERTS - (int)rb1, VERT_FLOATS);
+            if (nc > 0) { s_rfxLast += nc; s_rfxN[2] += nc; }
         }
     }
-    s_frame_alpha_used = warpA ? s_frame_alpha : 0.f;
-    s_frame_alpha = 0.f;
+    pp_ts(4);                 /* 09.10: после заливок и теней (DC_VK_STAGES) */
     /* 25.09 вечер: проходы отражения и свечения — до основного (основной берёт отражение с биндинга 5) */
     if (reflFrame || glowFrame) {
         float wfx[16] = { 0.f, 0.f, 0.f, 1.f,  0.f, 0.f, 0.f, 0.f,  0.f, 0.f, 0.f, 0.f,
                           s_shWp[0], s_shWp[1], s_shWp[2], s_shWp[3] };
-        if (warpA) memcpy(wfx, wpcA, sizeof wfx);
-        if (reflFrame) fx_geom_pass(2, s_draws, nullptr, (size_t)drawFrom, w, h, dispX, dispY, dispW, dispH, wfx);
+        if (warpA || pairA) memcpy(wfx, wpcA, sizeof wfx);   /* 29.11.2026: и пары кусков кадра такта (dc_tick_frame_alpha) */
+        if (reflFrame) fx_geom_pass(2, s_draws, nullptr, (size_t)drawFrom, w, h, dispX, dispY, dispW, dispH, wfx,
+                                    VK_NULL_HANDLE, nullptr, VK_NULL_HANDLE, s_rfxLast > 0 ? s_nverts + s_shxLast : -1, s_rfxN);
         if (glowFrame) fx_geom_pass(1, s_draws, nullptr, (size_t)drawFrom, w, h, dispX, dispY, dispW, dispH, wfx);
     }
 
@@ -9651,7 +14949,6 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     /* DuckStation-style true colour: full 8-bit shading, no ordered dither,
      * no 5-bit quantization. DC_TRUE_COLOR=0 restores the native look. */
     static int s_true_color = -1;
-    static int s_tex_filter = -1;
     if (s_true_color < 0) {
         const char* e = getenv("DC_TRUE_COLOR");
         s_true_color = (e && *e == '0') ? 0 : 1;
@@ -9662,8 +14959,7 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
          * restores the native point sampling. */
         /* Bilinear filtering came AFTER the reference state — native point
          * sampling is the console behaviour. DC_TEX_FILTER=1 re-enables. */
-        e = getenv("DC_TEX_FILTER");
-        s_tex_filter = (e && *e == '1') ? 1 : 0;
+        (void)tex_filt_now();                 /* 02.11.2026: фильтр - пункт меню Texture Filtering (tex_filt_now) */
     }
     /* DC_DBG_PRIM=1: primitive-ID false colouring (flat unique colour per
      * polygon, no textures/blending) — dropped polygons read as background
@@ -9733,7 +15029,8 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     if (s_uv_snap < 0) { const char* e = getenv("DC_UV_SNAP"); s_uv_snap = (e && *e == '0') ? 0 : 1; }
     float pc[8] = { (float)dispX, (float)dispY, (float)dispW, (float)dispH,
                     0.f, body_fade, s_fade_cell,
-                    (float)(s_true_color + 2 * s_tex_filter + 4 * s_dbg_prim + 64 * s_uv_snap) };
+                    (float)(s_true_color + 4 * s_dbg_prim + 64 * s_uv_snap) + tex_filt_bits()
+                    + (twz_ao_on() ? 2048.f : 0.f) };   /* ⭐ 01.12.2026 (слот 87): метка twin_lose для SSAO (dc_raster.frag aoMaskOut) */
     /* Background pass: blit the back buffer (the just-composed current
      * frame) as the base image so uploaded/copied content the prim stream
      * never carries (menu image, HUD panels) appears. Opaque untextured
@@ -9778,6 +15075,7 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         if (carry < 0) { const char* e = getenv("DC_ROOM_CARRY"); carry = (e && *e == '0') ? 0 : 1; }
         static std::vector<float> keepV;
         static std::vector<float> keepR;                /* 05.10: второй поток вершин (текстуры PNG из mods) тех же вершин */
+        static std::vector<uint32_t> keepP;             /* 09.11 (пункт 3): номера полигонов модели (старшие биты метки) */
         static std::vector<Draw>  keepD;
         static uint64_t renderNo = 0, keepNo = 0;
         static int carriedFor = 0;
@@ -9789,7 +15087,7 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
             s_lastUiDraws = nui; }                  /* 27.09 вечер: см. dcvk_last_ui_draws */
         if (carry) {
             if (haveRoomNow) {                              /* запомнить комнату этого кадра */
-                keepV.clear(); keepR.clear(); keepD.clear();
+                keepV.clear(); keepR.clear(); keepD.clear(); keepP.clear();
                 for (size_t i = 0; i < s_draws.size(); i++) {
                     const Draw& d = s_draws[i];
                     if (!d.room) continue;
@@ -9799,6 +15097,7 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                     keepV.insert(keepV.end(), s_vmap + (size_t)d.first * VERT_FLOATS,
                                  s_vmap + (size_t)(d.first + d.count) * VERT_FLOATS);
                     keepR.insert(keepR.end(), s_rvMap + (size_t)d.first * 4, s_rvMap + (size_t)(d.first + d.count) * 4);
+                    if (s_pvMap) keepP.insert(keepP.end(), s_pvMap + d.first, s_pvMap + d.first + d.count);
                 }
                 keepNo = renderNo; keepDX = dispX; keepDY = dispY;
                 {   static int clog2 = -1;
@@ -9831,7 +15130,30 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                                      nd, nui, uy0, uy1, nw, wy0, wy1, (int)(keepV.size() / VERT_FLOATS), 10);
                     }
                 }
-                if (owed && owed != carriedFor && keepNo + 1 == renderNo && !keepD.empty()
+                /* ⭐ 19.11.2026 - КОМНАТУ ПЕРЕНОСИМ ТОЛЬКО В КАДР МИРА (игрок, слот 8: «мигание» в конце сцены, «вспышка перед
+                 * показом инвентаря с предметом»). Замер (прогон s8_cl1, DC_CARRY_LOG=1, DC_PASSDBG=1): f3087 сцена кончилась,
+                 * последний проход мира 1359, комнату в нём забрали мы; f3094 первый кадр экрана предмета; f3099 второй -
+                 * owed 1360, в потоке один кусок интерфейса (had3d 0), и сюда легла комната прошлого показа: под окном
+                 * предмета на один кадр игры (3 развёртки при 20 к/с) пол, стены, стеклянный стол. Причина общая: номер прохода
+                 * (g_dc_pass_id) растёт только на проходах мира (хук камеры оркестратора), а плоский экран (инвентарь, предмет,
+                 * карта) игра рисует без них - его таблицы уходят в DMA с номером последнего прохода мира (g_dc_dma_pass), и
+                 * dc_room_owed() принимает таблицу инвентаря за таблицу мира, из которой мы забрали комнату. В журналах всех
+                 * прогонов 19.11 перенос стоял ровно на входе в плоский экран (экран 3 -> 5 и 3 -> 4): при каждом открытии
+                 * инвентаря. Перенос 23.09 нужен кадру мира без комнаты (чёрный фон, Регина и лампы) - в таком кадре есть
+                 * примитивы с глубиной; у плоского экрана их нет ни одного. s_prev_no3d здесь - уже признак ЭТОГО кадра
+                 * (выставлен выше в dcvk_render, до переноса). DC_ROOM_CARRY_WORLD=0 - как было. */
+                static int carryWorld = -1;
+                if (carryWorld < 0) { const char* e = getenv("DC_ROOM_CARRY_WORLD"); carryWorld = (e && *e == '0') ? 0 : 1; }
+                const int noWorldNow = carryWorld && s_prev_no3d;
+                if (owed && owed != carriedFor && keepNo + 1 == renderNo && !keepD.empty() && noWorldNow) {
+                    static long saidF = 0;
+                    if (++saidF <= 40)
+                        std::fprintf(stderr, "raster: in pass table %d we took the game's room, but this frame has no world (no "
+                                             "depth-tested primitive: a flat screen - inventory, item, map) - the room of the "
+                                             "previous present is not carried (DC_ROOM_CARRY_WORLD=0 - as before) #%ld%c",
+                                     owed - 1, saidF, 10);
+                }
+                if (owed && owed != carriedFor && keepNo + 1 == renderNo && !keepD.empty() && !noWorldNow
                     && s_nverts + (int)(keepV.size() / VERT_FLOATS) < MAX_VERTS) {
                     carriedFor = owed;
                     const int base = s_nverts;              /* комната прошлого показа */
@@ -9839,6 +15161,8 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                     memcpy(s_vmap + (size_t)base * VERT_FLOATS, keepV.data(), keepV.size() * sizeof(float));
                     if (keepR.size() == (size_t)nk * 4) memcpy(s_rvMap + (size_t)base * 4, keepR.data(), keepR.size() * sizeof(float));
                     if (s_pvMap) memset(s_pvMap + base, 0, (size_t)nk * sizeof(uint32_t));   /* 26.10: комната прошлого показа - без меток */
+                    if (s_pvMap && keepP.size() == (size_t)nk)     /* 09.11 (пункт 3): номера полигонов модели остаются - свет тот же */
+                        for (int k = 0; k < nk; k++) s_pvMap[base + k] = keepP[(size_t)k] & 0xFFFF0000u;
                     /* игра рисует кадры попеременно в две половины видеопамяти (y 0 / 256): копия лежит в половине
                      * ПРОШЛОГО показа — переносим её в показываемую сейчас (замер 23.09: без сдвига кадр показал то,
                      * что было на 256 строк ниже комнаты, — пол «из-под» картинки) */
@@ -9882,6 +15206,36 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         }
         { static int said = 0;
           if (said < 3) { said++; std::fprintf(stderr, "raster: pause - the game's frame copy replaced by one even plate (DC_PAUSE_EVEN=0 off)%c", 10); } }
+    }
+    /* ⭐ 28.11.2026 (игрок, слот 71, ST506: «Ты можешь сделать открытие и закрытие двери типа без проигрывания катсцены, без
+     * ухода там в fade-in, fade-out и без переключения на там, ну, оригинальную камеру»; слот 80, ST609: «камера наша, все
+     * наше, никаких фейдин, фейдаутов»). Пока идёт сцена двери этих двух комнат (pt_renderer.c dc_door_act_now), треугольники
+     * полупрозрачной плиты игры во весь кадр без текстуры (затемнение: «среднее» или «вычитание», не меньше 95 % ширины и
+     * 90 % высоты дисплея, после мира) сводятся в точку: кадр не уходит в чёрное. Полосы кино (не во всю высоту), текстурные
+     * плиты и прочие треугольники того же draw остаются. DC_DOOR_OURS=0 - как было. */
+    if (dc_door_act_now() && s_vmap && dispW > 0 && dispH > 0) {
+        int seen3d = 0, gone = 0;
+        for (size_t i = (size_t)drawFrom; i < s_draws.size(); i++) {
+            const Draw& d = s_draws[i];
+            if (d.wire || d.pdim || d.mesh >= 0) continue;
+            if (d.kind == 0 || (d.kind >= 2 && d.kind <= 5)) { seen3d = 1; continue; }
+            if (!seen3d || (d.kind != 6 && d.kind != 8) || d.count < 3) continue;
+            for (int t = 0; t + 2 < d.count; t += 3) {
+                float* v0 = s_vmap + (size_t)(d.first + t) * VERT_FLOATS;
+                float* v1 = v0 + VERT_FLOATS;
+                float* v2 = v1 + VERT_FLOATS;
+                if (((int)v0[11] & 1) || ((int)v1[11] & 1) || ((int)v2[11] & 1)) continue;   /* текстурная плита - не затемнение */
+                const float x0 = fminf(v0[0], fminf(v1[0], v2[0])), x1 = fmaxf(v0[0], fmaxf(v1[0], v2[0]));
+                const float y0 = fminf(v0[1], fminf(v1[1], v2[1])), y1 = fmaxf(v0[1], fmaxf(v1[1], v2[1]));
+                if (x1 - x0 < 0.95f * (float)dispW || y1 - y0 < 0.90f * (float)dispH) continue;
+                v1[0] = v2[0] = v0[0]; v1[1] = v2[1] = v0[1];
+                gone++;
+            }
+        }
+        static long said = 0;
+        if (gone && ++said <= 40)
+            std::fprintf(stderr, "door: the game's full-frame fade plate is not drawn in the door scene (%d triangle(s), #%ld; DC_DOOR_OURS=0 off)%c",
+                         gone, said, 10);
     }
     static std::vector<size_t> s_order;
     s_order.clear();
@@ -10119,8 +15473,38 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                                        drawFrom, last, 10); }
                   }
               } }
+            /* 05.11: ячейка «третьей энергии» - на своём месте в потоке игры (см. dc_scap_order) */
+            const int scord = s_scaps.empty() ? 0 : dc_scap_order();
+            auto scIn = [&](size_t i) { return scord && s_draws[i].scap > 0; };
+            /* ⭐ 05.11.2026 вечер - «ТРЕТЬЯ ЭНЕРГИЯ»: БЛИЖНЯЯ ЧАСТЬ КОМНАТЫ ПОВЕРХ ЯЧЕЕК (игрок, слот 8: «видны круги и квадраты
+             * темные... Регина в конце шота, к концу первого шота, когда они вот у двери стоят... все еще втапливается в стену»).
+             * Замер передачи списка (dma.c DC_OTSLOT_LOG, кадр 649600): у консоли копии кадра стоят в слоте 1020 таблицы порядка, до них
+             * рисуется только слот 1023 (185 полигонов - дальняя часть комнаты), после - слот 1019 (373) и 26..15 (ближняя часть и
+             * персонажи). Искажение ложится только на дальнее. У нас перед ячейками шла вся комната: ближнюю стену двигали ячейки, а
+             * её глубина оставалась на месте - Регину резал невидимый край, а на контрастной стене у камеры видны круги и края
+             * квадратов. Теперь треугольник нашей комнаты, чей слот консоли (pt_renderer.c rl_ot_prio) меньше слота копий, - свой draw
+             * (rnear), и он выводится сразу за последней ячейкой; дальнее - перед ними, как было. DC_SCENE_CAPTURE_NEAR=0 - как было. */
+            static int scnear = -1;
+            if (scnear < 0) { const char* e = getenv("DC_SCENE_CAPTURE_NEAR"); scnear = (e && *e == '0') ? 0 : 1;
+                std::fprintf(stderr, "raster: third energy - room pieces the console draws after the frame copies go after the cells (DC_SCENE_CAPTURE_NEAR=0 off)%c", 10); }
+            long nearAfter = -1;                       /* за этим draw (последняя ячейка в порядке вывода) - ближняя часть комнаты */
+            if (scnear && scord && !(dc_monitor_stream_on() && s_mon_ring)) {
+                for (size_t i = fillEnd; i < s_draws.size(); i++)
+                    if (s_draws[i].scap > 0 && !s_draws[i].room && !s_draws[i].late) nearAfter = (long)i;
+                if (nearAfter >= 0) {
+                    int any = 0;
+                    for (size_t i = roomFrom; i < s_draws.size() && !any; i++)
+                        if (s_draws[i].room && !s_draws[i].late && s_draws[i].rnear) any = 1;
+                    if (!any) nearAfter = -1;
+                }
+            }
+            auto nearHere = [&](size_t i) {
+                if ((long)i != nearAfter) return;
+                for (size_t j = roomFrom; j < s_draws.size(); j++)
+                    if (s_draws[j].room && !s_draws[j].late && s_draws[j].rnear) s_order.push_back(j);
+            };
             for (size_t i = roomFrom; i < s_draws.size(); i++)
-                if (s_draws[i].room && !s_draws[i].late) s_order.push_back(i);
+                if (s_draws[i].room && !s_draws[i].late && !(nearAfter >= 0 && s_draws[i].rnear)) s_order.push_back(i);
             /* ⭐ 01.10 вечер — ЗАГАДКА НА МОНИТОРЕ С НАШЕЙ КОМНАТОЙ: ПОРЯДОК ПОТОКА ИГРЫ (игрок, слот 29, ST503, «Will you assemble the
              * parts you have? → Yes»: «в ней всё неправильно отображается. Текст, 3D-элементы. Почини всё по глубине и отображению»).
              * Замер (DC_ORDER_DBG): загадка — мини-сцена, комнату в ней рисует наш эмиттер (сцена в новой комнате 59), поэтому кадр
@@ -10178,11 +15562,11 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
             const int uiworld = uitop && (firstWorld < s_draws.size() || worldscr_room);
             if (!monStreamNow) {                       /* 01.10 вечер: кадр загадки на мониторе уже разложен выше */
             for (size_t i = fillEnd; i < firstWorld; i++)
-                if (!s_draws[i].room && !(uiworld && s_draws[i].ui)) s_order.push_back(i);
+                if (!s_draws[i].room && (!(uiworld && s_draws[i].ui) || scIn(i))) { s_order.push_back(i); nearHere(i); }
             for (size_t i = firstWorld; i < s_draws.size(); i++) {
                 if (s_draws[i].room || s_draws[i].late) continue;
                 int k = s_draws[i].kind;
-                if (k == 0 || (k >= 2 && k <= 5)) s_order.push_back(i);   /* world */
+                if (k == 0 || (k >= 2 && k <= 5) || scIn(i)) { s_order.push_back(i); nearHere(i); }   /* world (05.11: и ячейки среди него) */
             }
             /* translucent-last pairs - room lasers/glows AND the game's own
              * world semis - after the whole world, z-tested against its
@@ -10191,11 +15575,11 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                 if (s_draws[i].late) s_order.push_back(i);
             if (uiworld)
                 for (size_t i = fillEnd; i < firstWorld; i++)
-                    if (!s_draws[i].room && s_draws[i].ui) s_order.push_back(i);   /* интерфейс до мира: наверх */
+                    if (!s_draws[i].room && s_draws[i].ui && !scIn(i)) s_order.push_back(i);   /* интерфейс до мира: наверх */
             for (size_t i = firstWorld; i < s_draws.size(); i++) {
                 if (s_draws[i].room || s_draws[i].late) continue;
                 int k = s_draws[i].kind;
-                if (!(k == 0 || (k >= 2 && k <= 5))) s_order.push_back(i); /* flat: on top */
+                if (!(k == 0 || (k >= 2 && k <= 5)) && !scIn(i)) s_order.push_back(i); /* flat: on top */
             }
             }
             { /* ВРЕМЕННО: снимок порядка вывода по файлу orderdbg.on (DC_ORDER_DBG=1) */
@@ -10220,9 +15604,9 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                           cr_ += p[4]; cg_ += p[5]; cb_ += p[6]; }
                       const float* p0 = s_vmap + (size_t)dd.first * VERT_FLOATS;
                       const double nv_ = dd.count > 0 ? (double)dd.count : 1.0;
-                      std::fprintf(stderr, "order: #%02d di=%02d kind=%d pass=%d room=%d ui=%d late=%d clip=%d scap=%d n=%d bbox %.0f..%.0f / %.0f..%.0f rgb=%.0f,%.0f,%.0f tp=%.0f cl=%.0f fl=%.0f%c",
+                      std::fprintf(stderr, "order: #%02d di=%02d kind=%d pass=%d room=%d ui=%d late=%d clip=%d scap=%d n=%d v0=%d bbox %.0f..%.0f / %.0f..%.0f rgb=%.0f,%.0f,%.0f tp=%.0f cl=%.0f fl=%.0f%c",
                                    (int)oi, (int)s_order[oi], dd.kind, dd.pass, dd.room, dd.ui, dd.late, dd.clip, dd.scap,
-                                   dd.count, x0, x1, y0, y1, cr_ / nv_, cg_ / nv_, cb_ / nv_, p0[8], p0[9], p0[11], 10); } } } }
+                                   dd.count, dd.first, x0, x1, y0, y1, cr_ / nv_, cg_ / nv_, cb_ / nv_, p0[8], p0[9], p0[11], 10); } } } }
         }
     }
     /* 10.10: ровная плита паузы (s_pauseDim) - после последнего draw с глубиной: мир под ней, надписи над ней */
@@ -10264,12 +15648,12 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                            use ? "ON" : "off", scrc, 10); } }
     }
     { const float wid[16] = { 0.f, 0.f, 0.f, 1.f,  0.f, 0.f, 0.f, 0.f,  0.f, 0.f, 0.f, 0.f,  0.f, 0.f, 0.f, 0.f };   /* 17.09: кадр A — без сдвига */
-      vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 64, 64, warpA ? wpcA : wid); }   /* 10.10: DC_HZ */
+      vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 64, 64, (warpA || pairA) ? wpcA : wid); }   /* 10.10: DC_HZ; 29.11: и пары кусков кадра такта */
     /* wp — параметры проекции: по ним вершинная ступень восстанавливает видовую
      * точку для теней. Обычный кадр этот блок обнуляет (его заполняет только
      * кадр B), поэтому ставим их следом. Сами лампы лежат в блоке ShadowUBO.
      * 19.10.2026: и свету светящихся текстур, и бликам - видовая точка им тоже нужна (dc_raster.vert needView) */
-    if ((s_shOk && s_shN > 0) || s_flOn || reflFrame || glLightFrame || specFrame) {
+    if ((s_shOk && s_shN > 0) || s_flOn || reflFrame || glLightFrame || specFrame || (s_shUboMap && s_shUboMap[SH_UBO_LM] > 0.5f)) {   /* 10.11 ночь: и карте света */
         vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            112, 16, s_shWp);
     }
@@ -10282,6 +15666,10 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     long clippedDraws = 0;
     int scapCur = 0, scapPcp = 0;                      /* 21.09 вечер: снятый захват / константы ячейки стоят */
     s_scapLogN++;                                      /* 01.10 вечер: номер показа растра для журнала ячеек */
+    /* 15.11.2026 (DC_ZFIRST): сначала глубина непрозрачных draw этого кадра (см. у s_pipes) */
+    if (msN <= 1) P = raster_pipes_1x();     /* блок света этого кадра уже собран - набор по нему (DC_RASTER_LEAN) */
+    const int zf = zfirst_frame(P, monStreamNow || scapFrame);
+    if (zf) zfirst_pass(P, zf, s_draws, s_order, pc, pc7_base + (maskFrame ? 384.0f : 0.0f), clipEn, w, h, dispX, dispY, dispW, dispH, scFull);
     for (size_t oi_ = 0; oi_ < s_order.size(); oi_++) {
         size_t di_ = s_order[oi_];
         const Draw& d = s_draws[di_];
@@ -10293,7 +15681,18 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         if (d.scap > 0 && (size_t)d.scap <= s_scaps.size() && s_scaps[(size_t)d.scap - 1].ab == 2) continue;   /* 01.10 вечер: квад кадра B */
         if (scapFrame && d.scap > 0 && (size_t)d.scap <= s_scaps.size()) {
             if (dc_scap_dbg()) continue;                     /* DC_SCENE_CAPTURE_DBG=1: кадр без ячеек (сверка) */
-            const Scap& sc_ = s_scaps[(size_t)d.scap - 1];
+            const Scap& sc0 = s_scaps[(size_t)d.scap - 1];
+            Scap scl; const Scap* scp = &sc0;                /* 29.11.2026 (dc_tick_frame_alpha): квад A на долю кадра такта, как его вершины */
+            const size_t si = (size_t)d.scap - 1;
+            if (s_scapAA > 0.f && sc0.ab == 1 && si < s_scapA0of.size() && s_scapA0of[si] >= 0 && s_scapA0b[si] >= 0 &&
+                (size_t)s_scapA0b[si] < s_scaps.size()) {
+                const Scap& qb = s_scaps[(size_t)s_scapA0b[si]];
+                scl = sc0;
+                scl.fx = sc0.fx + (qb.fx - sc0.fx) * s_scapAA; scl.fy = sc0.fy + (qb.fy - sc0.fy) * s_scapAA;
+                scl.uDx = sc0.uDx + (qb.uDx - sc0.uDx) * s_scapAA; scl.uDy = sc0.uDy + (qb.uDy - sc0.uDy) * s_scapAA;
+                scp = &scl;
+            }
+            const Scap& sc_ = *scp;
             if (d.scap != scapCur) { scap_switch(sc_, rbi, w, h, dispX, dispY, dispW, dispH); scapCur = d.scap; scap_log('A', sc_); }
             float cp[8]; scap_pcp(sc_, w, h, dispX, dispY, dispW, dispH, cp);
             vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32, cp);
@@ -10336,9 +15735,10 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         /* a wire draw goes through the line pipeline, and tells the fragment
          * stage to output a flat colour instead of sampling a texture */
         int want = (d.wire && P[10] != VK_NULL_HANDLE) ? 10 : d.kind;
-        if (want != bound) {
-            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, P[want]);
-            bound = want;
+        const int wantP = (zf && zfirst_draw(d, zf)) ? (int)RP_ZEQ : want;   /* 15.11.2026 (DC_ZFIRST): глубина уже лежит */
+        if (wantP != bound) {
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, P[wantP]);
+            bound = wantP;
         }
         /* 25.09: биты маски SSAO — 128 «маска в кадре», 256 «непрозрачный с записью глубины» (dc_raster.frag aoMaskOut) */
         pc[7] = pc7_base + (d.wire ? 32.0f : 0.0f) +
@@ -10384,8 +15784,10 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     pp_ts(1);
     if (aaMode) aa_run(aaMode, w, h, aoFrame || volFrame);   /* 25.10.2026: сглаживание - до SSAO, свечения и дымки */
     pp_ts(13);
-    if (glowFrame || volFrame) { veil_collect(s_draws, s_order, w, h, dispX, dispY, dispW, dispH); veil_ubo(); }   /* 28.09 (6): пелена игры */
-    else s_veilN = 0;
+    /* 28.09 (6): пелена игры; 08.12.2026 ночь (DC_SPEC_VEIL): и для бликов материалов - блок бликов читает число полос в каждом
+     * кадре, поэтому и пустой список уходит в блок (раньше в кадре без дымки и свечения там оставалось прежнее число) */
+    if (glowFrame || volFrame || (specFrame && spec_veil_on())) { veil_collect(s_draws, s_order, w, h, dispX, dispY, dispW, dispH); veil_ubo(); }
+    else { s_veilN = 0; veil_ubo(); }
     if (!aoFrame) { pp_ts(10); pp_ts(11); pp_ts(12); }   /* 09.10 (2): метки SSAO есть в каждом кадре (DC_VK_STAGES) */
     if (aoFrame) {                                   /* 25.09: затенение углов — по готовому кадру */
         int doxa = 0, doya = 0; gpu_get_draw_offset(&doxa, &doya);
@@ -10406,7 +15808,7 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         const float viewV[4] = { (float)dispX, (float)dispY, (float)dispW, (float)dispH };
         const float wpV[4] = { g_pt_proj_ofx + (float)doxv, g_pt_proj_ofy + (float)doyv, g_pt_proj_h,
                                g_pt_proj_h * dc_ws_sq() };
-        vol_run(w, h, viewV, wpV, warpA ? wpcA : nullptr);   /* 10.10: DC_HZ - точки ламп в вид кадра с поправкой */
+        vol_run(w, h, viewV, wpV, (warpA || pairA) ? wpcA : nullptr);   /* 10.10: DC_HZ - точки ламп в вид кадра с поправкой (29.11: пары - как у кадра B) */
     }
     pp_ts(2);
 
@@ -10446,12 +15848,21 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     }
     int vcopy = 0;                                          /* 25.10: вершины кадра - в копию для потока показа */
     if (s_wsCopyOn && s_nverts > 0 && ws_copy_ready()) {
-        const VkBufferCopy cv{ 0, 0, (VkDeviceSize)s_nverts * VERT_FLOATS * sizeof(float) };
+        const VkBufferCopy cv{ 0, 0, (VkDeviceSize)(s_nverts + s_shxLast + s_rfxLast) * VERT_FLOATS * sizeof(float) };   /* 04.11: + хвост shx (24.11: и отражения) */
         const VkBufferCopy cr{ 0, 0, (VkDeviceSize)s_nverts * 4 * sizeof(float) };
         const VkBufferCopy cp{ 0, 0, (VkDeviceSize)s_nverts * sizeof(uint32_t) };
         vkCmdCopyBuffer(s_cmd, s_vbuf, s_wsVb, 1, &cv);
         vkCmdCopyBuffer(s_cmd, s_rvBuf, s_wsRv, 1, &cr);
         vkCmdCopyBuffer(s_cmd, s_pvBuf, s_wsPv, 1, &cp);
+        if (s_rfxLast > 0) {                                /* 24.11.2026: метки кусков хвоста отражения */
+            const VkDeviceSize o = (VkDeviceSize)(s_nverts + s_shxLast) * sizeof(uint32_t);
+            const VkBufferCopy cq{ o, o, (VkDeviceSize)s_rfxLast * sizeof(uint32_t) };
+            vkCmdCopyBuffer(s_cmd, s_pvBuf, s_wsPv, 1, &cq);
+            /* 08.12.2026: и второй буфер хвоста (HD-картинки паков, pt_rfx_take) - кадру B */
+            const VkDeviceSize o4 = (VkDeviceSize)(s_nverts + s_shxLast) * 4 * sizeof(float);
+            const VkBufferCopy cq4{ o4, o4, (VkDeviceSize)s_rfxLast * 4 * sizeof(float) };
+            vkCmdCopyBuffer(s_cmd, s_rvBuf, s_wsRv, 1, &cq4);
+        }
         VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
         vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -10460,14 +15871,17 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
     pp_ts(5);                                               /* 09.10: после копий кадра (DC_VK_STAGES) */
     LARGE_INTEGER tsub, twait;                              /* 09.10: DC_VK_STAGES=1 - время этапов кадра */
     QueryPerformanceCounter(&tsub);
-    /* 29.10.2026 (async): кадр задания показа - без ожидания (m1 аудита: только кадр в общую текстуру); иначе ждём, как было */
-    const int asyncNow = asyncReq && s_asyncMode && shFrame && !s_carryMesh;
+    /* 29.10.2026 (async): кадр задания показа - без ожидания (m1 аудита: только кадр в общую текстуру); иначе ждём, как было.
+     * 03.11.2026 (DC_MENU_JOB): asyncReq = 2 - и кадр через память (s_rbMap), main.cpp заливает его в текстуру SDL после забора (J2) */
+    const int asyncNow = asyncReq && s_asyncMode && (shFrame || asyncReq == 2) && !s_carryMesh;
+    s_subKindDbg = 1;
     bool subOk = cmdSubmitAsync(1);
     if (subOk && !asyncNow) subOk = cmdWaitPending() != 0;
     if (!subOk) { rlog("[VKR] submit/hang\n"); s_prevValid = 0; s_wsnap.valid = 0; rp_keep_forget(); return nullptr; }   /* 30.10.2026: rp_keep_forget */
     if (!asyncNow) test_gpu_slow(0);
     QueryPerformanceCounter(&twait);
     s_lastShared = shFrame ? 1 : 0;
+    rg_frame_done(shFrame);         /* 17.11.2026 (dev, DC_RING_GPU) */
     if (asyncNow) s_pendKind = 1;   /* метки - после забора (dcvk_after_fence) */
     else pp_ts_read(1);
     {   /* 17.09 вечер: снимок кадра для перепроецирования в кадре B */
@@ -10485,12 +15899,35 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
                            s_wsnap.world, had3d, s_flat_frame, s_frameCopy, s_prev_copyflat, (int)s_draws.size(), s_nverts, 10); } }
         s_wsnap.nverts = s_nverts;
         s_wsnap.amask = s_awDrawn;                       /* 29.10.2026 (разбор 1): слоты актёров кадра A */
+        /* 04.11.2026 (слот 19): что нужно кадру между тактами для своей карты теней (warp_render_impl) */
+        s_wsnap.nshx = s_shxLast;
+        s_wsnap.nrfx = s_rfxLast;                        /* 24.11.2026: хвост отражения (fx_geom_pass кадра B) */
+        s_wsnap.rfxN[0] = s_rfxN[0]; s_wsnap.rfxN[1] = s_rfxN[1]; s_wsnap.rfxN[2] = s_rfxN[2];
+        s_wsnap.nsh = (s_shOk && s_shUboMap && s_shUboMap[96] > 0.5f) ? s_shN : 0;
+        s_wsnap.mpf = mpfFrame ? 1 + (int)(s_shUboMap[115] + 0.5f) : 0;
+        s_wsnap.spf = spfFrame ? s_spfMask : 0;
         s_wsnap.dispX = dispX; s_wsnap.dispY = dispY; s_wsnap.dispW = dispW; s_wsnap.dispH = dispH; s_wsnap.w = w; s_wsnap.h = h;
         s_wsnap.pc[0] = pc[0]; s_wsnap.pc[1] = pc[1]; s_wsnap.pc[2] = pc[2]; s_wsnap.pc[3] = pc[3];
         s_wsnap.pc[4] = 0.f; s_wsnap.pc[5] = pc[5]; s_wsnap.pc[6] = pc[6]; s_wsnap.pc[7] = pc7_base;
         s_wsnap.ox = g_pt_proj_ofx + (float)doxw; s_wsnap.oy = g_pt_proj_ofy + (float)doyw;
         s_wsnap.H = g_pt_proj_h; s_wsnap.Hs = g_pt_proj_h * dc_ws_sq();
         s_wsnap.draws = s_draws; s_wsnap.order = s_order; s_wsnap.scaps = s_scaps;
+        /* 29.11.2026 (слот 79, dc_scap_alpha): вершины квада B ячейки (текущее) и его квада A (начало пути) - кадрам между тактами */
+        s_wsnap.scapV.clear();
+        for (Scap& q : s_wsnap.scaps) {
+            q.vo = -1;
+            if (q.ab != 2 || q.pa <= 0 || (size_t)q.pa > s_wsnap.scaps.size() || q.vq < 0 || !s_vmap) continue;
+            const Scap& qa = s_wsnap.scaps[(size_t)q.pa - 1];
+            if (qa.vq < 0 || q.vq + 6 > s_nverts || qa.vq + 6 > s_nverts) continue;
+            q.vo = (int)s_wsnap.scapV.size();
+            s_wsnap.scapV.insert(s_wsnap.scapV.end(), s_vmap + (size_t)q.vq * VERT_FLOATS, s_vmap + (size_t)(q.vq + 6) * VERT_FLOATS);
+            /* 29.11.2026 (dc_tick_frame_alpha): квад A кадр такта сдвинул на свою долю - начало пути из его исходных вершин */
+            const size_t ia0 = (size_t)q.pa - 1;
+            const int o0 = ia0 < s_scapA0of.size() ? s_scapA0of[ia0] : -1;
+            const float* pA = (o0 >= 0 && (size_t)o0 + 6 * VERT_FLOATS <= s_scapA0.size()) ? s_scapA0.data() + o0 : s_vmap + (size_t)qa.vq * VERT_FLOATS;
+            s_wsnap.scapV.insert(s_wsnap.scapV.end(), pA, pA + 6 * VERT_FLOATS);
+        }
+        s_scapA0.clear(); s_scapA0of.clear(); s_scapA0b.clear();   /* 29.11.2026: только этому снимку */
         s_wsnap.mrefs.clear();                           /* 25.10: меши снимка - буферы и диапазоны сейчас */
         for (Draw& d : s_wsnap.draws) {
             if (d.mesh < 0) continue;
@@ -10509,10 +15946,13 @@ extern "C" const unsigned int* dcvk_render(int dispX, int dispY,
         s_wsnap.set = s_set;                             /* 29.10.2026 (async): его набор потоков; эмуляция - в другой */
         if (s_asyncMode) s_setSubmitted = 1;
         s_wsnap.frame++;
+        if (wia_on()) { warp_in_take(&s_wiA); s_wiAFrame = s_wsnap.frame; }   /* 06.12.2026 (DC_WARP_IN_FRAME_A): входы этого кадра A */
+        cut_canvas_mark();                               /* 06.12.2026 (DC_CUT_PRESENT_VSYNC): первый кадр нового ракурса */
         s_wsnap.pairs = 0;                               /* 26.10: пары кусков кадра A и следующего такта (двери; main.cpp включает учёт) */
         { static int pen = -1;
           if (pen < 0) { const char* e = getenv("DC_PAIR_WARP"); pen = (e && *e == '0') ? 0 : 1; }
-          if (pen && g_dc_pair_track && s_wsnap.world) s_wsnap.pairs = pair_build(g_dc_dma_pass, s_wsnap.frame); }
+          if (pen && g_dc_pair_track && s_wsnap.world)
+              s_wsnap.pairs = pair_build(g_dc_dma_pass, s_wsnap.frame, s_wsnap.draws, s_wsnap.ox, s_wsnap.oy, s_wsnap.H, s_wsnap.Hs); }
     }
     if (s_prevImg && s_prevOnGpu) {
         s_prevValid = 1;
@@ -10631,6 +16071,30 @@ extern "C" int dcvk_warp_copy_ok(void) {
 static const unsigned int* warp_render_impl(float alpha_in, int extra, const WarpIn* in_pt);
 extern "C" int dc_tank_warp_rigid(void);     /* 15.10: memory.c - камера Tank / RE4 идёт за её поворотом */
 extern "C" int dc_nots_warp_turn(float* dcam, float* dher);   /* 19.10: memory.c - поворот камеры и её самой между Dp и D */
+extern "C" int dc_nots_warp_lag(float lr[3], float ln[3]);    /* 25.11 вечер: memory.c - лаг камеры на Dp и D (DC_WARP_HER_OWN) */
+static int her_own_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DC_WARP_HER_OWN"); on = (e && *e == '0') ? 0 : 1;
+                  std::fprintf(stderr, "frame warp: her vertices between ticks ride with %s (DC_WARP_HER_OWN=%d)%c",
+                               on ? "her own point (the pivot minus the camera lag), her turn about her own axis"
+                                  : "the camera pivot (with the lag, as before)", on, 10); }
+    return on;
+}
+/* ⭐ 25.11.2026 вечер (игрок: «Регина теперь вся дрожит... при беге, просто при беге, и когда ты поворачиваешь её... из бега в ходьбу,
+ * из ходьбы в бег... При любом интерполейте начала дрожать»). С 26.10 корпус (и все кости на нём) между тактами идёт долей пути
+ * так, чтобы ПОСЛЕ доворота и сдвига dc_raster.vert на доле 1 встать ровно в позу следующего такта (arm_warp_make, цель Tt).
+ * Цель считалась от пивота камеры, а с DC_WARP_HER_OWN (25.11 вечер) шейдер двигает её вершины её точкой (пивот минус лаг) и
+ * доворачивает вокруг её оси: корпус вставал в позу N плюс (лаг A, повёрнутый её доворотом, минус лаг N) и на каждом кадре A
+ * прыгал назад - при любом разгоне, торможении и повороте (на бегу лаг до 300 ед.). Замер 25.11 вечером брал её расчётную точку
+ * без костей и этого не видел. Теперь цель корпуса - от той же точки, что у сдвига и доворота в warp_pc_make.
+ * DC_WARP_HER_OWN_BONES=0 - как 25.11 вечер (только для замера); DC_WARP_HER_OWN=0 - всё с пивотом, как до 25.11 вечера. */
+static int her_bones_own(const WarpIn& in) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DC_WARP_HER_OWN_BONES"); on = (e && *e == '0') ? 0 : 1;
+                  std::fprintf(stderr, "frame warp: her torso target between ticks from %s (DC_WARP_HER_OWN_BONES=%d)%c",
+                               on ? "the same point as her move and turn" : "the camera pivot (25.11 evening)", on, 10); }
+    return on && in.hon && in.hl && in.cams == 1;
+}
 extern "C" int dc_strafe_body_yaw(int* yaw);                   /* 20.10: pt_anim.c - корпус рисует стрейф (не по курсу логики) */
 extern "C" const unsigned int* dcvk_render_warp(void) { return warp_render_impl(-1.f, 0, nullptr); }
 extern "C" const unsigned int* dcvk_render_warp_at(float alpha, int extra) { return warp_render_impl(alpha, extra, nullptr); }
@@ -10648,6 +16112,11 @@ extern "C" const unsigned int* dcvk_render_warp_at(float alpha, int extra) { ret
 extern "C" int pt_skel_get(int pass, int f, float rN[9], float trN[3]);
 extern "C" int pt_skel_get_view(int pass, int f, float r9[9], float tr3[3]);   /* 21.10 (2): кость в виде камеры прохода */
 extern "C" int pt_skel_get_delta(int pass, float D[9], float T[3]);            /* 21.10 (3): переприцел этого вида в нашу камеру */
+extern "C" int pt_skel_get_motion(int pass, unsigned m[6]);                   /* 24.11: её анимация прохода (клип, кадр, смешивание) */
+extern "C" int pt_skel_kept_get_view(int pass, int f, float r9[9], float tr3[3]);   /* 28.11: снимок прохода картинки под окном */
+extern "C" int pt_skel_kept_get_delta(int pass, float D[9], float T[3]);
+extern "C" int pt_skel_kept_get_motion(int pass, unsigned m[6]);
+extern "C" int dc_nots_dp_kept(int* pass, unsigned long long* flip);          /* 28.11: memory.c - проход и флип картинки под окном */
 extern "C" int pt_arm_warp_mode(void);
 extern "C" int dc_nots_delta_pass(int prev);
 extern "C" int pt_actor_warp_on(void);                                       /* 29.10: pt_renderer.c - враги и NPC между тактами */
@@ -10658,9 +16127,12 @@ extern "C" int pt_piece_warp_on(void);                                       /* 
 extern "C" int pt_piece_get(int passA, int passN, int nmax, unsigned char* ok, unsigned* gp, float* D, float* T,
                             float* Ra, float* Ta, float* Rn, float* Tn);
 extern "C" int dc_nots_delta_next(float D[9], float T[3]);                  /* 30.10: memory.c - переприцел прохода N */
+extern "C" int pt_piece_tread(int passA, int passN);                         /* 21.11 вечер: pt_renderer.c - снимок комнаты дорожки */
+extern "C" int pt_act_get_motion(int pass, int k, unsigned m[3]);            /* 24.11: pt_renderer.c - его клип и такт прохода */
 static void act_in_get(int pass, int k, ActIn* o) {
     o->mask = pt_act_get(pass, k, ACTW_NMAX, &o->model, &o->kind, &o->nn, o->scl, o->par, &o->r[0][0], &o->t[0][0], &o->dh, o->D, o->T,
                          &o->load, &o->sig);
+    o->mh = o->mask ? pt_act_get_motion(pass, k, o->m) : 0;
 }
 static int arm_warp_vmode(void) {                                /* 21.10 (2): DC_ARM_WARP_VIEW=0 - кости «миром» */
     static int vmode = -1;
@@ -10670,7 +16142,18 @@ static int arm_warp_vmode(void) {                                /* 21.10 (2): D
 static void warp_in_orig(WarpIn* w);                             /* 26.10: тип Original - камеры игры (ниже) */
 static void warp_in_take(WarpIn* w) {                            /* 25.10: все живые входы warp_pc_make / arm_warp_make */
     memset(w, 0, sizeof *w);
-    w->cams = dc_nots_warp_cams(w->Nr, w->er, w->tr, w->Nn, w->en3, w->tn, &w->fr, &w->fn);
+    w->cams = dc_nots_warp_cams_hc(w->Nr, w->er, w->tr, w->Nn, w->en3, w->tn, &w->fr, &w->fn, &w->hold, &w->cut);   /* 06.12: hold, cut */
+    if (w->cams != 2) w->hold = 0;
+    if (w->hold) w->hgo = dc_nots_warp_hold_go(w->hN, w->he);       /* 08.12 (DC_ORIG_CUT_HOLD_GO): следящий ракурс идёт дальше */
+    if (s_wo.on && w->cams == 1 && w->fr == s_wo.fr && w->fn == s_wo.fn) {   /* 13.11 (4c) */
+        w->so = 1; memcpy(w->sN, s_wo.N, sizeof w->sN); memcpy(w->se, s_wo.e, sizeof w->se); memcpy(w->st, s_wo.t, sizeof w->st);
+        w->sa0 = s_wo.a0;
+        w->gl = s_wo.gl;                                                      /* 25.11 вечер (DC_WARP_QS_GLIDE) */
+        if (w->gl) { w->gk0 = s_wo.gk0; w->gkr = s_wo.gkr; w->gq0 = s_wo.gq0; w->gd0 = s_wo.gd0; w->gW = s_wo.gW;
+                     memcpy(w->gN, s_wo.gN, sizeof w->gN); memcpy(w->ge, s_wo.ge, sizeof w->ge); memcpy(w->gt, s_wo.gt, sizeof w->gt); }
+    }
+    w->hl = w->cams == 1 ? dc_nots_warp_lag(w->lr, w->ln) : 0;            /* 25.11 вечер (DC_WARP_HER_OWN) */
+    w->hon = her_own_on();
     const uint8_t* wr = memory_get_ram_ptr();
     w->aim = (g_dc_aiming || (wr && wr[0xB92C9] == 6)) ? 1 : 0;
     w->tank = dc_tank_warp_rigid();
@@ -10686,7 +16169,31 @@ static void warp_in_take(WarpIn* w) {                            /* 25.10: вс�
     }
     w->dhA = vmode ? pt_skel_get_delta(w->pA, w->dA, w->tA) : 0;
     w->dhN = (vmode && w->pN == w->pA + 1) ? pt_skel_get_delta(w->pN, w->dNd, w->tNd) : 0;
+    w->mhA = pt_skel_get_motion(w->pA, w->mA);                       /* 24.11: стык клипов (arm_warp_make) */
+    w->mhN = (w->pN == w->pA + 1) ? pt_skel_get_motion(w->pN, w->mN) : 0;
     w->okW = pt_skel_get(w->pA, 0, w->rw, w->tw);
+    {   /* ⭐ 28.11.2026 (DC_PICKUP_POSE_BLEND; игрок, слот 72: «Регина, камера могут дергаться... надо, чтобы это было бесшовно, как
+         * вход вот в это окно подбора... так и выход из него... Ты паузишь, это окно показывается... а игра замирает»). Под окном
+         * подобранного предмета остаётся картинка мира (её поза - проход такта до нажатия плюс доля пути к такту нажатия), а первая
+         * сборка после окна стоит в позе такта нажатия: прогоны rt_s72_d3/e1 - корпус на первом кадре мира на 1.4-1.6 ед. ниже
+         * (3.5-4 px), камера и комната уже идут с той же картинки (DC_PICKUP_DP_HOLD). Пара, у которой камера кадра A - камера
+         * картинки (memory.c dc_nots_dp_kept), а вершины - сборки после окна: её поза идёт от позы прохода картинки к позе
+         * следующей сборки (arm_warp_make), как шла бы без окна; вершины те же, сдвигаются только кости. DC_PICKUP_POSE_BLEND=0 -
+         * как было (с позы сборки после окна). */
+        static int pb = -1;
+        if (pb < 0) { const char* e = getenv("DC_PICKUP_POSE_BLEND"); pb = (e && *e == '0') ? 0 : 1;
+                      std::fprintf(stderr, "pickup view: %s (DC_PICKUP_POSE_BLEND=%d)%c",
+                                   pb ? "the first world frame after the window takes her pose on from the picture under it to the pose of the next build"
+                                      : "the first world frame after the window starts her pose from the build after the window, as before", pb, 10); }
+        int kp = -1; unsigned long long kf = 0;
+        if (pb && vmode && w->cams == 1 && w->pN == w->pA + 1 && dc_nots_dp_kept(&kp, &kf) && kf == w->fr && kp >= 0 && kp < w->pA) {
+            w->kP = kp;
+            for (int f = 0; f < 16; f++) if (pt_skel_kept_get_view(kp, f, w->rP[f], w->tPb[f])) w->okP |= 1u << f;
+            w->dhP = pt_skel_kept_get_delta(kp, w->dP9, w->tPd);
+            w->mhP = pt_skel_kept_get_motion(kp, w->mP);
+            w->rv = (w->dhP && w->okP && (w->okP & w->okA) == w->okA) ? 1 : 0;
+        }
+    }
     w->actOn = pt_actor_warp_on();                                  /* 29.10: враги и NPC - снимки проходов A и N */
     if (w->actOn) {
         w->actMask = s_awLive ? s_awDrawn : s_wsnap.amask;          /* разбор 1: их вершины в кадре A (кадр A под DC_HZ - живой поток) */
@@ -10698,7 +16205,7 @@ static void warp_in_take(WarpIn* w) {                            /* 25.10: вс�
     if (pt_piece_warp_on() && w->pN == w->pA + 1) {                  /* 30.10: куски туннеля кадра A и переприцел прохода N */
         w->pwN = pt_piece_get(w->pA, w->pN, PIECEW_ROWS, w->pwOk, w->pwGp, w->pwD, w->pwT, &w->pwRa[0][0], &w->pwTa[0][0],
                               &w->pwRn[0][0], &w->pwTn[0][0]);
-        if (w->pwN > 0) w->dnN = dc_nots_delta_next(w->dN, w->tN);
+        if (w->pwN > 0) { w->dnN = dc_nots_delta_next(w->dN, w->tN); w->pwTread = pt_piece_tread(w->pA, w->pN); }
     }
     if (w->cams == 2) warp_in_orig(w);
 }
@@ -10743,6 +16250,653 @@ static void m3_ortho(const float* m, double o[9]) {                         /* �
     for (int i = 0; i < 9; i++) d[i] = m[i];
     wq_from_m(d, q); wq_to_m(q, o);
 }
+/* ⭐ 06.12.2026 - ШКАЛЫ ЗДОРОВЬЯ (игрок: «health bar для противников и для Регины. Для противников health bar над их, собственно,
+ * телом, над их капсулой... Для Регины health bar в стороне... сверху слева на экране, типа как UI для Регины. Это все опции в
+ * разделе «Читы»»). Читы Health Bar (раздел Regina) и Health Bars (раздел Dinosaurs) - dc_cheats.c dc_cheats_hpbars; рисует
+ * dcvk_hpbars_dma (dma.c, в конце передачи списка кадра, до полосы быстрых слотов - она поверх). Только в мире: экран игры 3
+ * (0xB7878), не сцена (dc_scene_bit), меню закрыто, растр включён, не копия кадра и не пауза.
+ * Динозавр (слот 0..9: живой +48 бит 0, цель - без +373 бит 0x80, здоровье +280 > 0): его тело этой сборки - треугольники со
+ * строкой актёра (pt_renderer.c aw_capture), их собирает hb_note в dcvk_push_tri_raw. Шкала стоит в виде кадра A над точкой корня
+ * его скелета (узел без родителя из снимка прохода pt_act_get; наш вид = D u + T, как actor_warp_make): это жёсткая точка тела -
+ * средняя видимых вершин ехала бы при каждом повороте зверя (у тела другие видимые грани). Корень не на теле на экране (другой
+ * вид) - средняя вершин тела. Высота над корнем и ширина - по виду зверя (модель и вид слота): медианы высоты верха тела над
+ * корнем и роста тела за последние 96 кадров всех таких зверей (вставший на дыбы шкалу не уносит, голова вверх-вниз её не
+ * качает); ширина в пределах 16..36 точек экрана, высота 2,5..4. Квады - в верхнюю группу без глубины (видны поверх
+ * всего), со строкой корня и меткой его пары: в кадрах между тактами корень идёт своей долей пути, шкала - за ним без поворота,
+ * лицом к камере (dc_raster.vert F_HUDW: in_uv - путь от вершины до точки корня в единицах вида), без света мира
+ * (dc_raster.frag F_HUDW). Здоровье +280 из полного +282 (меньше текущего - наибольшее виденное: читы здоровья врагов); убыль
+ * показывает светлый хвост - ждёт 0,4 с и догоняет.
+ * Регина: плашка интерфейса 64 x 5 точек в левом верхнем углу экрана с отступом 8 (как полоса быстрых слотов: сжатие 4:3 на
+ * широком мире, тот же признак g_dc_qsbar_now); цвет по доле - зелёный, янтарный (до 60 %), красный (до 30 %).
+ * ⭐ 06.12.2026, раунд (игрок: «Health-бары сделай гораздо уже, менее заметными... В 3 раза скорее... И обводку в 2 раза менее
+ * жирной. И у Регины Health-бар должен быть зеленым цветом»): высота шкал втрое меньше (у зверей 0,83..1,33 точки, у Регины
+ * 64 x 1,67), рамка вдвое тоньше (0,4 и 0,5 точки), длина прежняя; Регина всегда зелёная. DC_HPBARS_SLIM=0 - прежние размеры,
+ * DC_HPBARS_REGINA_GREEN=0 - цвет Регины по доле, как было.
+ * ⭐ 06.12.2026 вечер (игрок: «Пусть оно показывается у врагов, когда... они получают урон. Пусть у всех так, и у Регины, и у
+ * врагов... сделай это еще дополнительной опцией... У Регины пусть здоровье скрывается... через 5 секунд. У врагов... спустя 3
+ * секунды после получения урона»): у читов три значения - Off, After Damage, Always (dc_cheats_hpbars, биты 2 и 3 - Always).
+ * After Damage: шкала видна 5 с (Регина) или 3 с (динозавр) после последней убыли здоровья. Убыль ловит hb_hurt_track на каждой
+ * передаче списка кадра на экране игры - и когда шкалы не рисуются (сцена, меню, зверь вне кадра): время удара настоящее.
+ * Появившись после скрытия, шкала показывает светлым хвостом здоровье до удара. DC_HPBARS_AFTER_DAMAGE=0 (dc_cheats.c) - всегда
+ * на виду, как было. */
+extern "C" int dc_cheats_hpbars(void);
+extern "C" int dc_menu_is_open(void);
+extern "C" int dc_scene_bit(const uint8_t* r);
+extern "C" int g_dc_dma_pass;
+extern "C" int dc_fpsctr_frame_box(float* fx1, float* fy1);   /* main.cpp: подложка счётчика кадров над кадром (доли кадра) */
+static int s_hbDbg = 0;                                         /* DC_HPBARS_DBG=1 (дев): строки hpdbg: - тела и шкалы по слотам */
+static int hb_slim(void) {                                      /* 06.12: шкалы втрое тоньше, рамка вдвое; DC_HPBARS_SLIM=0 - как было */
+    static int v = -1;
+    if (v < 0) { const char* e = ::getenv("DC_HPBARS_SLIM"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int hb_regina_green(void) {                              /* 06.12: Регина всегда зелёная; DC_HPBARS_REGINA_GREEN=0 - по доле */
+    static int v = -1;
+    if (v < 0) { const char* e = ::getenv("DC_HPBARS_REGINA_GREEN"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+struct HbAcc { double sx, sy, sw; float xmin, xmax, ymin, ymax; int n; int cnt[ACTW_NMAX]; uint32_t pair[ACTW_NMAX];
+               float rymin[ACTW_NMAX], rymax[ACTW_NMAX]; };          /* по узлам - отладке (DC_HPBARS_DBG) */
+static HbAcc s_hb[ACTW_SLOTS];
+static float s_hbMaxHp[ACTW_SLOTS + 1];
+/* вид зверя (модель и вид слота): высота верха тела над корнем и рост тела - медианы последних HBK_N замеров всех таких зверей */
+static const int HBK_N = 96;
+struct HbKind { unsigned long long key, seen; int n, at; float cs[HBK_N], bs[HBK_N]; float cap, body; };
+static HbKind s_hbKind[16];
+static HbKind* hb_kind(unsigned long long key) {
+    for (int i = 0; i < 16; i++) if (s_hbKind[i].n && s_hbKind[i].key == key) return &s_hbKind[i];
+    HbKind* o = &s_hbKind[0];                                       /* новый вид - на пустое место или давно не виденного */
+    for (int i = 0; i < 16; i++) {
+        if (!s_hbKind[i].n) { o = &s_hbKind[i]; break; }
+        if (s_hbKind[i].seen < o->seen) o = &s_hbKind[i];
+    }
+    memset(o, 0, sizeof *o); o->key = key;
+    return o;
+}
+static float hb_median(const float* v, int n) {
+    float t[HBK_N];
+    memcpy(t, v, sizeof(float) * (size_t)n);
+    std::nth_element(t, t + n / 2, t + n);
+    return t[n / 2];
+}
+static void hb_kind_add(HbKind* kd, double cap, double body) {
+    kd->cs[kd->at] = (float)cap; kd->bs[kd->at] = (float)body;
+    kd->at = (kd->at + 1) % HBK_N;
+    if (kd->n < HBK_N) kd->n++;
+    kd->cap = hb_median(kd->cs, kd->n); kd->body = hb_median(kd->bs, kd->n);
+}
+static unsigned long long s_hbKey[ACTW_SLOTS], s_hbSeen[ACTW_SLOTS];
+static float s_hbTrail[ACTW_SLOTS + 1], s_hbShown[ACTW_SLOTS + 1] = { -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f };
+static double s_hbHold[ACTW_SLOTS + 1], s_hbT[ACTW_SLOTS + 1];
+static long s_hbLate = 0;
+/* 06.12.2026 вечер: After Damage - время последней убыли здоровья (hb_now, 0 - не было), здоровье прошлой передачи, здоровье до
+ * удара, после которого шкала появится (0 - нет), была ли шкала на виду в прошлой сборке; зверь слота - его ключ */
+static const double HB_ENEMY_S = 3.0, HB_REGINA_S = 5.0;
+static double s_hbHurtT[ACTW_SLOTS + 1];
+static int s_hbLastHp[ACTW_SLOTS + 1], s_hbPreHp[ACTW_SLOTS + 1], s_hbVis[ACTW_SLOTS + 1];
+static unsigned long long s_hbHurtKey[ACTW_SLOTS];
+static int hb_rd16(const uint8_t* r, uint32_t a) { return (int)(int16_t)(uint16_t)(r[a] | (r[a + 1] << 8)); }
+static uint32_t hb_rd32(const uint8_t* r, uint32_t a) {
+    return (uint32_t)r[a] | ((uint32_t)r[a + 1] << 8) | ((uint32_t)r[a + 2] << 16) | ((uint32_t)r[a + 3] << 24);
+}
+static double hb_now(void) {
+    static LARGE_INTEGER fq = {};
+    if (!fq.QuadPart) QueryPerformanceFrequency(&fq);
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)fq.QuadPart;
+}
+/* вершина тела динозавра этой сборки (строка актёра row = слот * ACTW_NMAX + узел, метка пары) */
+static void hb_note(const float* q, int row, uint32_t pair) {
+    if (row < 0 || row >= ACTW_ROWS) return;
+    const int k = row / ACTW_NMAX, f = row % ACTW_NMAX;
+    const float x = q[0], y = q[1], w = q[12];
+    if (!(w >= 32.f) || !(fabsf(x) < 4096.f) || !(fabsf(y) < 4096.f)) return;
+    const unsigned bit = 1u << k;
+    if (s_hbDone & bit) { s_hbLate++; return; }                       /* его шкала в этой сборке уже стоит */
+    HbAcc& a = s_hb[k];
+    if (!(s_hbHave & bit)) { memset(&a, 0, sizeof a); a.xmin = a.ymin = 1e9f; a.xmax = a.ymax = -1e9f; s_hbHave |= bit; }
+    a.sx += (double)x * w; a.sy += (double)y * w; a.sw += (double)w; a.n++;
+    if (x < a.xmin) a.xmin = x;
+    if (x > a.xmax) a.xmax = x;
+    if (y < a.ymin) a.ymin = y;
+    if (y > a.ymax) a.ymax = y;
+    if (!a.cnt[f]) { a.rymin[f] = a.rymax[f] = y; }
+    else { if (y < a.rymin[f]) a.rymin[f] = y; if (y > a.rymax[f]) a.rymax[f] = y; }
+    a.cnt[f]++;
+    if (!(a.pair[f] & 0x1FFFu) && (pair & 0x1FFFu)) a.pair[f] = pair & 0xFFFFu;   /* биты 16..31 у тела - его нормаль, шкале не нужна */
+}
+/* корень скелета актёра k прохода pass в нашем виде кадра A (как actor_warp_make: v = D u + T; без переприцела - вид GTE) */
+static int hb_root_view(int pass, int k, int* node, double out[3]) {
+    static ActIn A;
+    act_in_get(pass, k, &A);
+    if (!A.mask || A.nn <= 0 || A.nn > ACTW_NMAX) return 0;
+    int f = -1;
+    for (int i = 0; i < A.nn && f < 0; i++) if (((A.mask >> i) & 1u) && A.par[i] < 0) f = i;
+    if (f < 0) return 0;
+    const double u[3] = { A.t[f][0], A.t[f][1], A.t[f][2] };
+    if (A.dh) { double D[9], x[3]; m3_ortho(A.D, D); m3_v(D, u, x); for (int r = 0; r < 3; r++) out[r] = x[r] + A.T[r]; }
+    else for (int r = 0; r < 3; r++) out[r] = u[r];
+    *node = f;
+    return 1;
+}
+/* светлый хвост убыли: первый показ и лечение - без хвоста; удар - хвост с прежней доли, ждёт 0,4 с и догоняет */
+static float hb_trail(int i, float fr, double now) {
+    if (s_hbShown[i] < 0.f || fr > s_hbShown[i] + 1e-4f) { s_hbTrail[i] = fr; s_hbHold[i] = 0.0; }
+    else if (fr < s_hbShown[i] - 1e-4f) { if (s_hbTrail[i] < s_hbShown[i]) s_hbTrail[i] = s_hbShown[i]; s_hbHold[i] = now + 0.4; }
+    double dt = now - s_hbT[i];
+    if (!(dt > 0.0)) dt = 0.0;
+    if (dt > 0.1) dt = 0.1;
+    s_hbT[i] = now;
+    if (now >= s_hbHold[i] && s_hbTrail[i] > fr) {
+        s_hbTrail[i] -= (float)((double)(s_hbTrail[i] - fr) * (1.0 - exp(-dt / 0.18)) + 0.05 * dt);
+        if (s_hbTrail[i] < fr) s_hbTrail[i] = fr;
+    }
+    s_hbShown[i] = fr;
+    return s_hbTrail[i];
+}
+/* 06.12.2026 вечер: убыль здоровья Регины (k = ACTW_SLOTS) и динозавров слотов 0..9 - на каждой передаче списка кадра на экране игры.
+ * Загрузка снимка или перерыв больше секунды без кадров игры (титул, загрузка, экран проигрыша) - не удар: здоровье берётся
+ * заново, открытые окна закрываются. */
+extern "C" int g_savestate_loads;                               /* savestate.c: загрузок снимка */
+static int s_hbTrackLoads = -1;
+static double s_hbTrackT = 0.0;
+static void hb_hurt_track(const uint8_t* r, double now) {
+    const int fresh = g_savestate_loads != s_hbTrackLoads || !(now - s_hbTrackT < 1.0);
+    s_hbTrackLoads = g_savestate_loads; s_hbTrackT = now;
+    for (int k = 0; k <= ACTW_SLOTS; k++) {
+        const double win = k < ACTW_SLOTS ? HB_ENEMY_S : HB_REGINA_S;
+        int hp;
+        if (k < ACTW_SLOTS) {
+            const uint32_t ab = 0xB7ACCu + (uint32_t)k * 608u;
+            const int alive = r[ab + 48] & 1u;
+            const unsigned long long key = ((unsigned long long)hb_rd32(r, ab + 0x9C) << 24) ^ ((unsigned long long)r[ab + 39] << 16) ^
+                                           (unsigned long long)(unsigned)(hb_rd16(r, ab + 282) & 0xFFFF);
+            hp = hb_rd16(r, ab + 280);
+            if (!alive || key != s_hbHurtKey[k]) {                     /* пустой слот или другой зверь: удара ещё не было */
+                s_hbHurtKey[k] = alive ? key : 0ull; s_hbHurtT[k] = 0.0; s_hbLastHp[k] = hp; s_hbPreHp[k] = 0; s_hbVis[k] = 0;
+                continue;
+            }
+        } else hp = hb_rd16(r, 0xB93A4);
+        if (fresh) { s_hbHurtT[k] = 0.0; s_hbPreHp[k] = 0; s_hbVis[k] = 0; }
+        else if (hp < s_hbLastHp[k]) {
+            if (!(s_hbHurtT[k] > 0.0 && now - s_hbHurtT[k] < win)) s_hbPreHp[k] = s_hbLastHp[k];   /* шкала была скрыта */
+            s_hbHurtT[k] = now;
+        }
+        s_hbLastHp[k] = hp;
+    }
+}
+/* дев: строки hpbars: - шкала появилась после удара / спряталась (секунды после последнего удара) */
+static void hb_vis_log(int k, int shown, double now) {
+#ifndef DCME_RELEASE
+    static int nl = 0;
+    if (nl >= 240) return;
+    nl++;
+    if (k < ACTW_SLOTS)
+        std::fprintf(stderr, "hpbars: dinosaur bar of slot %d %s %.2f s after the last hit (health now %d)%c", k,
+                     shown ? "shown" : "hidden", now - s_hbHurtT[k], s_hbLastHp[k], 10);
+    else
+        std::fprintf(stderr, "hpbars: Regina bar %s %.2f s after the last hit (health now %d)%c",
+                     shown ? "shown" : "hidden", now - s_hbHurtT[k], s_hbLastHp[k], 10);
+#else
+    (void)k; (void)shown; (void)now;
+#endif
+}
+/* шкала k сейчас на виду: Always - всегда, After Damage - окно после удара */
+static int hb_visible(int k, int always, double now) {
+    const double win = k < ACTW_SLOTS ? HB_ENEMY_S : HB_REGINA_S;
+    const int v = always || (s_hbHurtT[k] > 0.0 && now - s_hbHurtT[k] < win);
+    if (!v) {
+        if (s_hbVis[k] && s_hbHurtT[k] > 0.0) hb_vis_log(k, 0, now);
+        s_hbVis[k] = 0;
+    }
+    return v;
+}
+/* перед hb_trail: шкала только что появилась после удара - хвост от здоровья до удара */
+static void hb_show_tail(int k, float mhp) {
+    if (!s_hbVis[k] && s_hbHurtT[k] > 0.0) hb_vis_log(k, 1, hb_now());
+    if (!s_hbVis[k] && s_hbPreHp[k] > 0 && mhp > 0.f) {
+        const float pf = std::min(1.f, (float)s_hbPreHp[k] / mhp);
+        s_hbShown[k] = pf; s_hbTrail[k] = pf;
+    }
+    s_hbPreHp[k] = 0;
+    s_hbVis[k] = 1;
+}
+/* квад шкалы над динозавром: X0 < X1, Y0 < Y1 (вниз) на глубине Z в виде кадра A; c0 - цвет верха, c1 - низа */
+static void hb_quad3d(double X0, double Y0, double X1, double Y1, double Z, double ax, double ay, int row, uint32_t pair,
+                      const float* c0, const float* c1, float ox, float oy, float H, float Hs) {
+    if (!(X1 - X0 > 1e-3) || !(Y1 - Y0 > 1e-3) || !(Z >= 32.0)) return;
+    float q[4][VERT_FLOATS];
+    const double xs[4] = { X0, X1, X0, X1 }, ys[4] = { Y0, Y0, Y1, Y1 };
+    for (int i = 0; i < 4; i++) {
+        float* o = q[i];
+        const float* c = i < 2 ? c0 : c1;
+        o[0] = ox + (float)(Hs * xs[i] / Z); o[1] = oy + (float)(H * ys[i] / Z);
+        o[2] = (float)(ax - xs[i]); o[3] = (float)(ay - ys[i]);       /* путь до точки корня (dc_raster.vert F_HUDW) */
+        o[4] = c[0]; o[5] = c[1]; o[6] = c[2];
+        o[7] = 64.f + (float)row;                                     /* строка корня: кадры между тактами */
+        o[8] = 0.f; o[9] = 0.f; o[10] = 0.f;
+        o[11] = 67108864.f;                                           /* F_HUDW: без текстуры и без света мира */
+        o[12] = (float)Z;
+    }
+    float t[3 * VERT_FLOATS];
+    const uint32_t sp0 = s_pairTri[0], sp1 = s_pairTri[1], sp2 = s_pairTri[2];
+    s_pairTri[0] = s_pairTri[1] = s_pairTri[2] = pair;                /* метка пары корня: кадр с парами кусков */
+    s_topNow = 1; s_hbPush = 1;                                       /* верхняя группа без глубины */
+    memcpy(t, q[0], sizeof q[0]); memcpy(t + VERT_FLOATS, q[1], sizeof q[1]); memcpy(t + 2 * VERT_FLOATS, q[2], sizeof q[2]);
+    dcvk_push_tri_raw(t, -1, 1);
+    memcpy(t, q[1], sizeof q[1]); memcpy(t + VERT_FLOATS, q[3], sizeof q[3]); memcpy(t + 2 * VERT_FLOATS, q[2], sizeof q[2]);
+    dcvk_push_tri_raw(t, -1, 1);
+    s_topNow = 0; s_hbPush = 0;
+    s_pairTri[0] = sp0; s_pairTri[1] = sp1; s_pairTri[2] = sp2;
+}
+static void hb_enemies(const uint8_t* r, int dox, int doy, double now) {
+    const float H = g_pt_proj_h, Hs = g_pt_proj_h * dc_ws_sq();
+    if (!(H > 1.f) || !(Hs > 1.f)) return;
+    const float ox = g_pt_proj_ofx + (float)dox, oy = g_pt_proj_ofy + (float)doy;
+    const unsigned todo = s_hbHave & ~s_hbDone;
+    for (int k = 0; k < ACTW_SLOTS; k++) {
+        const unsigned bit = 1u << k;
+        if (!(todo & bit)) continue;
+        s_hbDone |= bit;
+        const HbAcc& a = s_hb[k];
+        const uint32_t ab = 0xB7ACCu + (uint32_t)k * 608u;
+        const int hp = hb_rd16(r, ab + 280), full = hb_rd16(r, ab + 282);
+        if (!(r[ab + 48] & 1u) || (r[ab + 373] & 0x80u) || hp <= 0 || a.n < 3 || !(a.sw > 0.0)) continue;
+        if (!hb_visible(k, (s_hbOn & 8) != 0, now)) continue;                    /* 06.12 вечер: After Damage - 3 с после удара */
+        const unsigned long long key = ((unsigned long long)hb_rd32(r, ab + 0x9C) << 24) ^ ((unsigned long long)r[ab + 39] << 16) ^
+                                       (unsigned long long)(unsigned)(full & 0xFFFF);
+        if (key != s_hbKey[k] || s_prim_frame_seq - s_hbSeen[k] > 30) {          /* другой зверь в слоте или долго не было */
+            s_hbKey[k] = key; s_hbMaxHp[k] = 0.f; s_hbShown[k] = -1.f; s_hbT[k] = now;
+        }
+        s_hbSeen[k] = s_prim_frame_seq;
+        double ax = 0.0, ay = 0.0, az = 0.0; int row = -1; uint32_t pair = 0;
+        { int f = -1; double v3[3];
+          if (hb_root_view(g_dc_dma_pass, k, &f, v3) && v3[2] >= 32.0) {
+              const double sx = ox + Hs * v3[0] / v3[2], sy = oy + H * v3[1] / v3[2];
+              const double mw = (a.xmax - a.xmin) * 0.25 + 8.0, mh = (a.ymax - a.ymin) * 0.25 + 8.0;
+              if (sx > a.xmin - mw && sx < a.xmax + mw && sy > a.ymin - mh && sy < a.ymax + mh) {
+                  ax = v3[0]; ay = v3[1]; az = v3[2]; row = k * ACTW_NMAX + f; pair = a.pair[f];
+              } } }
+        const int fb = row < 0;
+        if (fb) {                                                                  /* корень не на теле: средняя его вершин */
+            az = a.sw / (double)a.n;
+            ax = (a.sx / a.sw - ox) * az / Hs; ay = (a.sy / a.sw - oy) * az / H;
+            int bf = 0;
+            for (int f = 1; f < ACTW_NMAX; f++) if (a.cnt[f] > a.cnt[bf]) bf = f;
+            row = k * ACTW_NMAX + bf; pair = a.pair[bf];
+        }
+        if (!(az >= 32.0)) continue;
+        const double pxv = az / H;                                                 /* единиц вида на точку экрана */
+        const double ytop = ((double)a.ymin - oy) * pxv, body = ((double)a.ymax - a.ymin) * pxv;
+        double hgt = ay - ytop;
+        if (hgt < 0.0) hgt = 0.0;
+        HbKind* kd = hb_kind(((unsigned long long)hb_rd32(r, ab + 0x9C) << 8) ^ (unsigned long long)r[ab + 39]);
+        kd->seen = s_prim_frame_seq;
+        if (!fb) hb_kind_add(kd, hgt, body);                                      /* корень на теле - замер его вида */
+        const double cap = kd->n ? (double)kd->cap : hgt, bh = kd->n ? (double)kd->body : body;
+#ifndef DCME_RELEASE
+        if (s_hbDbg) {
+            static int nl = 0;
+            if (nl < 400) { nl++;
+                std::fprintf(stderr, "hpdbg: build %llu slot %d - %s, root on screen %.1f,%.1f depth %.0f, body on screen x %.1f..%.1f y %.1f..%.1f from %d vertices, view units per pixel %.1f, height above root now %.0f of its kind %.0f, body height now %.0f of its kind %.0f (%d frames)%c",
+                             (unsigned long long)s_prim_frame_seq, k, fb ? "root off its body" : "root on its body", ox + Hs * ax / az, oy + H * ay / az, az,
+                             a.xmin, a.xmax, a.ymin, a.ymax, a.n, pxv, hgt, cap, body, bh, kd->n, 10);
+                char rb[1024]; int o = 0;
+                for (int f = 0; f < ACTW_NMAX && o < 960; f++)
+                    if (a.cnt[f]) o += std::snprintf(rb + o, sizeof rb - (size_t)o, " %d:%d %.1f..%.1f", f, a.cnt[f], a.rymin[f], a.rymax[f]);
+                rb[o < (int)sizeof rb ? o : (int)sizeof rb - 1] = 0;
+                std::fprintf(stderr, "hpdbg: slot %d nodes (node:vertices y..y)%s%c", k, rb, 10); } }
+#endif
+        const double Wv = std::min(std::max(bh * 0.55, 16.0 * pxv), 36.0 * pxv);
+        const double sl = hb_slim() ? 1.0 / 3.0 : 1.0, sb = hb_slim() ? 0.5 : 1.0;   /* 06.12: высота / 3, рамка / 2 */
+        const double Hv = std::min(std::max(Wv * 0.11, 2.5 * pxv), 4.0 * pxv) * sl;
+        const double bd = 0.8 * pxv * sb, gap = std::max(0.08 * bh, 3.0 * pxv);
+        const double yb = ay - cap - gap, yt = yb - Hv, xl = ax - Wv * 0.5, xr = ax + Wv * 0.5;
+        float mhp = (float)std::max(full, hp);
+        if (mhp < s_hbMaxHp[k]) mhp = s_hbMaxHp[k];
+        s_hbMaxHp[k] = mhp;
+        float fr = (float)hp / mhp;
+        if (fr > 1.f) fr = 1.f;
+        hb_show_tail(k, mhp);                                                      /* 06.12 вечер: появилась - хвост от здоровья до удара */
+        const float tr = hb_trail(k, fr, now);
+        static const float cF[3] = { 12.f, 12.f, 12.f }, cE0[3] = { 70.f, 20.f, 18.f }, cE1[3] = { 46.f, 10.f, 9.f };
+        static const float cT0[3] = { 245.f, 228.f, 165.f }, cT1[3] = { 210.f, 186.f, 120.f };
+        static const float cH0[3] = { 236.f, 64.f, 50.f }, cH1[3] = { 160.f, 18.f, 14.f };
+        const double xf = xl + (xr - xl) * fr, xt = xl + (xr - xl) * tr;
+        hb_quad3d(xl - bd, yt - bd, xr + bd, yb + bd, az, ax, ay, row, pair, cF, cF, ox, oy, H, Hs);   /* рамка */
+        hb_quad3d(std::max(xf, xt), yt, xr, yb, az, ax, ay, row, pair, cE0, cE1, ox, oy, H, Hs);      /* пусто */
+        if (xt > xf) hb_quad3d(xf, yt, xt, yb, az, ax, ay, row, pair, cT0, cT1, ox, oy, H, Hs);       /* хвост убыли */
+        hb_quad3d(xl, yt, xf, yb, az, ax, ay, row, pair, cH0, cH1, ox, oy, H, Hs);                    /* здоровье */
+#ifndef DCME_RELEASE
+        { static int said = 0;
+          if (said < 16) { said++;
+              std::fprintf(stderr, "hpbars: dinosaur bar over actor slot %d - health %d of %.0f, kind %d, over %s node %d, depth %.0f, bar %.1f x %.1f px%c",
+                           k, hp, mhp, (int)r[ab + 39], fb ? "the average of its vertices (root off its body), row of" : "the root of its skeleton,",
+                           row % ACTW_NMAX, az, Wv / pxv, Hv / pxv, 10); } }
+#endif
+    }
+}
+/* квад плашки Регины - интерфейс (сжатие 4:3 на широком мире делает dcvk_push_tri) */
+static void hb_quad2d(float x0, float y0, float x1, float y1, const float* c0, const float* c1) {
+    if (!(x1 - x0 > 1e-3f) || !(y1 - y0 > 1e-3f)) return;
+    float q[4][VERT_FLOATS];
+    const float xs[4] = { x0, x1, x0, x1 }, ys[4] = { y0, y0, y1, y1 };
+    for (int i = 0; i < 4; i++) {
+        float* o = q[i];
+        const float* c = i < 2 ? c0 : c1;
+        o[0] = xs[i]; o[1] = ys[i]; o[2] = 0.f; o[3] = 0.f;
+        o[4] = c[0]; o[5] = c[1]; o[6] = c[2]; o[7] = 0.f;
+        o[8] = 0.f; o[9] = 0.f; o[10] = 0.f; o[11] = 0.f; o[12] = 1.f;   /* без текстуры и без глубины */
+    }
+    float t[3 * VERT_FLOATS];
+    memcpy(t, q[0], sizeof q[0]); memcpy(t + VERT_FLOATS, q[1], sizeof q[1]); memcpy(t + 2 * VERT_FLOATS, q[2], sizeof q[2]);
+    dcvk_push_tri(t, -1, 0);
+    memcpy(t, q[1], sizeof q[1]); memcpy(t + VERT_FLOATS, q[3], sizeof q[3]); memcpy(t + 2 * VERT_FLOATS, q[2], sizeof q[2]);
+    dcvk_push_tri(t, -1, 0);
+}
+static void hb_regina(const uint8_t* r, const GpuDisplayInfo& di, int doy, double now) {
+    const int hp = hb_rd16(r, 0xB93A4), full = hb_rd16(r, 0xB93A6);
+    float mhp = (float)std::max(full, hp);
+    if (full <= 0) { if (mhp < s_hbMaxHp[ACTW_SLOTS]) mhp = s_hbMaxHp[ACTW_SLOTS]; s_hbMaxHp[ACTW_SLOTS] = mhp; }
+    if (!(mhp > 0.f)) return;
+    if (!hb_visible(ACTW_SLOTS, (s_hbOn & 4) != 0, now)) return;             /* 06.12 вечер: After Damage - 5 с после удара */
+    hb_show_tail(ACTW_SLOTS, mhp);
+    float fr = (float)hp / mhp;
+    if (fr > 1.f) fr = 1.f;
+    if (fr < 0.f) fr = 0.f;
+    const float tr = hb_trail(ACTW_SLOTS, fr, now);
+    float k = dc_ui43_squeeze() ? dc_ws_sq() : 1.f;                  /* сжатие интерфейса растром (16:9 - 0.75) */
+    if (k < 0.2f || k > 1.f) k = 1.f;
+    const float sx = (float)di.width / 320.f, sy = (float)di.height / 240.f;
+    const float cx = (float)di.display_x + (float)di.width * 0.5f;
+    const float x0 = cx - (float)di.width * 0.5f / k + 8.f * sx;                                 /* до сжатия: после - угол экрана */
+    float y0 = (float)doy + 8.f * sy;
+    float fbx = 0.f, fby = 0.f;                      /* подложка счётчика кадров над углом: правее левого края рамки и ниже её верха */
+    const int under = dc_fpsctr_frame_box(&fbx, &fby) && fbx > 7.f * k / 320.f && fby > 7.f / 240.f;
+    const float bhp = hb_slim() ? 5.f / 3.f : 5.f, bdp = hb_slim() ? 0.5f : 1.f;   /* 06.12: высота / 3, рамка / 2 (точки) */
+    if (under) y0 = (float)doy + (fby * 240.f + 2.f + bdp) * sy;   /* шкала под ней: рамка на 2 точки ниже подложки */
+    const float x1 = x0 + 64.f * sx, y1 = y0 + bhp * sy;
+    static const float kGreen[3] = { 52.f, 190.f, 72.f }, kAmber[3] = { 230.f, 160.f, 30.f }, kRed[3] = { 215.f, 40.f, 30.f };
+    const float* c = (hb_regina_green() || fr > 0.6f) ? kGreen : fr > 0.3f ? kAmber : kRed;
+    float cH0[3], cH1[3];
+    for (int i = 0; i < 3; i++) { cH0[i] = std::min(255.f, c[i] * 1.18f + 12.f); cH1[i] = c[i] * 0.66f; }
+    static const float cF[3] = { 8.f, 8.f, 8.f }, cE0[3] = { 44.f, 38.f, 38.f }, cE1[3] = { 26.f, 22.f, 22.f };
+    static const float cT0[3] = { 245.f, 232.f, 180.f }, cT1[3] = { 205.f, 188.f, 135.f };
+    const float xf = x0 + (x1 - x0) * fr, xt = x0 + (x1 - x0) * tr;
+    const int u2 = g_dcvk_ui2d, qn = g_dc_qsbar_now;
+    g_dcvk_ui2d = 1; g_dc_qsbar_now = 1;                             /* как полоса слотов: интерфейс, и за колонкой 4:3 */
+    dcvk_set_prim_clip(0, 0, 0, 0, 0);
+    hb_quad2d(x0 - bdp * sx, y0 - bdp * sy, x1 + bdp * sx, y1 + bdp * sy, cF, cF);   /* рамка */
+    hb_quad2d(std::max(xf, xt), y0, x1, y1, cE0, cE1);               /* пусто */
+    if (xt > xf) hb_quad2d(xf, y0, xt, y1, cT0, cT1);                /* хвост убыли */
+    hb_quad2d(x0, y0, xf, y1, cH0, cH1);                             /* здоровье */
+    g_dc_qsbar_now = qn; g_dcvk_ui2d = u2;
+#ifndef DCME_RELEASE
+    { static int said = 0, was = -1;
+      if (said < 8 && under != was) { said++; was = under;
+          std::fprintf(stderr, "hpbars: Regina bar in the top left corner - health %d of %.0f, squeeze %.2f, display %ux%u at x %u, draw y %d, %s%c",
+                       hp, mhp, k, di.width, di.height, di.display_x, doy, under ? "under the FPS counter" : "at the top (no FPS counter over it)", 10); } }
+#endif
+}
+/* dma.c: конец передачи списка кадра - шкалы этой сборки (до полосы быстрых слотов) */
+extern "C" void dcvk_hpbars_dma(uint32_t ot_mask) {
+    s_hbOn = dc_cheats_hpbars();                                     /* следующая сборка: hb_note копит тела, только если шкалы врагов включены */
+    if (ot_mask && (s_hbOn & 3) && !g_dcvk_room_pass) {             /* 06.12 вечер: убыль здоровья - и когда шкалы не рисуются */
+        const uint8_t* r0 = memory_get_ram_ptr();
+        if (r0 && r0[0xB7878] == 3) hb_hurt_track(r0, hb_now());
+    }
+    if (!ot_mask || !s_hbOn || g_dcvk_room_pass || !dcvk_enabled() || s_frameCopy || s_pauseDim || dc_menu_is_open()) return;
+    const uint8_t* r = memory_get_ram_ptr();
+    if (!r || r[0xB7878] != 3 || dc_scene_bit(r)) return;
+    GpuDisplayInfo di; gpu_get_display_info(&di);
+    if (di.width < 64 || di.height < 64) return;
+    int dox = 0, doy = 0; gpu_get_draw_offset(&dox, &doy);
+    const double now = hb_now();
+#ifndef DCME_RELEASE
+    { static int en = -1, nl = 0;
+      if (en < 0) { const char* e = std::getenv("DC_HPBARS_DBG"); en = (e && *e == '1') ? 1 : 0; }
+      s_hbDbg = en;
+      if (en && (s_hbOn & 2) && nl < 200)
+          for (int k = 0; k < ACTW_SLOTS; k++) {
+              const uint32_t ab = 0xB7ACCu + (uint32_t)k * 608u;
+              const int have = (s_hbHave >> k) & 1u, alive = r[ab + 48] & 1u, nt = (r[ab + 373] & 0x80u) ? 1 : 0, hp = hb_rd16(r, ab + 280);
+              if ((s_hbDone >> k) & 1u) continue;
+              if (!alive && !have) continue;
+              if (have && alive && !nt && hp > 0) continue;            /* шкала будет - строка у hb_enemies */
+              nl++;
+              static ActIn A;
+              act_in_get(g_dc_dma_pass, k, &A);
+              std::fprintf(stderr, "hpdbg: build %llu slot %d without a bar - alive %d, not a target %d, health %d of %d, body vertices %d, capture of the pass: nodes %08X of %d, kind %d, model %08X (actor %08X)%c",
+                           (unsigned long long)s_prim_frame_seq, k, alive, nt, hp, hb_rd16(r, ab + 282), have ? s_hb[k].n : 0,
+                           A.mask, A.nn, A.kind, A.model, hb_rd32(r, ab + 0x9C), 10);
+          } }
+#endif
+    if (s_hbOn & 2) hb_enemies(r, dox, doy, now);
+    if ((s_hbOn & 1) && !s_hbRegDone) { s_hbRegDone = 1; hb_regina(r, di, doy, now); }
+#ifndef DCME_RELEASE
+    { static long said = 0;
+      if (s_hbLate > said && (said == 0 || s_hbLate >= said * 16)) { said = s_hbLate;
+          std::fprintf(stderr, "hpbars: %ld body triangles came after their bar was placed (a later list of the same build)%c", s_hbLate, 10); } }
+#endif
+}
+/* ⭐ 13.11.2026 - ПУТЬ КАМЕРЫ НА ЭКРАНЕ ЧЕРЕЗ СМЕНУ ОРУЖИЯ (игрок, слот 4: «когда просто стоишь на месте и переключаешь, но при
+ * этом жмешь поворот камеры, допустим, влево постоянно, то заметно, что при переключении оружия есть скачки в движении камеры»).
+ * Замер (WORK_2026-11-12_WAVE\round_2200 t4c_cam.py, cam_b, DC_WARP_DBG): показ отстаёт от камеры на флип игры - кадр A рисуется
+ * камерой Dp, кадры между тактами идут к D. Загрузка оружия ускорена (main.cpp: 16 развёрток за ~6 мс; правый стик в них
+ * поворачивает по времени - это верно), и первый кадр A после неё сразу показывал камеру конца загрузки: отставание на флип
+ * пропадало разом - рывок 0.113 рад за 9 мс (обычно 0.025), а следующая пара (тоже ускоренная) почти стояла ~22 мс (0.004 рад).
+ * Теперь первый кадр мира после ускоренной загрузки оружия (флипы пропущены, окно смены dc_qslot_switch_window) показывает ту
+ * камеру, к которой шёл экран до загрузки, на этот миг (доля пути прежней пары по времени), а кадры между тактами его пары идут
+ * от неё к камере D - на экране путь без рывка и без стоянки. Камера игры и правый стик не тронуты. Только камера нашей штанги
+ * (cams 1); начало дальше 0.35 рад / 1200 ед. глаза / 700 ед. пивота от Dp - как было. DC_WARP_QS_CONT=0 - как было. */
+struct WarpLine {                       /* путь кадра A: начало N0 (Dp или своё) -> N1 (D); доля u = (alpha - a0) / (1 - a0) */
+    int ok; unsigned long long fr, fn;
+    double N0[9], e0[3], t0[3], N1[9], e1[3], t1[3], a0;
+    double tA_ms, aA;                   /* миг рендера его кадра A и доля пути, с которой тот вышел */
+};
+static WarpLine s_wl;
+static int wc_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DC_WARP_QS_CONT"); on = (e && *e == '0') ? 0 : 1;
+                  std::fprintf(stderr, "frame warp: after a fast-forwarded quick-slot weapon load %s (DC_WARP_QS_CONT=0 - as before)%c",
+                               on ? "the first world frame goes on from the camera path the screen was on before the load"
+                                  : "the first world frame shows its own tick's camera, as before", 10); }
+    return on;
+}
+static void wc_slerp(const double A[9], const double B[9], double u, double out[9]) {   /* поворот A -> B на долю u: out = (B A^T)^u A */
+    double Q[9]; m3_mult(B, A, Q);
+    double q[4]; wq_from_m(Q, q);
+    const double a = 2.0 * acos(q[3] > 1.0 ? 1.0 : q[3]), s = sin(a * 0.5);
+    double qa[4];
+    if (s > 1e-9) { const double k = sin(0.5 * a * u) / s; qa[0] = q[0] * k; qa[1] = q[1] * k; qa[2] = q[2] * k; qa[3] = cos(0.5 * a * u); }
+    else { qa[0] = q[0] * u; qa[1] = q[1] * u; qa[2] = q[2] * u; qa[3] = 1.0; }
+    const double n = sqrt(qa[0] * qa[0] + qa[1] * qa[1] + qa[2] * qa[2] + qa[3] * qa[3]);
+    for (int i = 0; i < 4; i++) qa[i] /= n;
+    double R[9]; wq_to_m(qa, R);
+    m3_mul(R, A, out);
+}
+static double wc_ang(const double A[9], const double B[9]) {      /* угол поворота A -> B */
+    double Q[9]; m3_mult(B, A, Q);
+    double q[4]; wq_from_m(Q, q);
+    return 2.0 * acos(q[3] > 1.0 ? 1.0 : q[3]);
+}
+/* ⭐ 25.11.2026 вечер - ПЛАВНЫЙ ВОЗВРАТ ПОКАЗА ПОСЛЕ ЗАГРУЗКИ ОРУЖИЯ (DC_WARP_QS_GLIDE; игрок: «бежишь... камерой смотришь на неё
+ * со стороны, 90 градусов от её направления... нажимаешь... смену оружия... И камера резко смещается одним кадром, куда-то
+ * ресетится, дрыгается»). Прогон qs_base (копия слота 37, бег боком при камере 3.107, смена быстрым слотом на бегу, DC_WARP_DBG):
+ * загрузка оружия ускорена - 8 флипов за 16 мс без показа, первый кадр мира после неё вышел на доле 0.78 своей пары, а экран был
+ * на доле 0.47 пары до загрузки - показ отстал от камеры на 2.3 шага (остаток прежней пары, шаг через загрузку, доля новой).
+ * Правило 13.11 (своё начало пути одной пары) догоняло это за остаток одной пары: пивот на экране 2.8 ед./мс до загрузки -> около
+ * 12 ед./мс (166 ед. за ~14 мс) -> 1 ед./мс. Это и был рывок одним кадром. Теперь показ идёт по пути камер тактов (история пар,
+ * шаг пути - пара; через загрузку - один шаг, лаг там не шагал): от того места, где был экран, прежним ходом, и плавно догоняет
+ * обычный показ (smoothstep: на входе и на выходе скорость без излома) за DC_WARP_QS_GLIDE_K шагов на шаг отставания (5 -
+ * скорость не выше 1.3 обычной; 2.3 шага - за ~0.38 с). Камера игры, наша штанга, лаг и стик не тронуты - меняется только то,
+ * какой миг пути камеры показан. Кадр A на это время тоже идёт по пути (s_wo). DC_WARP_QS_GLIDE=0 - как 13.11. */
+static const int WG_HN = 16;
+static struct { unsigned long long flip[16]; float N[16][9], e[16][3], t[16][3]; long long n; } s_wh;   /* камеры тактов по порядку пар */
+static struct { int on; double q0, d0, W; } s_wg;                       /* q0 - обычный показ на старте, d0 - отставание (шагов), W - шагов */
+static struct { int ok; unsigned long long fr, fn; long long kfn; double pA, tA_ms; } s_wgl;   /* прошлый кадр A: его пара и показанный миг */
+static int wg_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DC_WARP_QS_GLIDE"); on = (e && *e == '0') ? 0 : 1;
+                  std::fprintf(stderr, "frame warp: after a fast-forwarded quick-slot weapon load %s (DC_WARP_QS_GLIDE=%d)%c",
+                               on ? "the screen goes on along the tick cameras from where it was and eases into the normal display"
+                                  : "the first world pair starts from the path before the load and catches up within that pair (13.11)", on, 10); }
+    return on;
+}
+static double wg_k(void) {
+    static double k = -1.0;
+    if (k < 0.0) { const char* e = getenv("DC_WARP_QS_GLIDE_K"); k = (e && *e) ? atof(e) : 5.0;
+                   if (k < 1.0) k = 1.0;
+                   if (k > 30.0) k = 30.0; }
+    return k;
+}
+static double wg_p(double q, double q0, double d0, double W) {   /* показанный миг пути: обычный q минус отставание, гаснущее по smoothstep */
+    double x = W > 1e-6 ? (q - q0) / W : 1.0;
+    if (x < 0.0) x = 0.0;
+    if (x > 1.0) x = 1.0;
+    return q - d0 * (1.0 - x * x * (3.0 - 2.0 * x));
+}
+static void wh_put(long long k, unsigned long long flip, const float N[9], const float e[3], const float t[3]) {
+    const int s = (int)(k % WG_HN);
+    s_wh.flip[s] = flip;
+    memcpy(s_wh.N[s], N, 9 * sizeof(float)); memcpy(s_wh.e[s], e, 3 * sizeof(float)); memcpy(s_wh.t[s], t, 3 * sizeof(float));
+}
+static int wh_slice(long long k0, long long k1, float N[][9], float e[][3], float t[][3]) {   /* камеры k0..k1 из истории в срез */
+    int n = 0;
+    for (long long k = k0; k <= k1 && n < WG_SL; k++, n++) {
+        const int s = (int)(k % WG_HN);
+        memcpy(N[n], s_wh.N[s], 9 * sizeof(float)); memcpy(e[n], s_wh.e[s], 3 * sizeof(float)); memcpy(t[n], s_wh.t[s], 3 * sizeof(float));
+    }
+    return n;
+}
+static void wg_cam(double p, long long k0, int n, const float N[][9], const float e[][3], const float t[][3],
+                   double NX[9], double eX[3], double tX[3]) {   /* камера пути на миг p (номер камеры такта + доля) из среза k0.. */
+    long long k = (long long)floor(p);
+    if (k > k0 + n - 2) k = k0 + n - 2;
+    if (k < k0) k = k0;
+    double u = p - (double)k;
+    if (u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+    const int i = (int)(k - k0);
+    double A[9], B[9];
+    for (int j = 0; j < 9; j++) { A[j] = N[i][j]; B[j] = N[i + 1][j]; }
+    wc_slerp(A, B, u, NX);
+    for (int j = 0; j < 3; j++) { eX[j] = e[i][j] + u * ((double)e[i + 1][j] - e[i][j]); tX[j] = t[i][j] + u * ((double)t[i + 1][j] - t[i][j]); }
+}
+static int wg_arm(int qs, float aA, double now_ms, double t2_ms, int cams, const float Nr[9], const float er[3], const float tr[3],
+                  const float Nn[9], const float en[3], const float tn[3], unsigned long long fr, unsigned long long fn) {
+    long long kfr = -1; int cont = 0;                         /* номер камеры такта fr в истории; история продолжена */
+    if (cams == 1 && fn != fr) {
+        const long long n = s_wh.n;
+        const unsigned long long last = n > 0 ? s_wh.flip[(n - 1) % WG_HN] : 0ull, prev = n > 1 ? s_wh.flip[(n - 2) % WG_HN] : 0ull;
+        if (n > 1 && last == fn && prev == fr) { kfr = n - 2; cont = 1; }                                   /* та же пара ещё раз */
+        else if (n > 0 && last == fr) { wh_put(n, fn, Nn, en, tn); s_wh.n = n + 1; kfr = n - 1; cont = 1; }  /* следующая пара */
+        else if (n > 0 && fr > last) {                                                                       /* флипы без кадра A: шаг пути */
+            wh_put(n, fr, Nr, er, tr); wh_put(n + 1, fn, Nn, en, tn); s_wh.n = n + 2; kfr = n; cont = 1; }
+        else { wh_put(0, fr, Nr, er, tr); wh_put(1, fn, Nn, en, tn); s_wh.n = 2; kfr = 0; }
+    } else s_wh.n = 0;
+    if (!cont && s_wg.on) {
+        s_wg.on = 0;
+        std::fprintf(stderr, "warp: glide dropped - the camera pair is not continuous (flips %llu->%llu, cams %d)%c", fr, fn, cams, 10);
+    }
+    const double q = (double)kfr + (double)aA;
+    const int skipped = cont && kfr > 0 && s_wgl.ok && fr > s_wgl.fn && kfr == s_wgl.kfn + 1 && t2_ms > 1.0;   /* флипы прошли без кадра A */
+    if (skipped && (qs || s_wg.on)) {
+        double p0 = s_wgl.pA + (now_ms - s_wgl.tA_ms) / t2_ms;       /* где был бы экран сейчас, идя дальше своим ходом */
+        if (p0 < s_wgl.pA) p0 = s_wgl.pA;
+        if (p0 > q) p0 = q;
+        const double d0 = q - p0, W = d0 * wg_k() < 3.0 ? 3.0 : d0 * wg_k();
+        const long long k0 = (long long)floor(p0);
+        int ok = d0 >= 0.02 && d0 <= 4.0 && k0 >= 0 && k0 >= s_wh.n - WG_HN && kfr + 1 - k0 + 1 <= WG_SL;
+        double ang = 0.0, de = 0.0, dt = 0.0;
+        if (ok) {
+            float sN[WG_SL][9], se[WG_SL][3], st[WG_SL][3];
+            const int ns = wh_slice(k0, kfr + 1, sN, se, st);
+            double NX[9], eX[3], tX[3], NR[9];
+            wg_cam(p0, k0, ns, (const float(*)[9])sN, (const float(*)[3])se, (const float(*)[3])st, NX, eX, tX);
+            for (int i = 0; i < 9; i++) NR[i] = Nr[i];
+            ang = wc_ang(NR, NX);
+            for (int i = 0; i < 3; i++) { de += (eX[i] - er[i]) * (eX[i] - er[i]); dt += (tX[i] - tr[i]) * (tX[i] - tr[i]); }
+            de = sqrt(de); dt = sqrt(dt);
+            ok = ns >= 2 && ang < 0.35 && de < 1200.0 && dt < 700.0;
+        }
+        static int nl = 0;
+        if (nl++ < 40)
+            std::fprintf(stderr, "warp: quick-slot switch - flips %llu->%llu, the last frame A had %llu->%llu (%.1f ms ago): %s (screen at %.2f, "
+                                 "normal display at %.2f - %.2f steps behind, eased in over %.1f steps; start %.4f rad / eye %.0f / pivot %.0f "
+                                 "from this tick's camera)%c",
+                         fr, fn, s_wgl.fr, s_wgl.fn, now_ms - s_wgl.tA_ms,
+                         ok ? "the screen goes on along the tick cameras" : (d0 < 0.02 ? "not behind" : "too far, its own camera as before"),
+                         p0, q, d0, W, ang, de, dt, 10);
+        if (ok) { s_wg.on = 1; s_wg.q0 = q; s_wg.d0 = d0; s_wg.W = W; } else s_wg.on = 0;
+    }
+    if (s_wg.on && q - s_wg.q0 >= s_wg.W) {
+        s_wg.on = 0;
+        static int ne = 0;
+        if (ne++ < 40) std::fprintf(stderr, "warp: glide done - the screen is on the normal display again at flips %llu->%llu%c", fr, fn, 10);
+    }
+    s_wo.on = 0; s_wo.gl = 0;
+    if (s_wg.on) {
+        long long k0 = (long long)floor(wg_p((double)kfr, s_wg.q0, s_wg.d0, s_wg.W));   /* наименьший миг этой пары - на доле 0 */
+        if (k0 > kfr) k0 = kfr;
+        if (k0 < kfr + 2 - WG_SL) k0 = kfr + 2 - WG_SL;
+        if (k0 < s_wh.n - WG_HN) k0 = s_wh.n - WG_HN;
+        if (k0 < 0) k0 = 0;
+        s_wo.on = 1; s_wo.gl = 1; s_wo.fr = fr; s_wo.fn = fn; s_wo.a0 = aA;
+        s_wo.gkr = kfr; s_wo.gq0 = s_wg.q0; s_wo.gd0 = s_wg.d0; s_wo.gW = s_wg.W; s_wo.gk0 = k0;
+        wh_slice(k0, kfr + 1, s_wo.gN, s_wo.ge, s_wo.gt);
+    }
+    s_wgl.ok = kfr >= 0; s_wgl.fr = fr; s_wgl.fn = fn; s_wgl.kfn = kfr + 1; s_wgl.tA_ms = now_ms;
+    s_wgl.pA = s_wg.on ? wg_p(q, s_wg.q0, s_wg.d0, s_wg.W) : q;
+    return s_wo.on;
+}
+/* main.cpp - перед рендером кадра A: world - в потоке мир игры, qs - окно смены оружия, aA - доля пути, с которой выйдет кадр A,
+ * now_ms - миг рендера, t2_ms - длина пары (два такта). 1 - у этой пары своё начало пути */
+extern "C" int dcvk_warp_cont_arm(int world, int qs, float aA, double now_ms, double t2_ms) {
+    float Nr[9], er[3], tr[3], Nn[9], en[3], tn[3]; unsigned long long fr = 0, fn = 0;
+    const int cams = dc_nots_warp_cams(Nr, er, tr, Nn, en, tn, &fr, &fn);
+    if (s_wo.on && !(cams == 1 && fr == s_wo.fr && fn == s_wo.fn)) { s_wo.on = 0; s_wo.gl = 0; }   /* своя пара кончилась */
+    if (!world) return s_wo.on;
+    if (wc_on() && wg_on()) return wg_arm(qs, aA, now_ms, t2_ms, cams, Nr, er, tr, Nn, en, tn, fr, fn);   /* 25.11 вечер (DC_WARP_QS_GLIDE) */
+    if (!s_wo.on && wc_on() && qs && cams == 1 && fn != fr && s_wl.ok && fr > s_wl.fn && t2_ms > 1.0) {
+        double beta = s_wl.aA + (now_ms - s_wl.tA_ms) / t2_ms;      /* где был бы экран сейчас на пути прежней пары */
+        if (beta < 0.0) beta = 0.0;
+        if (beta > 1.0) beta = 1.0;
+        double u = s_wl.a0 < 0.999 ? (beta - s_wl.a0) / (1.0 - s_wl.a0) : 1.0;
+        if (u < 0.0) u = 0.0;
+        if (u > 1.0) u = 1.0;
+        double NS[9], eS[3], tS[3], NR[9];
+        wc_slerp(s_wl.N0, s_wl.N1, u, NS);
+        for (int i = 0; i < 3; i++) { eS[i] = s_wl.e0[i] + u * (s_wl.e1[i] - s_wl.e0[i]); tS[i] = s_wl.t0[i] + u * (s_wl.t1[i] - s_wl.t0[i]); }
+        for (int i = 0; i < 9; i++) NR[i] = Nr[i];
+        const double ang = wc_ang(NR, NS);
+        double de = 0.0, dt = 0.0;
+        for (int i = 0; i < 3; i++) { de += (eS[i] - er[i]) * (eS[i] - er[i]); dt += (tS[i] - tr[i]) * (tS[i] - tr[i]); }
+        de = sqrt(de); dt = sqrt(dt);
+        const int ok = ang < 0.35 && de < 1200.0 && dt < 700.0;
+        static int nl = 0;
+        if (nl++ < 40)
+            std::fprintf(stderr, "warp: quick-slot switch - flips %llu->%llu, the last frame A had %llu->%llu (%.1f ms ago): %s (beta %.2f, "
+                                 "start %.4f rad / eye %.0f / pivot %.0f from this tick's camera)%c",
+                         fr, fn, s_wl.fr, s_wl.fn, now_ms - s_wl.tA_ms,
+                         ok ? "the first world frame goes on from the path before the load" : "too far, its own camera as before",
+                         beta, ang, de, dt, 10);
+        if (ok) {
+            s_wo.on = 1; s_wo.gl = 0; s_wo.fr = fr; s_wo.fn = fn; s_wo.a0 = aA;
+            for (int i = 0; i < 9; i++) s_wo.N[i] = (float)NS[i];
+            for (int i = 0; i < 3; i++) { s_wo.e[i] = (float)eS[i]; s_wo.t[i] = (float)tS[i]; }
+        }
+    }
+    s_wl.ok = cams == 1; s_wl.fr = fr; s_wl.fn = fn;                 /* путь этого кадра A */
+    for (int i = 0; i < 9; i++) { s_wl.N0[i] = s_wo.on ? s_wo.N[i] : Nr[i]; s_wl.N1[i] = Nn[i]; }
+    for (int i = 0; i < 3; i++) {
+        s_wl.e0[i] = s_wo.on ? s_wo.e[i] : er[i]; s_wl.t0[i] = s_wo.on ? s_wo.t[i] : tr[i];
+        s_wl.e1[i] = en[i]; s_wl.t1[i] = tn[i];
+    }
+    s_wl.a0 = s_wo.on ? s_wo.a0 : 0.0;
+    s_wl.tA_ms = now_ms; s_wl.aA = aA;
+    return s_wo.on;
+}
 /* ⭐ 26.10.2026 - ТИП ORIGINAL: КАДРЫ МЕЖДУ ТАКТАМИ ПО КАМЕРЕ ИГРЫ (memory.c dc_nots_warp_cams, ответ 2). Поворот пары игры - числа
  * 1.3.12 (|R R^T - I| ~ 1e-4): здесь он строго ортогональный, и у неподвижной камеры обе пары одинаковы до бита - сдвиг мира ровно
  * 0. Переприцела нет: вид кадра - вид GTE (единичная дельта - корпус между тактами, arm_warp_make). Пивот - её корпус (кость 0) в
@@ -10767,6 +16921,53 @@ static void warp_in_orig(WarpIn* w) {
             for (int r = 0; r < 3; r++) w->tn[r] = w->tr[r] + (hN[r] - hA[r]);
     }
 }
+/* ⭐ 24.11.2026 - СТЫК КЛИПОВ СТУПЕНЬКОЙ (игрок, 23.11: «когда анимация заканчивается, шот-анимация, да, и когда начинается
+ * новая, либо она уходит в самоповтор... из-за сглаживания происходит мусорный кадр... ты сглаживаешь во время анимации, пока она
+ * проигрывается, но окончание начала анимации должно быть степом, то есть без интерполяции между костями»). Замер 24.11 (копия
+ * слота 7, раптор сбивает её и хватает; копия слота 33, ходьба, бег, прицел): где игра сама меняет клип со смешиванием (байт +0x5D
+ * записи анимации - сколько тактов смешивать; ходьба 3, остановка 4-5, бег 9), поза меняется ровно (5-33 градуса за такт); повтор
+ * цикла (стойка, ходьба, бег, борьба в захвате, ходьба раптора) тоже ровный (0,2-16 градусов); и в обычном движении кость за такт
+ * доходит до 30 градусов. Новый клип без смешивания игры - рез самой игры, но не всякий рез - скачок: вход в прицел (0,1 градуса),
+ * выход из прицела (9,4, дальше 7-8 за такт), этапы подъёма с пола (15-31) - поза идёт дальше ровно, как быстрый такт. А удар
+ * (64,7, корпус 43,8), падение (99,6, корпус 94,5), второй удар (56,3), бросок раптора (узел 81,6) - скачок за ворота позы
+ * (её кость 50 градусов / 300 ед., DC_ARM_WARP_MAXANG/MAXJ; узел актёра 1,2 рад / 300, DC_ACTOR_WARP_JOINT_*): такие кости идут за
+ * родителем, прочие тянутся - смесь двух поз, которой нет ни в одном клипе: это и есть «мусорный кадр». Теперь на стыке, где игра
+ * режет клип и поза прыгает за ворота, костей не тянем: кадры пары - поза такта A, на следующем такте поза нового клипа (как у
+ * игры); её ход и курс идут как шли. Ровные стыки (прицел, повторы циклов) - как прочие такты, без лишнего рывка.
+ * Одно правило для всех скелетов: её (arm_warp_make, запись 0xB928C) и актёров 0..9 (actor_warp_make, та же запись анимации:
+ * клип +0x58, такт +0x60, смешивание +0x5D; у актёра позу держат все узлы, корень едет своим путём).
+ * Стык: 1 - новый клип, игра смешивает сама (тянем), 2 - новый клип без смешивания игры, 3 - тот же клип с начала без смешивания.
+ * DC_ANIM_JOIN: 2 (умолч.) - ступенька на стыках 2 и 3 со скачком за ворота; 1 - только на стыке 2; 0 - стыки как прочие такты
+ * (как было). DC_ANIM_JOIN_ANY=1 - ступенька на каждом стыке 2 (и 3 при DC_ANIM_JOIN=2), даже ровном (выход из прицела - рывок).
+ * DC_ANIM_JOIN_ACT=0 - актёры 0..9 как было (она - по DC_ANIM_JOIN). DC_ANIMJOIN_DBG=1 - строка animjoin: на каждый стык. */
+static int anim_join_kind(unsigned clipA, unsigned tickA, unsigned clipN, unsigned tickN, unsigned blendN) {
+    if (clipA == clipN && tickN >= tickA) return 0;             /* тот же клип идёт дальше (или стоит на половинной скорости) */
+    if (blendN) return 1;                                       /* игра смешивает этот стык сама */
+    return clipA != clipN ? 2 : 3;
+}
+static int anim_join_cfg(int* dbg, int* act, int* any) {
+    static int on = -1, d = 0, ac = 1, an = 0;
+    if (on < 0) { const char* e = getenv("DC_ANIM_JOIN"); on = e ? atoi(e) : 2;
+                  e = getenv("DC_ANIMJOIN_DBG"); d = (e && *e == '1') ? 1 : 0;
+                  e = getenv("DC_ANIM_JOIN_ACT"); ac = (e && *e == '0') ? 0 : 1;
+                  e = getenv("DC_ANIM_JOIN_ANY"); an = (e && *e == '1') ? 1 : 0;
+                  std::fprintf(stderr, "anim join: DC_ANIM_JOIN=%d - %s%s; enemies and NPC %s%c", on,
+                               on >= 2 ? "a new clip without the game's own blend and a clip that starts over - no bone smoothing, the pose of the tick"
+                               : on == 1 ? "a new clip without the game's own blend - no bone smoothing, the pose of the tick"
+                               : "clip joins smoothed like any tick (as before)",
+                               !on ? "" : an ? " (every such join, DC_ANIM_JOIN_ANY=1)" : " (only when the pose jumps past the bone gate)",
+                               on && ac ? "too" : "as before (DC_ANIM_JOIN_ACT=0)", 10); }
+    if (dbg) *dbg = d;
+    if (act) *act = ac;
+    if (any) *any = an;
+    return on;
+}
+static int anim_join_step(int join, int on) { return (join == 2 && on >= 1) || (join == 3 && on >= 2); }
+static const char* anim_join_name(int join, int step) {
+    return join == 1 ? "a new clip blended by the game - smoothed"
+         : join == 2 ? (step ? "a new clip, no game blend - STEP" : "a new clip, no game blend - smoothed")
+         : (step ? "the clip starts over - STEP" : "the clip starts over - smoothed");
+}
 static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, int dbg) {   /* -> сколько костей сдвинуто;
                                                                     hdl - её доворот 19.10 за весь такт (рад, 0 - его нет) */
     const float* const Nr = in.Nr; const float* const er = in.er;     /* 25.10: входы - снимком (WarpIn) */
@@ -10782,6 +16983,25 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
     if (!mode || alpha <= 0.f || (rigid && !(fk && rig))) return 0;
     if (mode == 1 && !in.aim) return 0;
     const int pA = in.pA, pN = in.pN;
+    /* 24.11: стык клипов (шапка выше, anim_join_kind). Её анимация проходов A и N - pt_renderer.c skel_motion_take: клип m[0],
+     * такт m[2], смешивание игры - старший байт m[3]. Ступенька: кадры пары - поза такта A (кости не тянем), её ход и курс идут. */
+    int join_dbg = 0, join_any = 0;
+    const int join_on = anim_join_cfg(&join_dbg, nullptr, &join_any);
+    const int join = (in.mhA && in.mhN) ? anim_join_kind(in.mA[0], in.mA[2], in.mN[0], in.mN[2], (in.mN[3] >> 8) & 0xFFu) : 0;
+    const int join_cand = anim_join_step(join, join_on);         /* рез игры - ступенька, если поза прыгнула за ворота (join_gate) */
+    int join_gate = 0;
+    /* ⭐ 28.11.2026 (DC_PICKUP_POSE_BLEND, шапка - warp_in_take): у пары с камерой картинки под окном и вершинами сборки после окна
+     * начало пути позы - поза прохода картинки P (in.rP), а не поза отрисованного прохода A; конец - поза прохода N, как всегда.
+     * Вершины - прохода A: кость переходит от его позы к позе на этот миг. Скачок P -> N за ворота (50° / 300 ед.), рез клипа
+     * игры, нет кости - как было (с позы A). rv_why: 1 нет кости P, 2 ворота кости, 3 нет кости N, 4 ворота A -> N, 5 ворота
+     * корпуса, 6 ворота корпуса P, 7 корпус не считался, 8 рез клипа, 9 прицел. */
+    int rv = (in.rv && !rigid) ? 1 : 0, rv_why = in.rv ? (rigid ? 9 : 0) : -1;
+    double rv_mx = 0.0, rv_tdj = -1.0;
+    if (rv) {
+        const int joinP = (in.mhP && in.mhN) ? anim_join_kind(in.mP[0], in.mP[2], in.mN[0], in.mN[2], (in.mN[3] >> 8) & 0xFFu) : 0;
+        if (anim_join_step(joinP, join_on) && join_any) { rv = 0; rv_why = 8; }
+    }
+    double join_mx = 0.0; int join_mb = -1;                      /* самая большая кость пары (строка animjoin) */
     /* ⭐ 21.10.2026 (2) (игрок, дев слот 0: «жмёшь прицел - голову и руку Регины разносит в разные стороны»). Снимок костей
      * был «миром» через слот камеры игры 0xBF9F4, а в нашем режиме там неподвижная камера комнаты (замер: её глаз в 18 000 ед.
      * от нашего, поворот другой) - сдвиг кости, переведённый в вид нашей камерой (Nr, er), уходил на сотни единиц, как только
@@ -10806,6 +17026,12 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
         double Qf[16][9], JA[16][3], JN[16][3];  /* поворот кости к родителю на долю пути; сустав в системе родителя (A, N) */
         int par[16]; unsigned have = 0;
         int skip_all = 0;
+        double RP[16][9], QfR[16][9], JP[16][3], JNr[16][3];   /* 28.11: поза P - строгие повороты; поворот к родителю от P к N; суставы */
+        double M0r[9], T0r[3]; int rv_tor = 0;                  /* 28.11: корпус от позы P (вид GTE прохода A) */
+        if (rv) for (int f = 0; f < nbone; f++) {
+            if ((in.okP >> f) & 1u) m3_ortho(in.rP[f], RP[f]);
+            else if ((in.okA >> f) & 1u) { rv = 0; rv_why = 1; break; }
+        }
         for (int f = 0; f < nbone && !skip_all; f++) {
             par[f] = -1;
             if (!((in.okA >> f) & 1u)) continue;     /* кости нет в проходе A - и её вершин в кадре нет */
@@ -10821,7 +17047,7 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
             m3_tv(RA[q], da, JA[f]);                 /* J = Rq^T (Tf - Tq) */
             for (int i = 0; i < 9; i++) Qf[f][i] = (i % 4 == 0) ? 1.0 : 0.0;
             for (int i = 0; i < 3; i++) JN[f][i] = JA[f][i];
-            if (!((in.okN >> f) & 1u) || !((in.okN >> q) & 1u)) continue;   /* нет в проходе N - идёт за родителем */
+            if (!((in.okN >> f) & 1u) || !((in.okN >> q) & 1u)) { if (rv) { rv = 0; rv_why = 3; } continue; }   /* нет в проходе N - идёт за родителем */
             const float *tfn = in.tNb[f], *tqn = in.tNb[q];
             const double dn[3] = { (double)tfn[0] - tqn[0], (double)tfn[1] - tqn[1], (double)tfn[2] - tqn[2] };
             double jn[3]; m3_tv(RN[q], dn, jn);
@@ -10831,7 +17057,36 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
             double q4[4]; wq_from_m(DL, q4);
             const double ang = 2.0 * acos(q4[3] > 1.0 ? 1.0 : q4[3]);
             const double dj = sqrt((jn[0] - JA[f][0]) * (jn[0] - JA[f][0]) + (jn[1] - JA[f][1]) * (jn[1] - JA[f][1]) + (jn[2] - JA[f][2]) * (jn[2] - JA[f][2]));
+            if (rv) {                                /* 28.11 (DC_PICKUP_POSE_BLEND): кость от позы P к позе N */
+                if (!((in.okP >> q) & 1u)) { rv = 0; rv_why = 1; }
+                else {
+                    double LP[9], DLp[9], qp[4];
+                    m3_tmul(RP[q], RP[f], LP);                              /* поза P: кость в системе родителя */
+                    const float *tfp = in.tPb[f], *tqp = in.tPb[q];
+                    const double dp[3] = { (double)tfp[0] - tqp[0], (double)tfp[1] - tqp[1], (double)tfp[2] - tqp[2] };
+                    m3_tv(RP[q], dp, JP[f]);
+                    m3_mult(LN, LP, DLp); wq_from_m(DLp, qp);               /* LN LP^T */
+                    const double angp = 2.0 * acos(qp[3] > 1.0 ? 1.0 : qp[3]);
+                    const double djp = sqrt((jn[0] - JP[f][0]) * (jn[0] - JP[f][0]) + (jn[1] - JP[f][1]) * (jn[1] - JP[f][1]) + (jn[2] - JP[f][2]) * (jn[2] - JP[f][2]));
+                    if (angp > maxang || djp > maxj) { rv = 0; rv_why = 2; }
+                    else {
+                        double qs[4], Ls[9], La[9];
+                        const double s = sin(angp * 0.5);
+                        if (s > 1e-9) { const double k = sin(0.5 * angp * alpha) / s; qs[0] = qp[0] * k; qs[1] = qp[1] * k; qs[2] = qp[2] * k; qs[3] = cos(0.5 * angp * alpha); }
+                        else { qs[0] = qp[0] * alpha; qs[1] = qp[1] * alpha; qs[2] = qp[2] * alpha; qs[3] = 1.0; }
+                        const double n = sqrt(qs[0] * qs[0] + qs[1] * qs[1] + qs[2] * qs[2] + qs[3] * qs[3]); for (int i = 0; i < 4; i++) qs[i] /= n;
+                        wq_to_m(qs, Ls);
+                        m3_mul(Ls, LP, La);                                 /* L(a) - от позы P к позе N на долю a */
+                        m3_mult(La, LA, QfR[f]);                            /* от позы отрисованного прохода: L(a) LA^T */
+                        for (int i = 0; i < 3; i++) JNr[f][i] = jn[i];
+                        if (angp > rv_mx) rv_mx = angp;
+                    }
+                }
+            }
+            if (ang > join_mx) { join_mx = ang; join_mb = f; }       /* 24.11: строка animjoin */
             if (ang > maxang || dj > maxj) {         /* скачок позы - не тянем: кость идёт за родителем */
+                if (rv) { rv = 0; rv_why = 4; }      /* 28.11 */
+                join_gate = 1;                       /* 24.11: на резе клипа - ступенька всем костям */
                 if (gate_all) {                      /* DC_ARM_WARP_GATE_ALL: одна большая кость - не тянем ни одной */
                     skip_all = 1;
                     if (dbg && ll < 230) ll += snprintf(lst + ll, sizeof(lst) - (size_t)ll, " all-skip %d:%.0f/%.0f", f, ang * 57.2957795, dj);
@@ -10864,8 +17119,21 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
                   m3_v(Do, a3, x);  for (int r = 0; r < 3; r++) tav[r] = x[r] + tA[r];
                   m3_v(DNo, n3, x); for (int r = 0; r < 3; r++) tnv[r] = x[r] + in.tNd[r]; }
                 double Rt[9], Tt[3];                 /* где корпус на доле 1 - до её доворота и хода (их добавит dc_raster.vert) */
-                if (rigid) { for (int i = 0; i < 9; i++) Rt[i] = RNv[i]; for (int r = 0; r < 3; r++) Tt[r] = tnv[r]; }
-                else {
+                /* ⭐ 26.11.2026 (игрок, слот 37: «разгоняешься, вперед, бежишь и зажимаешь прицеливание. Этот переход... какой-то
+                 * рывками идет. Прям по регине видно это»). В прицеле (rigid) корпус тянется в виде камеры: от места в виде кадра A к
+                 * месту в виде кадра N, и ворота (DC_ARM_WARP_MAXJ 300) мерили этот сдвиг вместе с ездой самой камеры. На входе в
+                 * прицел камера за такт подъезжает к плечу на 500-640 ед. (кривая aim): прогон ra_a2 - корпус 545, 491, 353 при
+                 * пороге 300, три такта (100 мс) корпус не тянулся - на экране она стояла, камера ехала, на такте прыжок до 30 ед.
+                 * Теперь в прицеле ворота берут меньший из двух сдвигов: в виде камеры и без камеры (как вне прицела: её поза
+                 * относительно её точки и курса); скачок позы (рез клипа, телепорт) большой в обоих - ворота как были. Тянется
+                 * корпус по-прежнему в виде камеры. DC_ARM_WARP_RIGID_GATE=0 - как было. */
+                static int rgate = -1;
+                if (rgate < 0) { const char* e = getenv("DC_ARM_WARP_RIGID_GATE"); rgate = (e && *e == '0') ? 0 : 1;
+                                 std::fprintf(stderr, "arm warp: aim torso gate %s (DC_ARM_WARP_RIGID_GATE=%d)%c",
+                                              rgate ? "ignores the camera's own travel (the smaller of the view and the world jump)"
+                                                    : "in the camera view, as before", rgate, 10); }
+                double Rw[9] = { 1.0, 0.0, 0.0,   0.0, 1.0, 0.0,   0.0, 0.0, 1.0 }, Tw[3] = { tav[0], tav[1], tav[2] };   /* корпус без камеры */
+                if (!rigid || rgate) {
                     double NrD[9], NnD[9], K[9], H[9], t1[9], RNa[9], tna[3], pa[3], pn[3], ke[3];
                     for (int i = 0; i < 9; i++) { NrD[i] = Nr[i]; NnD[i] = in.Nn[i]; }
                     m3_mult(NrD, NnD, K);                /* вид N -> вид A: v_A = Nr Nn^T v_N + Nr (eN - eA) */
@@ -10875,17 +17143,36 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
                     const double cs = cos((double)hdl), sn = sin((double)hdl);
                     const double Ry[9] = { cs, 0.0, sn,   0.0, 1.0, 0.0,   -sn, 0.0, cs };
                     m3_mul(NrD, Ry, t1); m3_mult(t1, NrD, H);   /* её доворот за такт в виде A (как warp_pc_make) */
-                    const double a3[3] = { (double)in.tr[0] - er[0], (double)in.tr[1] - er[1], (double)in.tr[2] - er[2] };
-                    const double n3[3] = { (double)in.tn[0] - er[0], (double)in.tn[1] - er[1], (double)in.tn[2] - er[2] };
-                    m3_v(NrD, a3, pa); m3_v(NrD, n3, pn);   /* пивот камеры A и N в виде A */
-                    m3_tmul(H, RNa, Rt);                     /* Rt = H^T RN */
+                    /* 25.11.2026 вечер: точка её доворота и хода - та же, что у warp_pc_make (her_bones_own): с DC_WARP_HER_OWN - её точка
+                     * (пивот минус лаг), иначе пивот камеры, как было */
+                    const int ho = her_bones_own(in);
+                    double hA[3], hN[3];
+                    for (int i = 0; i < 3; i++) { hA[i] = (double)in.tr[i] - (ho ? (double)in.lr[i] : 0.0);
+                                                  hN[i] = (double)in.tn[i] - (ho ? (double)in.ln[i] : 0.0); }
+                    const double a3[3] = { hA[0] - er[0], hA[1] - er[1], hA[2] - er[2] };
+                    const double n3[3] = { hN[0] - er[0], hN[1] - er[1], hN[2] - er[2] };
+                    m3_v(NrD, a3, pa); m3_v(NrD, n3, pn);   /* её точка (или пивот камеры) A и N в виде A */
+                    m3_tmul(H, RNa, Rw);                     /* Rw = H^T RN */
                     const double d3[3] = { tna[0] - pn[0], tna[1] - pn[1], tna[2] - pn[2] };
-                    m3_tv(H, d3, x); for (int r = 0; r < 3; r++) Tt[r] = pa[r] + x[r];   /* Tt = PA + H^T (TN - PN) */
+                    m3_tv(H, d3, x); for (int r = 0; r < 3; r++) Tw[r] = pa[r] + x[r];   /* Tw = PA + H^T (TN - PN) */
                 }
+                if (rigid) { for (int i = 0; i < 9; i++) Rt[i] = RNv[i]; for (int r = 0; r < 3; r++) Tt[r] = tnv[r]; }
+                else { for (int i = 0; i < 9; i++) Rt[i] = Rw[i]; for (int r = 0; r < 3; r++) Tt[r] = Tw[r]; }
                 double DR[9], q4[4]; m3_mult(Rt, RAv, DR); wq_from_m(DR, q4);   /* поворот корпуса за такт, вид A */
                 tor_ang = 2.0 * acos(q4[3] > 1.0 ? 1.0 : q4[3]);
                 tor_dj = sqrt((Tt[0] - tav[0]) * (Tt[0] - tav[0]) + (Tt[1] - tav[1]) * (Tt[1] - tav[1]) + (Tt[2] - tav[2]) * (Tt[2] - tav[2]));
-                if (tor_ang > maxang || tor_dj > maxj) {
+                double gate_ang = tor_ang, gate_dj = tor_dj;   /* 26.11: ворота корпуса (шапка выше) */
+                if (rigid && rgate) {
+                    double DW[9], qw[4]; m3_mult(Rw, RAv, DW); wq_from_m(DW, qw);
+                    const double cw4 = fabs(qw[3]) > 1.0 ? 1.0 : fabs(qw[3]);
+                    const double aw = 2.0 * acos(cw4);
+                    const double dw = sqrt((Tw[0] - tav[0]) * (Tw[0] - tav[0]) + (Tw[1] - tav[1]) * (Tw[1] - tav[1]) + (Tw[2] - tav[2]) * (Tw[2] - tav[2]));
+                    if (aw < gate_ang) gate_ang = aw;
+                    if (dw < gate_dj) gate_dj = dw;
+                    if (dbg && ll < 230) ll += snprintf(lst + ll, sizeof(lst) - (size_t)ll, " 0w:%.1f/%.0f", aw * 57.2957795, dw);
+                }
+                if (gate_ang > maxang || gate_dj > maxj) {
+                    join_gate = 1;                   /* 24.11: на резе клипа - ступенька всем костям */
                     if (dbg && ll < 230) ll += snprintf(lst + ll, sizeof(lst) - (size_t)ll, " 0:x%.0f/%.0f", tor_ang * 57.2957795, tor_dj);
                 } else {
                     double qa[4], Ra[9], t2[9];
@@ -10899,15 +17186,53 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
                     m3_tv(Do, y, x); for (int r = 0; r < 3; r++) T[0][r] = t0a[r] + x[r];   /* T0 = T0A + D^T a (Tt - TA) */
                     if (dbg && ll < 230) ll += snprintf(lst + ll, sizeof(lst) - (size_t)ll, " 0:%.1f/%.0f", tor_ang * 57.2957795, tor_dj);
                 }
+                if (rv) {   /* 28.11 (DC_PICKUP_POSE_BLEND): корпус от позы P к цели. Камера кадра A этой пары - камера картинки, то есть
+                             * камера прохода P: его корпус в нашем виде (переприцел прохода P) и есть место на картинке, вид A */
+                    if (gate_ang > maxang || gate_dj > maxj || !((in.okP >> 0) & 1u)) { rv = 0; rv_why = 5; }
+                    else {
+                        double DoP[9], RPv[9], tpv[3], DRp[9], qp[4];
+                        m3_ortho(in.dP9, DoP); m3_mul(DoP, RP[0], RPv);
+                        { const double p3[3] = { in.tPb[0][0], in.tPb[0][1], in.tPb[0][2] };
+                          m3_v(DoP, p3, x); for (int r = 0; r < 3; r++) tpv[r] = x[r] + in.tPd[r]; }
+                        rv_tdj = sqrt((tpv[0] - tav[0]) * (tpv[0] - tav[0]) + (tpv[1] - tav[1]) * (tpv[1] - tav[1]) + (tpv[2] - tav[2]) * (tpv[2] - tav[2]));
+                        m3_mult(Rt, RPv, DRp); wq_from_m(DRp, qp);          /* поворот корпуса P -> цель, вид A */
+                        const double angp = 2.0 * acos(qp[3] > 1.0 ? 1.0 : qp[3]);
+                        const double djp = sqrt((Tt[0] - tpv[0]) * (Tt[0] - tpv[0]) + (Tt[1] - tpv[1]) * (Tt[1] - tpv[1]) + (Tt[2] - tpv[2]) * (Tt[2] - tpv[2]));
+                        if (angp > maxang || djp > maxj) { rv = 0; rv_why = 6; }
+                        else {
+                            double qs[4], Rs[9], Rpa[9], Ra2[9], t2[9];
+                            const double s = sin(angp * 0.5);
+                            if (s > 1e-9) { const double k = sin(0.5 * angp * alpha) / s; qs[0] = qp[0] * k; qs[1] = qp[1] * k; qs[2] = qp[2] * k; qs[3] = cos(0.5 * angp * alpha); }
+                            else { qs[0] = qp[0] * alpha; qs[1] = qp[1] * alpha; qs[2] = qp[2] * alpha; qs[3] = 1.0; }
+                            const double n = sqrt(qs[0] * qs[0] + qs[1] * qs[1] + qs[2] * qs[2] + qs[3] * qs[3]); for (int i = 0; i < 4; i++) qs[i] /= n;
+                            wq_to_m(qs, Rs);
+                            m3_mul(Rs, RPv, Rpa);                           /* R(a) - корпус на этот миг, вид A */
+                            m3_mult(Rpa, RAv, Ra2);                         /* от корпуса отрисованного прохода: R(a) RAv^T */
+                            m3_tmul(Do, Ra2, t2); m3_mul(t2, Do, M0r);      /* M0 = D^T Ra D */
+                            const double y[3] = { tpv[0] + alpha * (Tt[0] - tpv[0]) - tA[0], tpv[1] + alpha * (Tt[1] - tpv[1]) - tA[1],
+                                                  tpv[2] + alpha * (Tt[2] - tpv[2]) - tA[2] };
+                            m3_tv(Do, y, T0r);                              /* T0 = D^T (T(a) - tA): место корпуса на этот миг в виде GTE A */
+                            if (angp > rv_mx) rv_mx = angp;
+                            rv_tor = 1;
+                        }
+                    }
+                }
             }
+            if (rv && rv_tor) {                      /* 28.11: корпус и кости - от позы картинки */
+                for (int i = 0; i < 9; i++) M[0][i] = M0r[i];
+                for (int i = 0; i < 3; i++) T[0][i] = T0r[i];
+            } else if (rv) { rv = 0; rv_why = 7; }
             for (int f = 0; f < nbone; f++) {
                 if (f > 0) {
                     const int q = par[f];
                     if (q < 0) continue;
+                    const double* Qx = rv ? QfR[f] : Qf[f];                 /* 28.11: от позы P (DC_PICKUP_POSE_BLEND) */
+                    const double* J0 = rv ? JP[f] : JA[f];
+                    const double* J1 = rv ? JNr[f] : JN[f];
                     double t1[9], t2[9];             /* M_f = M_q Rq Qf Rq^T */
-                    m3_mul(RA[q], Qf[f], t1); m3_mult(t1, RA[q], t2); m3_mul(M[q], t2, M[f]);
+                    m3_mul(RA[q], Qx, t1); m3_mult(t1, RA[q], t2); m3_mul(M[q], t2, M[f]);
                     double y[3], y2[3], y3[3];       /* T_f = T_q + M_q Rq (JA + a (JN - JA)) */
-                    for (int i = 0; i < 3; i++) y[i] = JA[f][i] + (double)alpha * (JN[f][i] - JA[f][i]);
+                    for (int i = 0; i < 3; i++) y[i] = J0[i] + (double)alpha * (J1[i] - J0[i]);
                     m3_v(RA[q], y, y2); m3_v(M[q], y2, y3);
                     for (int i = 0; i < 3; i++) T[f][i] = T[q][i] + y3[i];
                 }
@@ -10951,6 +17276,23 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
             }
         }
     }
+    const int join_step = join_cand && (join_gate || join_any);
+    if (join_step) {                                             /* 24.11: стык клипов - кадры пары в позе такта A */
+        for (int b = 0; b < 16; b++) { bq[b * 4 + 0] = 0.f; bq[b * 4 + 1] = 0.f; bq[b * 4 + 2] = 0.f; bq[b * 4 + 3] = 1.f;
+                                       bt[b * 4 + 0] = 0.f; bt[b * 4 + 1] = 0.f; bt[b * 4 + 2] = 0.f; bt[b * 4 + 3] = 0.f; }
+        nb = 0;
+    }
+    if (join && (join_dbg || join_step)) {                       /* строка на пару: стык, клипы, такты, самая большая кость */
+        static unsigned long long jfn = ~0ull; static long jn = 0;
+        if (jfn != fn && (join_dbg || ++jn <= 40)) { jfn = fn;
+            std::fprintf(stderr, "animjoin: flips %llu->%llu Regina: %s - clip %08X tick %u blend %u (act %u/%u/%u) -> clip %08X tick %u blend %u (act %u/%u/%u)"
+                                 " grab %u/%u, the biggest bone %d %.1f deg, torso %.1f deg%c",
+                         fr, fn, anim_join_name(join, join_step),
+                         in.mA[0], in.mA[2], (in.mA[3] >> 8) & 0xFFu, in.mA[4] & 0xFFu, (in.mA[4] >> 8) & 0xFFu, (in.mA[4] >> 16) & 0xFFu,
+                         in.mN[0], in.mN[2], (in.mN[3] >> 8) & 0xFFu, in.mN[4] & 0xFFu, (in.mN[4] >> 8) & 0xFFu, (in.mN[4] >> 16) & 0xFFu,
+                         in.mN[5] & 0xFFu, (in.mN[5] >> 8) & 0xFFu, join_mb, join_mx * 57.2957795, tor_ang * 57.2957795, 10);
+        }
+    }
     if (dbg) { static unsigned long long lfn = ~0ull; static int la = -1;
         const int ai = (int)(alpha * 100.f + 0.5f);
         if (lfn != fn || la != ai) { lfn = fn; la = ai;
@@ -10960,10 +17302,12 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
                     if (fabs(v) > e) e = fabs(v); }
                 return e; };
             std::fprintf(stderr, "armwarp: flips %llu->%llu alpha %.2f passes %d->%d skel %d/%d delta %d (ortho R0 %.4f D %.4f) bones %d%s masks %04x/%04x fk %d rigid %d"
-                                 " torso %.2f/%.1f turn %.4f tA %.0f%c",
+                                 " torso %.2f/%.1f turn %.4f tA %.0f anim %d %X/%u/%u -> %X/%u/%u join %d%s%c",
                          fr, fn, alpha, pA, pN, okA, okN, dhA, okA ? ortho(r0a) : -1.0, dhA ? ortho(dA) : -1.0, nb, lst,
                          in.okA & 0xFFFFu, in.okN & 0xFFFFu, fk, rigid,
-                         tor_ang * 57.2957795, tor_dj, (double)hdl, sqrt((double)tA[0] * tA[0] + (double)tA[1] * tA[1] + (double)tA[2] * tA[2]), 10);
+                         tor_ang * 57.2957795, tor_dj, (double)hdl, sqrt((double)tA[0] * tA[0] + (double)tA[1] * tA[1] + (double)tA[2] * tA[2]),
+                         in.mhA * 2 + in.mhN, in.mA[0], in.mA[2], (in.mA[3] >> 8) & 0xFFu, in.mN[0], in.mN[2], (in.mN[3] >> 8) & 0xFFu,
+                         join, join_step ? " STEP" : "", 10);
             /* 21.10 (3) замер: корпус кадра A в нашем виде - как его собрал сборщик (вид GTE + дельта) и как считала формула
              * 20.10 (мир через слот камеры игры, затем наша камера кадра A Nr/er) */
             const float *rw = in.rw, *tw = in.tw;
@@ -10981,6 +17325,16 @@ static int arm_warp_make(float alpha, const WarpIn& in, int rigid, float hdl, in
                              pv[0], pv[1], pv[2], po[0], po[1], po[2],
                              sqrt((pv[0] - po[0]) * (pv[0] - po[0]) + (pv[1] - po[1]) * (pv[1] - po[1]) + (pv[2] - po[2]) * (pv[2] - po[2])), rv, 10);
             } } }
+    if (in.rv) {   /* 28.11 (DC_PICKUP_POSE_BLEND): строка на пару - начата ли её поза с картинки под окном */
+        static unsigned long long rfn = ~0ull; static long rn = 0;
+        if (rfn != fn && ++rn <= 40) { rfn = fn;
+            std::fprintf(stderr, "pickup view: flips %llu->%llu her pose %s the picture's pass %d (passes %d->%d, alpha %.2f, why %d) - the picture's torso %.1f from the drawn one, the biggest turn on to the next build %.1f deg%c",
+                         fr, fn, rv ? "goes on from" : "does NOT go on from", in.kP, pA, pN, alpha, rv_why, rv_tdj, rv_mx * 57.2957795, 10); }
+        if (dbg) { static unsigned long long dfn = ~0ull; static int da = -1; const int ai = (int)(alpha * 100.f + 0.5f);
+            if (dfn != fn || da != ai) { dfn = fn; da = ai;
+                std::fprintf(stderr, "posebl: flips %llu->%llu alpha %.2f rev %d why %d P %d A %d N %d tdj %.1f mx %.1f bones %d%c",
+                             fr, fn, alpha, rv, rv_why, in.kP, pA, pN, rv_tdj, rv_mx * 57.2957795, nb, 10); } }
+    }
     return nb;
 }
 /* ⭐ 29.10.2026 - ВРАГИ И NPC МЕЖДУ ТАКТАМИ (руководитель: путь её костей - на слоты актёров 0..9; правило игрока - «только
@@ -11030,6 +17384,8 @@ static int actor_warp_make(float alpha, const WarpIn& in) {
                    e = getenv("DC_ACTOR_WARP_JOINT_OFS"); if (e) jmaxj = atof(e); }
     double a = alpha < 0.f ? 0.0 : alpha > 1.f ? 1.0 : (double)alpha;
     if (hz > 0) { const double st = 29.97 / (double)hz; a = st >= 1.0 ? 0.0 : floor(a / st + 1e-6) * st; }
+    int jdbg = 0, jact = 1, jany = 0;                                  /* 24.11: стык клипов (anim_join_kind) */
+    const int jon = anim_join_cfg(&jdbg, &jact, &jany);
     int nA = 0, nact = 0, nrow = 0, njg = 0, sk[6] = { 0, 0, 0, 0, 0, 0 };   /* не в кадре A, нет в N, другой актёр, масштаб, дельта, ворота корня */
     double mrj = 0.0, mra = 0.0, mja = 0.0;
     const double I9[9] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 };
@@ -11049,6 +17405,12 @@ static int actor_warp_make(float alpha, const WarpIn& in) {
             N.scl[0] != A.scl[0] || N.scl[1] != A.scl[1] || N.scl[2] != A.scl[2]) { sk[3]++; continue; }
         if (in.cams != 2 && !(A.dh && N.dh)) { sk[4]++; continue; }
         const int nn = A.nn;
+        /* 24.11: стык клипов (шапка у anim_join_kind): рез игры со скачком позы за ворота узла - позу держат все узлы (поворот
+         * корня и узлы - такт A), корень едет своим путём; на следующем такте поза нового клипа. Решение - ниже, когда узлы сняты */
+        const int ajoin = (A.mh && N.mh) ? anim_join_kind(A.m[0], A.m[1], N.m[0], N.m[1], N.m[2]) : 0;
+        const int acand = jact && anim_join_step(ajoin, jon);
+        int hold = 0;
+        double rang = -1.0, rdj = -1.0;                                 /* поворот и ход корня за такт (строка animjoin) */
         const double is = 4096.0 / (double)A.scl[0];
         double Do[9], DNo[9], TA[3] = { 0.0, 0.0, 0.0 }, TN[3] = { 0.0, 0.0, 0.0 };
         if (in.cams == 2) { memcpy(Do, I9, sizeof Do); memcpy(DNo, I9, sizeof DNo); }   /* Original: вид кадра - вид GTE */
@@ -11066,6 +17428,22 @@ static int actor_warp_make(float alpha, const WarpIn& in) {
             pq[f] = q;
         }
         if (bad) { sk[3]++; continue; }
+        if (acand) {                                                    /* 24.11: рез клипа - прыгнул ли хоть один узел за ворота */
+            int jgate = jany;
+            for (int f = 0; f < nn && !jgate; f++) {
+                const int q = pq[f];
+                if (q < 0 || !((haveN >> f) & 1u) || !((haveN >> q) & 1u)) continue;
+                double LA[9], LN[9], DL[9], q4[4], ja3[3], jn3[3];
+                const double da[3] = { (double)A.t[f][0] - A.t[q][0], (double)A.t[f][1] - A.t[q][1], (double)A.t[f][2] - A.t[q][2] };
+                const double dn[3] = { (double)N.t[f][0] - N.t[q][0], (double)N.t[f][1] - N.t[q][1], (double)N.t[f][2] - N.t[q][2] };
+                m3_tv(RA[q], da, ja3); m3_tv(RN[q], dn, jn3);
+                m3_tmul(RA[q], RA[f], LA); m3_tmul(RN[q], RN[f], LN); m3_mult(LN, LA, DL); wq_from_m(DL, q4);
+                const double ang = 2.0 * acos(q4[3] > 1.0 ? 1.0 : q4[3]);
+                const double dj = sqrt((jn3[0] - ja3[0]) * (jn3[0] - ja3[0]) + (jn3[1] - ja3[1]) * (jn3[1] - ja3[1]) + (jn3[2] - ja3[2]) * (jn3[2] - ja3[2]));
+                if (ang > jmaxa || dj > jmaxj) jgate = 1;
+            }
+            hold = jgate;
+        }
         double NrD[9], K[9], ke[3];
         for (int i = 0; i < 9; i++) NrD[i] = in.Nr[i];
         { double NnD[9]; for (int i = 0; i < 9; i++) NnD[i] = in.Nn[i];
@@ -11089,8 +17467,9 @@ static int actor_warp_make(float alpha, const WarpIn& in) {
                 const double ang = 2.0 * acos(q4[3] > 1.0 ? 1.0 : q4[3]);
                 const double dj = sqrt((Tt[0] - tav[0]) * (Tt[0] - tav[0]) + (Tt[1] - tav[1]) * (Tt[1] - tav[1]) + (Tt[2] - tav[2]) * (Tt[2] - tav[2]));
                 if (ang > mra) mra = ang; if (dj > mrj) mrj = dj;
-                if (ang > rmaxa || dj > rmaxj) { rootx = 1; break; }    /* скачок (бросок, телепорт, смена) - весь актёр позой такта */
-                double Ra[9], t2[9]; actw_slerp(q4, ang, a, Ra);
+                rang = ang; rdj = dj;
+                if ((!hold && ang > rmaxa) || dj > rmaxj) { rootx = 1; break; }   /* скачок (бросок, телепорт, смена) - весь актёр позой такта */
+                double Ra[9], t2[9]; actw_slerp(q4, ang, hold ? 0.0 : a, Ra);   /* 24.11: стык клипов - поворот корня позой такта A */
                 m3_tmul(Do, Ra, t2); m3_mul(t2, Do, M[f]);              /* в вид GTE прохода A: M = D^T Ra D */
                 const double y[3] = { a * (Tt[0] - tav[0]), a * (Tt[1] - tav[1]), a * (Tt[2] - tav[2]) };
                 m3_tv(Do, y, x); for (int r = 0; r < 3; r++) T[f][r] = ta[r] + x[r];   /* T = tA + D^T a (Tt - tav) */
@@ -11108,14 +17487,26 @@ static int actor_warp_make(float alpha, const WarpIn& in) {
                     const double ang = 2.0 * acos(q4[3] > 1.0 ? 1.0 : q4[3]);
                     const double dj = sqrt((jn[0] - JA[0]) * (jn[0] - JA[0]) + (jn[1] - JA[1]) * (jn[1] - JA[1]) + (jn[2] - JA[2]) * (jn[2] - JA[2]));
                     if (ang > ja) ja = ang;
-                    if (ang > jmaxa || dj > jmaxj) jg++;                /* скачок позы - узел идёт за родителем */
-                    else { actw_slerp(q4, ang, a, Qf); for (int i = 0; i < 3; i++) JN[i] = jn[i]; }
+                    if (!hold) {                                        /* 24.11: стык клипов - узел позой такта A */
+                        if (ang > jmaxa || dj > jmaxj) jg++;            /* скачок позы - узел идёт за родителем */
+                        else { actw_slerp(q4, ang, a, Qf); for (int i = 0; i < 3; i++) JN[i] = jn[i]; }
+                    }
                 }
                 double t1[9], t2[9], y[3], y2[3], y3[3];
                 m3_mul(RA[q], Qf, t1); m3_mult(t1, RA[q], t2); m3_mul(M[q], t2, M[f]);    /* M_f = M_q Rq Qf Rq^T */
                 for (int i = 0; i < 3; i++) y[i] = JA[i] + a * (JN[i] - JA[i]);
                 m3_v(RA[q], y, y2); m3_v(M[q], y2, y3);
                 for (int i = 0; i < 3; i++) T[f][i] = T[q][i] + y3[i];   /* T_f = T_q + M_q Rq (JA + a (JN - JA)) */
+            }
+        }
+        if (ajoin && (jdbg || hold)) {                                  /* 24.11: строка на стык актёра */
+            static unsigned long long jfn[ACTW_SLOTS] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
+            static long jn = 0;
+            if (jfn[k] != in.fn && (jdbg || ++jn <= 40)) { jfn[k] = in.fn;
+                std::fprintf(stderr, "animjoin: flips %llu->%llu actor %d model %08X: %s - clip %08X tick %u blend %u -> clip %08X tick %u blend %u,"
+                                     " root %.1f deg / %.0f, the biggest joint %.1f deg%s%c",
+                             in.fr, in.fn, k, A.model, anim_join_name(ajoin, hold), A.m[0], A.m[1], A.m[2], N.m[0], N.m[1], N.m[2],
+                             rang * 57.2957795, rdj, ja * 57.2957795, rootx ? " (root gate - the whole actor at the tick pose)" : "", 10);
             }
         }
         if (rootx) { sk[5]++; continue; }
@@ -11168,8 +17559,45 @@ static int actor_warp_make(float alpha, const WarpIn& in) {
  * стоит, как в кадре A. У кусков без пары больше 10% вершин кадра A или движется кусок за PAIR_MAX - пар нет: кадр между тактами -
  * повтор, как было. Собирает снимок кадра A (под замком видеокарты), берёт кадр между тактами. DC_PAIR_WARP=0 - выкл (main.cpp),
  * DC_PAIR_DBG=1 - строка pairwarp: на снимок. */
-struct PairBase { double q[4], S[9], tA[3], tN[3]; int on; };
-struct PairSet { int ok = 0, passA = -1, count = 0, moving = 0; unsigned long long frame = 0; PairBase p[PAIR_MAX]; };
+struct PairBase { double q[4], S[9], tA[3], tN[3]; int on, var;     /* var: 22.11 - dc_pair_run_var (polygons with pushed depth) */
+                  double tS[3]; };   /* 01.12.2026 ночь: начало пути начала куска (обычно tA; перескок дорожки - tN минус ход, pair_tread_make) */
+struct PairSet { int ok = 0, passA = -1, count = 0, moving = 0; unsigned long long frame = 0; PairBase p[PAIR_MAX];
+                 int room = -1;      /* 22.11.2026: пара тела нашей комнаты (самая частая метка её вершин; -1 - нет) - плоскость отражения */
+                 int roomFloor = 0; };   /* 28.11.2026: у скольких её вершин точка на плоскости пола кадра A (0 - выбрана по частоте) */
+/* ⭐ 22.11.2026 (игрок, слот 33: «Изображение отражения в кат-сцене дрожит сейчас»): отражение кадров между тактами с парами кусков
+ * (сцена с камерой игры) - кусок сначала идёт долей пути своей пары, потом отражается плоскостью пола на ту же долю пути: плоскость
+ * кадра A, проведённая парой тела нашей комнаты (пол - часть тела, в основном проходе он едет этой парой). Прежде точка отражалась
+ * в кадре A, и пара куска поворачивала её вокруг начала куска над полом: замер кольца ST307 (вход, мёртвый раптор и компи) -
+ * отражение компи уходило на 1-4 точки за показ, пока они сами шли на 0.3, и прыгало назад каждый такт. Пары тела нет - как было.
+ * DC_REFL_PAIRS=0 - как было, DC_REFL_PAIRS_DBG=1 - строки reflpair: (плоскость кадра A и доли пути) */
+static int refl_pairs_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_REFL_PAIRS"); v = (e && *e == '0') ? 0 : 1;
+                 std::fprintf(stderr, "refl: in frames between ticks with piece pairs (scenes with the game camera) a piece goes its pair's share of "
+                                      "the way first and is mirrored after, by the floor plane of frame A moved by the pair of our room's body "
+                                      "(no such pair - as before) - %s (DC_REFL_PAIRS=0 - mirrored in frame A, then the pair, as before)%c",
+                              v ? "on" : "off", 10); }
+    return v;
+}
+/* ⭐ 28.11.2026 (слот 66, ST60F, грузовой лифт; игрок: «каждое некоторое время мигает наше освещение и немножечко поддрагивает и
+ * подлагивает окружение. Все это надо исправить»): после заминки на спуске пятно света на полу в кадре такта ярче, чем в кадрах
+ * между тактами, на ~5 из 255 - мигание с частотой такта. Замер (кольцо, отражение выключено на ходу через порт): разница целиком
+ * от отражения пола. Плоскость кадра A гладкая и через заминку (d в виде -6339 -> -6294 -> -6240, по +54 за такт), а плоскость
+ * кадров между тактами шла парой «тела комнаты» - самой частой метки её вершин. До заминки это был сам пол лифта (пара 37 из 38,
+ * доля пути точно приводила к плоскости следующего такта), после - кусок стен шахты (пара 33, потом 30 из 36), который в виде едет
+ * втрое быстрее пола (+154 за такт): плоскость уходила от пола на 85 единиц к концу такта, пол переставал быть полом отражения,
+ * и отражение в кадрах между тактами пропадало, а в кадре такта было. Теперь пара плоскости - пара того куска нашей комнаты, у
+ * которого больше всего вершин лежит на плоскости пола кадра A (не дальше двух отсечек прохода отражения, не меньше трёх вершин):
+ * плоскость едет вместе с полом, на котором она лежит. Таких вершин нет - как было, самая частая метка; у куска пола нет пары -
+ * плоскость не ведётся (как было без пары тела). Все комнаты, любая сцена с парами. DC_REFL_PAIR_FLOOR=0 - как было. */
+static int refl_pair_floor_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_REFL_PAIR_FLOOR"); v = (e && *e == '0') ? 0 : 1;
+                 std::fprintf(stderr, "refl: the floor plane of frames between ticks moves with the pair of the room piece whose vertices lie "
+                                      "on the plane of frame A (no such vertices - the most frequent piece, as before) - %s (DC_REFL_PAIR_FLOOR)%c",
+                              v ? "on" : "off, as before", 10); }
+    return v;
+}
 static PairSet s_pairSet;
 static void m3_inv(const double* m, double* o, double* det) {
     const double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
@@ -11181,8 +17609,29 @@ static void m3_inv(const double* m, double* o, double* det) {
     o[3] = B * k;  o[4] = (a * i - c * g) * k;  o[5] = -(a * f - c * d) * k;
     o[6] = Cc * k; o[7] = -(a * h - b * g) * k; o[8] = (a * e - b * d) * k;
 }
+/* ⭐ 01.12.2026 ночь (4) - СДВИГ ОТ ПОВОРОТА ВИДА (игрок, слот 111: «Что камера иногда дергается, что окружение иногда дергается
+ * в этих катсценах время от времени»). В облёте лодки (ST612, конец побега) камера игры поворачивается до 12 градусов за такт почти
+ * на месте, и места дальних кусков туннеля (18000-25000 ед. от глаза) в виде камеры уходят за такт на 2000-5200 ед. - дальше предела
+ * сдвига пары (2000), хотя ход самого куска ровный (в его осях 1100 ед. за такт; r111u, проходы 1700-1708 и 1992). Их пары
+ * отказывали: в такты, где отказы набирали больше 10 % потока, весь кадр шёл повтором (1707, 1708, 1992), в остальных отказанные
+ * куски стояли между тактами, пока остальное ехало. Теперь сдвиг пары - меньший из двух: в виде (tN - tA) и за вычетом поворота
+ * самого куска (tN - Q·tA, Q = MN·MA^-1 - так кусок сдвигает поворот вида вокруг глаза), при повороте куска до DC_PAIR_DT_TURN_ANG
+ * (0.35 рад за такт). Путь начала куска - по прямой, как у всех пар: при 12 градусах прямая ближе дуги к глазу на 0.55 % расстояния,
+ * вдоль луча зрения - на экране не видно. Скачок дорожки (перескок назад на период) так и остаётся скачком: в осях куска он те же
+ * 2900-4000 ед. Общее правило: все комнаты и сцены с парами кусков. DC_PAIR_DT_TURN=0 - сдвиг только в виде, как было. */
+static int pair_dt_turn_on(double* angMax) {
+    static int v = -1; static double a = 0.35;
+    if (v < 0) { const char* e = getenv("DC_PAIR_DT_TURN"); v = (e && *e == '0') ? 0 : 1;
+                 e = getenv("DC_PAIR_DT_TURN_ANG"); if (e && atof(e) > 0.0) a = atof(e);
+                 std::fprintf(stderr, "pair: a piece whose shift is the turn of the view around the eye (tN - Q*tA up to 2000) is a plain step for "
+                                      "turns up to %.2f rad a tick - %s (DC_PAIR_DT_TURN=0 - the shift in the view only, as before)%c", a, v ? "on" : "off", 10); }
+    *angMax = a;
+    return v;
+}
 /* пара куска по его матрицам кадров A и N (pair_build): 1 - взята (b заполнена, *mv - кусок движется), 0 - скачок (поворот
  * больше 0.7 рад, сдвиг больше 2000 ед., масштаб больше 25%), -1 - матрица кадра A вырождена */
+static double s_pbm_ang = 0.0, s_pbm_dt = 0.0, s_pbm_sdev = 0.0;   /* 22.11: why the last pair was refused (DC_PAIR_DBG=2) */
+static double s_pbm_dtq = 0.0;                                     /* 01.12.2026 ночь (4): сдвиг за вычетом поворота куска */
 static int pair_base_make(const double* MA, const double* tA, const double* MN, const double* tN, PairBase& b, int* mv) {
     *mv = 0;
     double iA[9], det = 0.0;
@@ -11203,14 +17652,167 @@ static int pair_base_make(const double* MA, const double* tA, const double* MN, 
     for (int k = 0; k < 9; k++) { const double dv = fabs(S[k] - ((k % 4 == 0) ? 1.0 : 0.0)); if (dv > sdev) sdev = dv; }
     const double dt = sqrt((tN[0] - tA[0]) * (tN[0] - tA[0]) + (tN[1] - tA[1]) * (tN[1] - tA[1]) + (tN[2] - tA[2]) * (tN[2] - tA[2]));
     *mv = ang > 1e-5 || dt > 0.05 || sdev > 1e-5;
-    if (ang > 0.7 || dt > 2000.0 || sdev > 0.25) return 0;
+    double dtq = dt;                                           /* 01.12.2026 ночь (4): сдвиг за вычетом поворота куска (DC_PAIR_DT_TURN) */
+    { double am = 0.0;
+      if (dt > 2000.0 && pair_dt_turn_on(&am) && ang <= am) {
+          double qa[3];
+          for (int r = 0; r < 3; r++) qa[r] = Q[r * 3] * tA[0] + Q[r * 3 + 1] * tA[1] + Q[r * 3 + 2] * tA[2];
+          dtq = sqrt((tN[0] - qa[0]) * (tN[0] - qa[0]) + (tN[1] - qa[1]) * (tN[1] - qa[1]) + (tN[2] - qa[2]) * (tN[2] - qa[2]));
+      } }
+    s_pbm_ang = ang; s_pbm_dt = dt; s_pbm_sdev = sdev; s_pbm_dtq = dtq;   /* 22.11: DC_PAIR_DBG=2 - pairrej: */
+    if (ang > 0.7 || (dt > 2000.0 && dtq > 2000.0) || sdev > 0.25) return 0;
     memcpy(b.q, q, sizeof q); memcpy(b.S, S, sizeof S); memcpy(b.tA, tA, 3 * sizeof(double)); memcpy(b.tN, tN, 3 * sizeof(double));
+    memcpy(b.tS, tA, 3 * sizeof(double));
     b.on = 1;
     return 1;
 }
-static int pair_build(int passA, unsigned long long frame) {
+/* ⭐ 01.12.2026 ночь - ПЕРЕСКОК ДОРОЖКИ В ПАРАХ КУСКОВ (игрок, слот 111: «Слот 111, катсцена и само движение в новой комнате, где вот
+ * это вот бесконечный луп типа, они какие-то дерганые»; «Что камера иногда дергается, что окружение иногда дергается в этих
+ * катсценах время от времени»). Побег на лодке ST612 (комната 90, сцена с камерой игры - кадры между тактами строят пары кусков):
+ * куски туннеля нашей комнаты едут за такт ~1000 ед. и раз в 4 такта разом перескакивают назад (картинка дорожки повторяется). Пара
+ * такого куска - «скачок» (сдвиг больше 2000, pair_base_make), его вершины оставались без пары, и порог покрытия (90 % потока кадра A)
+ * снимал пары со всего кадра: каждый 4-й такт шёл повтором (кольцо r111b: «14»/«044» каждые 8 показов), туннель и лодка дёргались.
+ * Теперь прогон нашей комнаты (кусок таблицы: ключ - слот, вершин GTE нет), чей ход за такт - ход прошлого такта того же куска
+ * (тот же ключ в проходе A-1, поворот за оба такта меньше DC_PAIR_TREAD_ANG) плюс перескок назад вдоль этого хода (дальше 1500 ед.,
+ * против хода), - дорожка: кусок сразу стоит на месте следующего такта минус ход прошлого такта и доезжает до него этим ходом (как
+ * piece_warp_make у своей камеры: на доле 1 - ровно следующий такт, щели у камеры нет). Общее правило: все комнаты, любая сцена с
+ * парами кусков. DC_PAIR_TREAD=0 - как было, DC_PAIR_TREAD_DBG=1 - строки pair tread: (каждый проверенный скачок).
+ * 01.12.2026 ночь (2): во второй половине побега лодка поворачивает (камера ~0.01 рад за такт), и в виде камеры ход куска за такт
+ * сбивается поворотом его места (на 18000 ед. от камеры - ~180 ед. вбок при ходе 1000): у одного куска туннеля из девяти косинус
+ * скачка с ходом -0.971...-0.979 (порог -0.98), его вершины без пары, каждый 4-й такт снова повтор (r111r, проходы 1131-1271,
+ * 1339-1363). Теперь направление сверяется ещё и в осях самого куска (u = M^-1 t - место камеры в осях куска: поворот камеры
+ * его не трогает, только ход и скачок), годится любое из двух. Порог прежний - у смены ракурса направления случайны в обоих видах.
+ * DC_PAIR_TREAD_TURN=0 - только вид камеры, как в первой версии.
+ * 01.12.2026 ночь (3): в конце побега камера игры за 13 тактов облетает лодку (0.07-0.2 рад за такт), и в такты перескока все 8
+ * кусков туннеля отказывались («a turn»: поворот больше 0.05) - повтор кадра посреди облёта (r111s, проходы 1697 и 1701), хотя в
+ * осях куска скачок точно против хода (косинус -1.000). Теперь в осях куска дорожка берётся до DC_PAIR_TREAD_TURN_ANG (0.35 рад за
+ * такт - как предел ровного хода камеры DC_PAIR_ROOM_FAST (4); быстрее - и так смена ракурса), ход прошлого такта сверяется длиной в осях
+ * куска (поворот удлиняет его в виде камеры), а начало пути - место кадра A плюс скачок, увиденный в осях куска и повёрнутый в вид
+ * кадра A (tA + MA·jm): без поворота это ровно прежнее «следующий такт минус ход», с поворотом - без бокового сдвига от него. */
+static int pair_tread_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_PAIR_TREAD"); v = (e && *e == '0') ? 0 : 1;
+                 std::fprintf(stderr, "pair tread: a piece of our room that jumps back along its own last step (a treadmill) goes between ticks "
+                                      "with that step, arriving at the next tick - %s (DC_PAIR_TREAD=0 - it stands, as before)%c", v ? "on" : "off", 10); }
+    return v;
+}
+/* 10.12.2026 вечер: дорожка по шагу соседей (pair_build, после пар по ключу) - когда своего хода такт назад у куска нет */
+static int pair_tread_nb_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_PAIR_TREAD_NB"); v = (e && *e == '0') ? 0 : 1;
+                 std::fprintf(stderr, "pair tread nb: a piece of our room whose own last step is not known (the tick before it went with the "
+                                      "room's body) and that jumps back along the step of another moving piece goes between ticks with that step - "
+                                      "%s (DC_PAIR_TREAD_NB=0 - it stands, and the frame may lose its pairs, as before)%c", v ? "on" : "off", 10); }
+    return v;
+}
+static double pair_tread_ang(void) {             /* поворот за такт, до которого шаг - шаг (как DC_PAIR_TREAD_ANG у pair_tread_make) */
+    static double v = -1.0;
+    if (v < 0.0) { const char* e = getenv("DC_PAIR_TREAD_ANG"); v = e ? atof(e) : 0.05; if (v < 0.0) v = 0.0; }
+    return v;
+}
+/* прогон ia кадра A (passA): его ключ key, матрицы кадров A и N. 1 - дорожка, b заполнена (tS - начало пути). Прогон того же куска
+ * такт назад - тот же по счёту среди прогонов с этим ключом (как пары по ключу: одинаковые ключи - по порядку появления) */
+static int pair_tread_make(int passA, int ia, uint32_t key, const double* MA, const double* tA, const double* MN, const double* tN, PairBase& b) {
+    static int dbg = -1, turnOn = 1; static double gang = 0.05, gangT = 0.35;
+    if (dbg < 0) { const char* e = getenv("DC_PAIR_TREAD_DBG"); dbg = (e && *e == '1') ? 1 : 0;
+                   e = getenv("DC_PAIR_TREAD_ANG"); if (e) gang = atof(e);
+                   e = getenv("DC_PAIR_TREAD_TURN"); turnOn = (e && *e == '0') ? 0 : 1;
+                   e = getenv("DC_PAIR_TREAD_TURN_ANG"); if (e) gangT = atof(e);
+                   std::fprintf(stderr, "pair tread: the jump direction is checked in the camera view (turns up to %.2f rad a tick)%s (DC_PAIR_TREAD_TURN)%c",
+                                gang, turnOn ? " and in the piece's own axes (turns up to DC_PAIR_TREAD_TURN_ANG; there the path starts at the jump seen in "
+                                               "its axes, so a turning camera bends nothing)" : " only, as at first", 10); }
+    const int r0 = dc_pair_pass_get(passA, nullptr);
+    int ord = 0, cntA = 0;
+    for (int i = 0; i < r0; i++) {
+        uint32_t k = 0; int n = 0; double M[9], t[3];
+        if (!dc_pair_run_get(passA, i, &k, &n, M, t) || k != key) continue;
+        if (i < ia) ord++;
+        cntA++;
+    }
+    const int r1 = dc_pair_pass_get(passA - 1, nullptr);
+    int found = -1, dup = 0;
+    double M1[9], t1[3];
+    for (int i = 0; i < r1; i++) {
+        uint32_t k = 0; int n = 0; double M[9], t[3];
+        if (!dc_pair_run_get(passA - 1, i, &k, &n, M, t) || k != key) continue;
+        if (dup == ord) { found = i; memcpy(M1, M, sizeof M1); memcpy(t1, t, sizeof t1); }
+        dup++;
+    }
+    int res = 0; const char* why = "";
+    double s[3] = { 0.0, 0.0, 0.0 }, j[3] = { 0.0, 0.0, 0.0 }, sl = 0.0, jl = 0.0, cs = 0.0, csm = 0.0, sml = 0.0, jml = 0.0, angP = 0.0, angC = 0.0;
+    double jA[3] = { 0.0, 0.0, 0.0 };   /* 01.12.2026 ночь (3): скачок в осях куска, повёрнутый в вид кадра A (MA·jm) */
+    PairBase bp, bc; int mvp = 0, mvc = 0;
+    if (r1 < 0) why = "the tick before is not known";
+    else if (found < 0 || dup != cntA) why = "another count of this piece's runs one tick before";
+    else if (pair_base_make(M1, t1, MA, turnOn ? t1 : tA, bp, &mvp) != 1) why = "the tick before was no plain step";   /* (3): с осями - только поворот и масштаб, длина хода - ниже */
+    else if (pair_base_make(MA, tA, MN, tA, bc, &mvc) != 1) why = "this tick turns or stretches too much";
+    else {
+        angP = 2.0 * acos(bp.q[3] > 1.0 ? 1.0 : bp.q[3]); angC = 2.0 * acos(bc.q[3] > 1.0 ? 1.0 : bc.q[3]);
+        for (int r = 0; r < 3; r++) { s[r] = tA[r] - t1[r]; j[r] = (tN[r] - tA[r]) - s[r]; }
+        sl = sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]); jl = sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
+        cs = (sl > 0.0 && jl > 0.0) ? (s[0] * j[0] + s[1] * j[1] + s[2] * j[2]) / (sl * jl) : 0.0;
+        int haveM = 0;
+        if (turnOn) {   /* 01.12.2026 ночь (2): то же в осях куска - u = M^-1 t трёх тактов, ход uA-u1, скачок (uN-uA)-ход */
+            double i1[9], iA[9], iN[9], d1 = 0.0, dA = 0.0, dN = 0.0;
+            m3_inv(M1, i1, &d1); m3_inv(MA, iA, &dA); m3_inv(MN, iN, &dN);
+            if (fabs(d1) >= 1e-12 && fabs(dA) >= 1e-12 && fabs(dN) >= 1e-12) {
+                double u1[3], uA[3], uN[3], sm[3], jm[3], sA[3];
+                for (int r = 0; r < 3; r++) {
+                    u1[r] = i1[r * 3] * t1[0] + i1[r * 3 + 1] * t1[1] + i1[r * 3 + 2] * t1[2];
+                    uA[r] = iA[r * 3] * tA[0] + iA[r * 3 + 1] * tA[1] + iA[r * 3 + 2] * tA[2];
+                    uN[r] = iN[r * 3] * tN[0] + iN[r * 3 + 1] * tN[1] + iN[r * 3 + 2] * tN[2];
+                }
+                for (int r = 0; r < 3; r++) { sm[r] = uA[r] - u1[r]; jm[r] = (uN[r] - uA[r]) - sm[r]; }
+                for (int r = 0; r < 3; r++) {   /* (3): в единицы вида кадра A - длины и направления сверяются там */
+                    sA[r] = MA[r * 3] * sm[0] + MA[r * 3 + 1] * sm[1] + MA[r * 3 + 2] * sm[2];
+                    jA[r] = MA[r * 3] * jm[0] + MA[r * 3 + 1] * jm[1] + MA[r * 3 + 2] * jm[2];
+                }
+                sml = sqrt(sA[0] * sA[0] + sA[1] * sA[1] + sA[2] * sA[2]); jml = sqrt(jA[0] * jA[0] + jA[1] * jA[1] + jA[2] * jA[2]);
+                csm = (sml > 0.0 && jml > 0.0) ? (sA[0] * jA[0] + sA[1] * jA[1] + sA[2] * jA[2]) / (sml * jml) : 0.0;
+                haveM = 1;
+            }
+        }
+        /* вид камеры - как в первой версии (поворот до DC_PAIR_TREAD_ANG); оси куска - поворот до DC_PAIR_TREAD_TURN_ANG */
+        const int okC = angP <= gang && angC <= gang && sl >= 50.0 && sl <= 2000.0 && jl >= 1500.0 && cs <= -0.98;
+        const int okM = haveM && angP <= gangT && angC <= gangT && sml >= 50.0 && sml <= 2000.0 && jml >= 1500.0 && csm <= -0.98;
+        const double gt = turnOn ? gangT : gang, st = turnOn ? sml : sl;
+        if (okM || okC) {
+            b = bc;
+            memcpy(b.tA, tA, sizeof b.tA); memcpy(b.tN, tN, sizeof b.tN);
+            for (int r = 0; r < 3; r++) b.tS[r] = okM ? tA[r] + jA[r] : tN[r] - s[r];   /* на доле 0 - место кадра A плюс скачок (без поворота - следующий такт минус ход), на доле 1 - ровно следующий такт */
+            b.on = 1; res = 1; why = okM ? "a treadmill seen in its axes: starts at the jump, arrives at the next tick" : "a treadmill: arrives at the next tick with the last step";
+        }
+        else if (angP > gt || angC > gt) why = "a turn";
+        else if (st < 50.0) why = "no step the tick before";
+        else if (st > 2000.0) why = "the tick before was no plain step";
+        else why = "not a jump back along the step";
+    }
+    if (dbg) { static long nl = 0, nr = 0;   /* принятые и отказы - каждому свой предел строк */
+        if (res ? ++nl <= 3000 : ++nr <= 3000) std::fprintf(stderr, "pair tread: pass %d run %d key %08X - %s (runs with this key %d, one tick before %d, step %.0f,%.0f,%.0f = %.0f, "
+                                              "jump %.0f,%.0f,%.0f = %.0f, cos %.3f; in its axes step %.0f, jump %.0f, cos %.3f; turns %.4f / %.4f rad)%c", passA, ia, key, why, cntA, dup,
+                                      s[0], s[1], s[2], sl, j[0], j[1], j[2], jl, cs, sml, jml, csm, angP, angC, 10); }
+    return res;
+}
+/* ⭐ 01.12.2026 ночь - КУСОК НА ТОМ ЖЕ МЕСТЕ ВАЖНЕЕ КЛЮЧА (игрок, слот 111, пролёт камеры ST610: «Что камера иногда дергается, что
+ * окружение иногда дергается в этих катсценах время от времени»). Ключ прогона GTE - первые три вершины его модели. У спрайтов
+ * ST610 (11 квадов по 4 вершины вдоль стены, каждый со своим местом) вершины модели меняет анимация, и ключ за такт переходит к
+ * соседнему спрайту: пара по ключу сводила спрайт кадра A с соседом в следующем такте (за 2000-5400 ед. - отказ, ближе - спрайт
+ * ехал к соседу), а свой спрайт на том же месте оставался без пары. С камерой, вставшей после пролёта, отказов набиралось на 10.5 %
+ * потока, и каждый 6-й такт шёл повтором (кольцо r111b: «144»/«04» каждые 12 показов). Теперь прогон кадра A с вершинами GTE,
+ * у которого в следующем такте есть прогон с тем же числом вершин и той же матрицей (поворот и сдвиг совпали), - стоит в паре с
+ * ним, до пар по ключу: кусок на том же месте - тот же кусок. Общее правило: все комнаты, все сцены с парами кусков. DC_PAIR_PLACE=0
+ * - как было. */
+static int pair_place_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_PAIR_PLACE"); v = (e && *e == '0') ? 0 : 1;
+                 std::fprintf(stderr, "pair place: a run of frame A that the next tick draws with the same matrix and vertex count stands with it, "
+                                      "before the pairs by key - %s (DC_PAIR_PLACE=0 - by key only, as before)%c", v ? "on" : "off", 10); }
+    return v;
+}
+/* 29.11.2026 (dc_tick_frame_alpha): draw-ы и проекция кадра A - параметрами (снимок отдаёт свои, кадр такта - свои до снимка) */
+static int pair_build(int passA, unsigned long long frame, const std::vector<Draw>& draws, float ox, float oy, float H, float Hs) {
     PairSet& P = s_pairSet;
-    P.ok = 0; P.passA = passA; P.count = 0; P.moving = 0; P.frame = frame;
+    P.ok = 0; P.passA = passA; P.count = 0; P.moving = 0; P.frame = frame; P.room = -1; P.roomFloor = 0;
     static int dbg = -1;
     if (dbg < 0) { const char* e = getenv("DC_PAIR_DBG"); dbg = e ? atoi(e) : 0; }   /* 2 - строка на каждый снимок */
     if (dc_pair_vetoed(passA)) {
@@ -11231,13 +17833,53 @@ static int pair_build(int passA, unsigned long long frame) {
       for (int j = 0; j < rN; j++) { uint32_t k = 0; if (dc_pair_run_get(passA + 1, j, &k, &n0, M0, t0)) kn.push_back({ k, j }); } }
     std::sort(ka.begin(), ka.end()); std::sort(kn.begin(), kn.end());
     P.count = rA < PAIR_MAX ? rA : PAIR_MAX;
-    for (int i = 0; i < P.count; i++) P.p[i].on = 0;
+    for (int i = 0; i < P.count; i++) { P.p[i].on = 0; P.p[i].var = 0; }
     int matched = 0, rej = 0, beyond = 0, beyondMoving = 0, movingRej = 0, nDiff = 0;
     long vOn = 0, vStill = 0;                                    /* вершины кусков с парой и неподвижных кусков за PAIR_MAX */
     static std::vector<char> usedA, usedN;                       /* 27.10: прогоны, у которых ключ нашёлся (DC_PAIR_SAMEPLACE ниже) */
     usedA.assign((size_t)rA, 0); usedN.assign((size_t)rN, 0);
+    /* ⭐ 01.12.2026 ночь: кусок на том же месте - тот же кусок, до пар по ключу (DC_PAIR_PLACE, см. pair_place_on). Прогон кадра A с
+     * вершинами GTE и прогон следующего такта с тем же числом вершин, той же матрицей и тем же сдвигом; из таких - с тем же ключом,
+     * если есть. Пара стоячая (как пара по ключу у неподвижного куска), за PAIR_MAX - стоит, как стоял бы с парой по ключу. */
+    int nPlace = 0, nTread = 0;
+    const int treadOn = pair_tread_on();
+    const int treadNb = treadOn && pair_tread_nb_on();   /* 10.12.2026 вечер: дорожка по шагу соседей (ниже, после пар по ключу) */
+    struct TreadQ { int i; uint32_t key; double MA[9], tA[3], MN[9], tN[3]; };
+    static TreadQ tq[16]; int ntq = 0;
+    if (pair_place_on()) {
+        struct Nr { uint32_t k; int n; double M[9], t[3]; };
+        static std::vector<Nr> nr;
+        nr.resize((size_t)rN);
+        for (int j = 0; j < rN; j++) { Nr& e = nr[(size_t)j]; e.k = 0; e.n = -1; if (!dc_pair_run_get(passA + 1, j, &e.k, &e.n, e.M, e.t)) e.n = -1; }
+        for (int i = 0; i < rA; i++) {
+            uint32_t kA = 0; int nA = 0; double MA[9], tA[3];
+            if (!dc_pair_run_get(passA, i, &kA, &nA, MA, tA) || nA <= 0) continue;
+            int best = -1;
+            for (int j = 0; j < rN; j++) {
+                const Nr& e = nr[(size_t)j];
+                if (usedN[(size_t)j] || e.n != nA) continue;
+                int same = 1;
+                for (int k = 0; k < 9 && same; k++) if (fabs(e.M[k] - MA[k]) > 1e-6) same = 0;
+                for (int k = 0; k < 3 && same; k++) if (fabs(e.t[k] - tA[k]) > 0.01) same = 0;
+                if (!same) continue;
+                if (best < 0) best = j;
+                if (e.k == kA) { best = j; break; }
+            }
+            if (best < 0) continue;
+            if (i < P.count) {
+                int mvp = 0;
+                if (pair_base_make(MA, tA, nr[(size_t)best].M, nr[(size_t)best].t, P.p[i], &mvp) != 1) continue;
+                P.p[i].var = dc_pair_run_var(passA, i);
+                vOn += nA;
+                if (mvp) P.moving++;
+            } else { beyond++; vStill += nA; }
+            usedA[(size_t)i] = 1; usedN[(size_t)best] = 1; nPlace++;
+        }
+    }
     size_t ia = 0, in = 0;
     while (ia < ka.size() && in < kn.size()) {                   /* одинаковые ключи - по порядку появления */
+        if (usedA[(size_t)ka[ia].second]) { ia++; continue; }    /* 01.12.2026 ночь: уже в паре места (DC_PAIR_PLACE) */
+        if (usedN[(size_t)kn[in].second]) { in++; continue; }
         if (ka[ia].first < kn[in].first) { ia++; continue; }
         if (ka[ia].first > kn[in].first) { in++; continue; }
         const int i = ka[ia].second, j = kn[in].second;
@@ -11261,9 +17903,81 @@ static int pair_build(int passA, unsigned long long frame) {
         int mv = 0;
         const int pr = pair_base_make(MA, tA, MN, tN, P.p[i], &mv);
         if (pr < 0) { rej++; continue; }
-        if (pr == 0) { rej++; if (mv) movingRej++; continue; }
+        if (pr == 0 && treadOn && mv && nA == 0 && nN == 0) {   /* 01.12.2026 ночь: кусок нашей комнаты - перескок дорожки? (DC_PAIR_TREAD) */
+            const double sa = s_pbm_ang, sd = s_pbm_dt, ss = s_pbm_sdev, sq = s_pbm_dtq;
+            if (pair_tread_make(passA, i, k0, MA, tA, MN, tN, P.p[i]) == 1) {
+                P.p[i].var = dc_pair_run_var(passA, i);
+                P.moving++; nTread++;
+                continue;
+            }
+            s_pbm_ang = sa; s_pbm_dt = sd; s_pbm_sdev = ss; s_pbm_dtq = sq;   /* строка pairrej: - про его собственную пару */
+            if (treadNb && ntq < 16) {                          /* 10.12.2026 вечер: попробовать шаг соседей (ниже) */
+                TreadQ& t = tq[ntq++]; t.i = i; t.key = k0;
+                memcpy(t.MA, MA, sizeof t.MA); memcpy(t.tA, tA, sizeof t.tA); memcpy(t.MN, MN, sizeof t.MN); memcpy(t.tN, tN, sizeof t.tN);
+            }
+        }
+        if (pr == 0) { rej++; if (mv) movingRej++;
+            if (dbg >= 2) { static long nr = 0, nrMax = -1;   /* 22.11 (slot 36): which run is refused and why */
+                if (nrMax < 0) { const char* e = getenv("DC_PAIR_REJ_N"); nrMax = e ? atol(e) : 3000; }   /* 01.12.2026: предел строк */
+                if (++nr <= nrMax) { int dupA = 0, dupN = 0;
+                    for (const auto& e : ka) if (e.first == k0) dupA++;
+                    for (const auto& e : kn) if (e.first == k0) dupN++;
+                    std::fprintf(stderr, "pairrej: pass %d run %d -> %d key %08X n %d/%d same key %d/%d turn %.3f move %.0f stretch %.3f "
+                                         "tA %.0f,%.0f,%.0f tN %.0f,%.0f,%.0f turned %.0f%c", passA, i, j, k0, nA, nN, dupA, dupN, s_pbm_ang, s_pbm_dt, s_pbm_sdev,
+                                 tA[0], tA[1], tA[2], tN[0], tN[1], tN[2], s_pbm_dtq, 10); } }
+            continue; }
+        P.p[i].var = dc_pair_run_var(passA, i);
         vOn += nA;
         if (mv) P.moving++;
+    }
+    /* ⭐ 10.12.2026 вечер - ДОРОЖКА ПО ШАГУ СОСЕДЕЙ (игрок, слот 42, спуск на B3 в большом лифте ST60F: «когда до секции
+     * определенной доезжает, проезжает ее мимо, есть дрыжок, такое подлагивание, телепорт небольшой офсета геометрии всей сцены»).
+     * Замер (o_s42d_dbg и o_s42s, DC_PAIR_DBG=2, DC_PAIR_TREAD_DBG=1): три куска стены 1037DC едут по 100 ед. за такт и раз в 50
+     * тактов один из них переносится на 14900 назад. Дорожка (pair_tread_make) берёт ход прошлого такта из прогона того же куска
+     * такт назад, а его не было: прошлым тактом кусок ехал парой тела комнаты (room_tag, rl_moves_with), его ключ на такте переноса
+     * новый - «another count of this piece's runs one tick before». Пара отказана, без неё 690 вершин из 4899, покрытие ниже 90 %:
+     * кадры между тактами всего кадра шли повтором, на такте шахта прыгала (проходы 611, 661). Теперь кусок нашей комнаты, чья
+     * дорожка не взята, а скачок этого такта - назад вдоль шага другого едущего куска (пара взята: ход 50..2000 ед., поворот
+     * меньше DC_PAIR_TREAD_ANG у обоих, скачок от 1500 ед., косинус с шагом не больше -0.98), - дорожка с этим шагом: сразу стоит на
+     * месте следующего такта минус шаг и доезжает до него (как pair_tread_make). Общее правило: все комнаты и сцены с парами кусков.
+     * DC_PAIR_TREAD_NB=0 - как было (кусок стоит, кадр может остаться без пар). */
+    int nTreadNb = 0;
+    for (int t = 0; t < ntq; t++) {
+        const TreadQ& q = tq[t];
+        if (q.i < 0 || q.i >= P.count || P.p[q.i].on) continue;
+        PairBase bc; int mvc = 0;
+        if (pair_base_make(q.MA, q.tA, q.MN, q.tA, bc, &mvc) != 1) continue;          /* только поворот самого куска */
+        const double angC = 2.0 * acos(bc.q[3] > 1.0 ? 1.0 : bc.q[3]);
+        if (angC > pair_tread_ang()) continue;
+        const double d[3] = { q.tN[0] - q.tA[0], q.tN[1] - q.tA[1], q.tN[2] - q.tA[2] };
+        int bj = -1; double bcs = -0.98, bs[3] = { 0.0, 0.0, 0.0 }, bsl = 0.0, bjl = 0.0;
+        for (int j = 0; j < P.count; j++) {
+            const PairBase& o = P.p[j];
+            if (j == q.i || !o.on) continue;
+            if (fabs(o.tS[0] - o.tA[0]) + fabs(o.tS[1] - o.tA[1]) + fabs(o.tS[2] - o.tA[2]) > 0.5) continue;   /* сама дорожка - не шаг */
+            if (2.0 * acos(o.q[3] > 1.0 ? 1.0 : o.q[3]) > pair_tread_ang()) continue;
+            const double s[3] = { o.tN[0] - o.tA[0], o.tN[1] - o.tA[1], o.tN[2] - o.tA[2] };
+            const double sl = sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+            if (sl < 50.0 || sl > 2000.0) continue;
+            const double j3[3] = { d[0] - s[0], d[1] - s[1], d[2] - s[2] };
+            const double jl = sqrt(j3[0] * j3[0] + j3[1] * j3[1] + j3[2] * j3[2]);
+            if (jl < 1500.0) continue;
+            const double cs = (s[0] * j3[0] + s[1] * j3[1] + s[2] * j3[2]) / (sl * jl);
+            if (cs > bcs) continue;
+            bcs = cs; bj = j; bsl = sl; bjl = jl; for (int r = 0; r < 3; r++) bs[r] = s[r];
+        }
+        if (bj < 0) continue;
+        PairBase b = bc;
+        memcpy(b.tA, q.tA, sizeof b.tA); memcpy(b.tN, q.tN, sizeof b.tN);
+        for (int r = 0; r < 3; r++) b.tS[r] = q.tN[r] - bs[r];                         /* на доле 1 - ровно следующий такт */
+        b.on = 1; b.var = dc_pair_run_var(passA, q.i);
+        P.p[q.i] = b; P.moving++; nTreadNb++; nTread++;
+        if (rej > 0) rej--;
+        if (movingRej > 0) movingRej--;
+        if (dbg) { static long nl = 0;
+            if (++nl <= 600) std::fprintf(stderr, "pair tread nb: pass %d run %d key %08X - jumps back along the step of run %d (step %.0f, jump %.0f, "
+                                                 "cos %.3f): starts at the jump, arrives at the next tick (DC_PAIR_TREAD_NB=0 - off)%c",
+                                          passA, q.i, q.key, bj, bsl, bjl, bcs, 10); }
     }
     /* ⭐ 27.10.2026 - КУСОК С НОВЫМИ ВЕРШИНАМИ (игрок, слот 43: «катсцена как будто тозмозит и дрожит. мало фпс в пролетах,
      * когда камера поворачивается»). Ключ куска - его первые три вершины, а их меняет сама игра: в облёте сцены ST10D пять
@@ -11295,7 +18009,7 @@ static int pair_build(int passA, unsigned long long frame) {
               }
               if (best < 0) continue;
               Fb& f = fb[nf];
-              f.b.on = 0;
+              f.b.on = 0; f.b.var = 0;
               if (pair_base_make(MA, tA, MB, tB, f.b, &f.mv) != 1) continue;
               usedN[(size_t)best] = 1;
               f.i = i; f.j = best; f.nA = nA; nf++; pv += nA;
@@ -11314,7 +18028,7 @@ static int pair_build(int passA, unsigned long long frame) {
           }
       } }
     /* кусок без пары стоит в кадре между тактами, пока соседи едут, - дрожь: таких вершин больше 10% кадра A - пар нет (повтор) */
-    P.ok = matched > 0 && !beyondMoving && (vOn + vStill) * 10 >= (long)npA * 9;
+    P.ok = (matched + nPlace) > 0 && !beyondMoving && (vOn + vStill) * 10 >= (long)npA * 9;   /* 01.12.2026: и пары места */
     if (dbg >= 3 && !P.ok) { static long nd = 0;   /* 27.10 (проба): прогоны обоих проходов - у каких кусков нет пары */
         if (++nd <= 12) {
             for (int side = 0; side < 2; side++) {
@@ -11337,7 +18051,13 @@ static int pair_build(int passA, unsigned long long frame) {
     { static int cov_on = -1;
       if (cov_on < 0) { const char* e = getenv("DC_PAIR_COVER"); cov_on = (e && *e == '0') ? 0 : 1; }
       if (cov_on && P.ok && s_pvMap && s_vmap) {
-          for (const Draw& d : s_wsnap.draws) {
+          const int rq = refl_pairs_on();                    /* 22.11.2026: и метки вершин нашей комнаты - пара её тела */
+          uint32_t rtg[8]; long rtn[8]; int nrt = 0;
+          /* 28.11.2026: и метки её вершин на плоскости пола кадра A (DC_REFL_PAIR_FLOOR, см. refl_pair_floor_on) */
+          const int rfq = rq && refl_pair_floor_on() && s_rfPlaneOk && H > 0.f && Hs > 0.f;
+          const float rfTol = 2.f * (s_rfCull > 3.f ? s_rfCull : 3.f);
+          uint32_t ftg[32]; long ftn[32]; int nft = 0, fq = 0;
+          for (const Draw& d : draws) {
               if (d.ui) continue;
               if (d.mesh >= 0) { cmesh++; continue; }
               for (int k = 0; k < d.count; k++) {
@@ -11346,23 +18066,52 @@ static int pair_build(int passA, unsigned long long frame) {
                   cw++;
                   const uint32_t t = s_pvMap[vi];
                   const int ix = (int)(t & 0x1FFFu) - 1;
-                  if (t && (int)(t >> 13) == (passA & 3) && ix >= 0 && (ix >= P.count || P.p[ix].on)) co++;   /* за PAIR_MAX - стоят (beyondMoving = 0) */
+                  if (t && (int)((t & 0xFFFFu) >> 13) == (passA & 3) && ix >= 0 && (ix >= P.count || P.p[ix].on)) co++;   /* за PAIR_MAX - стоят (beyondMoving = 0) */
+                  if (rq && d.room && (t & 0xFFFFu) && !(ix >= 0 && ix < P.count && P.p[ix].var)) {   /* 22.11: not a pushed-depth run */
+                      const uint32_t tt = t & 0xFFFFu;
+                      int q = 0;
+                      while (q < nrt && rtg[q] != tt) q++;
+                      if (q == nrt && nrt < 8) { rtg[nrt] = tt; rtn[nrt] = 0; nrt++; }
+                      if (q < nrt) rtn[q]++;
+                      if (rfq) {
+                          const float* v = s_vmap + vi * VERT_FLOATS;
+                          const float w = v[12];
+                          const float vx = (v[0] - ox) * w / Hs, vy = (v[1] - oy) * w / H;
+                          const float hgt = s_rfPlane[0] * vx + s_rfPlane[1] * vy + s_rfPlane[2] * w - s_rfPlane[3];
+                          if (fabsf(hgt) <= rfTol) {
+                              if (!(fq < nft && ftg[fq] == tt)) { fq = 0; while (fq < nft && ftg[fq] != tt) fq++; }
+                              if (fq == nft && nft < 32) { ftg[nft] = tt; ftn[nft] = 0; nft++; }
+                              if (fq < nft) ftn[fq]++;
+                          }
+                      }
+                  }
               }
           }
           if (cmesh || co * 10 < cw * 9) P.ok = 0;
+          int fb = -1;
+          for (int q = 0; q < nft; q++) if (ftn[q] >= 3 && (fb < 0 || ftn[q] > ftn[fb])) fb = q;
+          if (P.ok && fb >= 0) {                             /* 28.11.2026: кусок, на котором лежит пол кадра A */
+              const int ix = (int)(ftg[fb] & 0x1FFFu) - 1;
+              if ((int)(ftg[fb] >> 13) == (passA & 3) && ix >= 0 && ix < P.count && P.p[ix].on) { P.room = ix; P.roomFloor = (int)ftn[fb]; }
+          } else if (P.ok && nrt) {
+              int qb = 0;
+              for (int q = 1; q < nrt; q++) if (rtn[q] > rtn[qb]) qb = q;
+              const int ix = (int)(rtg[qb] & 0x1FFFu) - 1;
+              if ((int)(rtg[qb] >> 13) == (passA & 3) && ix >= 0 && ix < P.count && P.p[ix].on) P.room = ix;
+          }
       } }
     if (dbg) { static int last = -2; static long nl = 0;
         if (P.ok != last || ++nl % 120 == 0 || dbg >= 2) { last = P.ok;
             std::fprintf(stderr, "pairwarp: pass %d runs %d (proj %d), next %d (proj %d, current %d): matched %d (other vertex count %d), "
                                  "rejected %d (moving %d), beyond %d (moving %d), verts paired %ld still %ld, moving %d, stream %ld of %ld "
-                                 "(mods meshes %d), same place %d -> %s%c", passA, rA, npA, rN, npN, g_dc_pass_id, matched, nDiff, rej, movingRej, beyond,
-                                 beyondMoving, vOn, vStill, P.moving, co, cw, cmesh, samePlace, P.ok ? "pairs" : "off", 10); } }
+                                 "(mods meshes %d), place %d, tread %d, same place %d -> %s%c", passA, rA, npA, rN, npN, g_dc_pass_id, matched, nDiff, rej,
+                                 movingRej, beyond, beyondMoving, vOn, vStill, P.moving, co, cw, cmesh, nPlace, nTread, samePlace, P.ok ? "pairs" : "off", 10); } }
     if (dbg) { static long nc = 0;   /* 26.10 (проба): сколько вершин мира кадра A несут метку своей пары */
         if (++nc % 30 == 1 && s_pvMap && s_vmap) {
             long wv = 0, tg = 0, own = 0, rv = 0, rt = 0, av = 0, at = 0; int md = 0;
             struct Hk { int kind, fl, tp, late, room; long n; float x, y, w; };
             Hk hk[32]; int nh = 0;                            /* вершины без своей пары: вид draw, флаги, страница, поздний */
-            for (const Draw& d : s_wsnap.draws) {
+            for (const Draw& d : draws) {
                 if (d.ui) continue;
                 if (d.mesh >= 0) { md++; continue; }
                 for (int k = 0; k < d.count; k++) {
@@ -11375,8 +18124,8 @@ static int pair_build(int passA, unsigned long long frame) {
                     if (act) av++;
                     const uint32_t t = s_pvMap[vi];
                     const int ix = (int)(t & 0x1FFFu) - 1;
-                    const int mine = t && (int)(t >> 13) == (passA & 3) && ix >= 0 && (ix >= P.count || P.p[ix].on);
-                    if (t) { tg++; if (d.room) rt++; if (act) at++; }
+                    const int mine = t && (int)((t & 0xFFFFu) >> 13) == (passA & 3) && ix >= 0 && (ix >= P.count || P.p[ix].on);
+                    if (t & 0xFFFFu) { tg++; if (d.room) rt++; if (act) at++; }
                     if (mine) { own++; continue; }
                     const int fl = (int)v[11], tp = (int)v[8];
                     int h = 0;
@@ -11424,13 +18173,57 @@ static int pair_pc_make(float alpha, float wpc[16], float* pr, int* stand) {
         for (int k = 0; k < 9; k++) L[k] = ((k % 4 == 0) ? 1.0 : 0.0) * (1.0 - a) + b.S[k] * a;
         double M[9]; m3_mul(L, Ra, M);
         for (int row = 0; row < 3; row++) {
-            const double tm = b.tA[row] + (b.tN[row] - b.tA[row]) * a;
+            const double tm = b.tS[row] + (b.tN[row] - b.tS[row]) * a;   /* 01.12.2026: tS (обычно tA; дорожка - pair_tread_make) */
             const double c = tm - (M[row * 3] * b.tA[0] + M[row * 3 + 1] * b.tA[1] + M[row * 3 + 2] * b.tA[2]);
             r[row * 4] = (float)M[row * 3]; r[row * 4 + 1] = (float)M[row * 3 + 1]; r[row * 4 + 2] = (float)M[row * 3 + 2]; r[row * 4 + 3] = (float)c;
         }
     }
     if (!P.moving) *stand = 1;
     return 1;
+}
+/* 22.11.2026 (вынесено 29.11.2026 - и кадру такта, dc_tick_frame_alpha): плоскость пола на долю пути alpha за строками пар
+ * (строки уже в UBO с 668, pair_pc_make); thread - журналу: 0 - главный поток, 1 - поток показа, 2 - кадр такта */
+static void pair_floor_put(float alpha, int thread) {
+    if (!s_shUboMap) return;
+    /* 22.11.2026: плоскость пола на эту долю пути - плоскость кадра A (блок 120..123, как у dc_fx.vert), проведённая строками пары
+     * тела комнаты (x' = M x + c): нормаль - M^-T n, точка n d -> M (n d) + c; кладётся сразу за строками пар, pq.x = 2 */
+    const int rpi = s_pairSet.room;
+    if (refl_pairs_on() && rpi >= 0 && rpi < s_pairSet.count && s_pairSet.count < PAIR_MAX && s_pairSet.p[rpi].on) {
+        const float* r = s_shUboMap + 668 + (size_t)rpi * 12;
+        const double a0[3] = { r[0], r[1], r[2] }, a1[3] = { r[4], r[5], r[6] }, a2[3] = { r[8], r[9], r[10] };
+        const double n[3] = { s_shUboMap[120], s_shUboMap[121], s_shUboMap[122] }, dA = s_shUboMap[123];
+        const double nn = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        const double c0[3] = { a1[1] * a2[2] - a1[2] * a2[1], a1[2] * a2[0] - a1[0] * a2[2], a1[0] * a2[1] - a1[1] * a2[0] };   /* a1 x a2 */
+        const double c1[3] = { a2[1] * a0[2] - a2[2] * a0[1], a2[2] * a0[0] - a2[0] * a0[2], a2[0] * a0[1] - a2[1] * a0[0] };   /* a2 x a0 */
+        const double c2[3] = { a0[1] * a1[2] - a0[2] * a1[1], a0[2] * a1[0] - a0[0] * a1[2], a0[0] * a1[1] - a0[1] * a1[0] };   /* a0 x a1 */
+        const double det = a0[0] * c0[0] + a0[1] * c0[1] + a0[2] * c0[2];
+        double m[3] = { (c0[0] * n[0] + c0[1] * n[1] + c0[2] * n[2]) / det, (c1[0] * n[0] + c1[1] * n[1] + c1[2] * n[2]) / det,
+                        (c2[0] * n[0] + c2[1] * n[1] + c2[2] * n[2]) / det };
+        const double ml = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        if (nn > 0.25 && fabs(det) > 1e-6 && ml > 1e-6) {
+            for (int k = 0; k < 3; k++) m[k] /= ml;
+            const double x0[3] = { n[0] * dA / nn, n[1] * dA / nn, n[2] * dA / nn };
+            double dB = 0.0;
+            for (int k = 0; k < 3; k++) dB += m[k] * (r[k * 4] * x0[0] + r[k * 4 + 1] * x0[1] + r[k * 4 + 2] * x0[2] + r[k * 4 + 3]);
+            float* pl = s_shUboMap + 668 + (size_t)s_pairSet.count * 12;
+            pl[0] = (float)m[0]; pl[1] = (float)m[1]; pl[2] = (float)m[2]; pl[3] = (float)dB;
+            s_shUboMap[664] = 2.f;
+            static int rdb = -1; static long nl = 0; static unsigned long long rf0 = 0, rf1 = 0;   /* 28.11.2026: =<от>,<до> - развёртки s_frame_count */
+            if (rdb < 0) { const char* e = getenv("DC_REFL_PAIRS_DBG"); rdb = (e && *e == '1' && !strchr(e, ',')) ? 1 : 0;
+                           if (e && strchr(e, ',') && sscanf(e, "%llu,%llu", &rf0, &rf1) == 2) rdb = 2; }
+            if ((rdb == 1 && ++nl <= 400) || (rdb == 2 && s_frame_count >= rf0 && s_frame_count <= rf1))
+                std::fprintf(stderr, "reflpair: f=%llu alpha %.3f thread %d frame %llu pass %d room pair %d of %d (moving %d, floor verts %d) plane A %.3f,%.3f,%.3f d %.1f"
+                                     " -> %.3f,%.3f,%.3f d %.1f%c", (unsigned long long)s_frame_count, alpha, thread, s_pairSet.frame,
+                             s_pairSet.passA, rpi, s_pairSet.count, s_pairSet.moving, s_pairSet.roomFloor, n[0], n[1], n[2], dA, m[0], m[1], m[2], dB, 10);
+        }
+    }
+}
+/* 29.11.2026 (dc_tick_frame_alpha): заголовок пар в UBO (664..667) и плоскость пола - кадру такта, как у кадра между тактами */
+static void pair_ubo_put(float alpha, int thread) {
+    if (!s_shUboMap) return;
+    s_shUboMap[665] = (float)(s_pairSet.passA & 3); s_shUboMap[666] = (float)s_pairSet.count; s_shUboMap[667] = 0.f;
+    s_shUboMap[664] = 1.f;
+    pair_floor_put(alpha, thread);
 }
 /* main.cpp: у снимка кадра A есть пары кусков (кадры между тактами без нашей камеры - двери) */
 extern "C" int dcvk_pair_ready(void) { return s_wsnap.valid && !s_wsnap.dropped && s_wsnap.world && s_wsnap.pairs; }
@@ -11465,10 +18258,11 @@ static int piece_warp_make(float alpha, const WarpIn& in) {
     float* const prw = s_shUboMap + 668 + (size_t)ACTW_ROWS * 8;
     for (int k = 0; k < PIECEW_ROWS; k++) prw[k * 8 + 7] = 0.f;      /* строки нет - кусок как в кадре A */
     if (!in.actOn) s_shUboMap[667] = 0.f;                              /* с врагами флаг ставит actor_warp_make */
-    static int dbg = -1; static double gang = 0.06, gmove = 1500.0;
+    static int dbg = -1; static double gang = 0.06, gmove = 1500.0, gangm = 0.5;
     if (dbg < 0) { const char* e = getenv("DC_PIECE_WARP_DBG"); dbg = (e && (*e == '1' || *e == '2')) ? *e - '0' : 0;
                    e = getenv("DC_PIECE_WARP_ANG"); if (e) gang = atof(e);
                    e = getenv("DC_PIECE_WARP_MOVE"); if (e) gmove = atof(e);
+                   e = getenv("DC_PIECE_WARP_ANG_MOVING"); if (e) gangm = atof(e);   /* 21.11 вечер: двери вне дорожки (рад за такт) */
                    for (int k = 0; k < PIECEW_ROWS; k++) s_pwDTpass[k] = -100000; }   /* хода прошлого такта ещё нет */
     const double a = alpha < 0.f ? 0.0 : alpha > 1.f ? 1.0 : (double)alpha;
     if (in.pwN <= 0 || a <= 0.0 || (in.cams != 2 && !in.dnN)) {        /* нет снимка кусков, доля 0, нет переприцела N */
@@ -11510,6 +18304,9 @@ static int piece_warp_make(float alpha, const WarpIn& in) {
         const double ang = 2.0 * acos(q4[3] > 1.0 ? 1.0 : q4[3]);
         double mv = sqrt((oT[0] - oA[0]) * (oT[0] - oA[0]) + (oT[1] - oA[1]) * (oT[1] - oA[1]) + (oT[2] - oA[2]) * (oT[2] - oA[2]));
         const int wrap = mv > gmove;                                   /* перескок назад */
+        /* 21.11 вечер: кусок, что едет по комнате (дверь, pt_renderer.c pw_moving_on), - не дорожка: скачок места больше
+         * DC_PIECE_WARP_MOVE стоит кадром A и встаёт на новое место тактом, как было (st 6, в строке piecewarp: - «j») */
+        if (wrap && !in.pwTread) { st[k] = 6; rmv[k] = mv; continue; }
         if (wrap) {
             nwrap++; if (mv > wrapmax) wrapmax = mv;
             rmv[k] = mv;
@@ -11527,7 +18324,7 @@ static int piece_warp_make(float alpha, const WarpIn& in) {
             s_pwDTpass[k] = in.pA; s_pwDTfr[k] = in.fr;
         }
         if (ang > angmax) angmax = ang;
-        if (ang > gang) { nga++; st[k] = 0; continue; }
+        if (ang > (in.pwTread ? gang : gangm)) { nga++; st[k] = 0; continue; }   /* 21.11 вечер: у дверей свой предел поворота */
         if (!wrap && ang * 400.0 + mv < 0.02) continue;                /* стоит - вершины как есть */
         double Rs[9]; actw_slerp(q4, ang, a, Rs); wq_from_m(Rs, rq[k]);
         m3_v(Rs, oA, rso[k]);
@@ -11568,7 +18365,7 @@ static int piece_warp_make(float alpha, const WarpIn& in) {
             char sl[160]; int n = 0; sl[0] = 0;
             for (int k = 0; k < PIECEW_ROWS && n < 140; k++) if (in.pwOk[k])
                 n += snprintf(sl + n, sizeof sl - (size_t)n, " %d:%.0f%s", k, rmv[k],
-                              st[k] == 5 ? "p" : st[k] == 4 ? "t" : st[k] == 3 ? "d" : st[k] == 2 ? "w" : st[k] == 1 ? "" : "-");
+                              st[k] == 6 ? "j" : st[k] == 5 ? "p" : st[k] == 4 ? "t" : st[k] == 3 ? "d" : st[k] == 2 ? "w" : st[k] == 1 ? "" : "-");
             std::fprintf(stderr, "piecewarp: flips %llu->%llu alpha %.2f passes %d->%d cams %d pieces %d (parked %d) moving %d rows %d, gated turn %d,"
                                  " jumped back %d (last tick's move %d, donor slot %d took %d), max move %.0f turn %.4f rad, max jump %.0f; slot:move%s%c",
                          in.fr, in.fn, a, in.pA, in.pN, in.cams, npc, npark, nmov, nrow, nga, nwrap, ntk, donor, ndon, mvmax, angmax, wrapmax, sl, 10);
@@ -11586,7 +18383,11 @@ static int warp_pc_make(float alpha, float wpc[16], int* stand, int dbg, double*
     if (!in_) { warp_in_take(&loc); in_ = &loc; }
     const WarpIn& in = *in_;
     if (!in.cams) return 0;
-    const float *Nr = in.Nr, *er = in.er, *tr = in.tr, *Nn = in.Nn, *en3 = in.en3, *tn = in.tn;
+    /* 06.12.2026 (DC_ORIG_CUT_HOLD, memory.c): настоящая смена ракурса - показанная камера стоит (конец пути - камера кадра A); её
+     * пивот (tn) и перевод врагов, корпуса и кусков из вида N (actor_warp_make, arm_warp_make, куски - in.Nn) - настоящие */
+    /* 08.12.2026 (DC_ORIG_CUT_HOLD_GO, memory.c dc_nots_warp_hold_go): у следящего ракурса конец пути - её ход за прошлый такт */
+    const float *Nr = in.Nr, *er = in.er, *tr = in.tr, *tn = in.tn;
+    const float *Nn = in.hold ? (in.hgo ? in.hN : in.Nr) : in.Nn, *en3 = in.hold ? (in.hgo ? in.he : in.er) : in.en3;
     const unsigned long long fr = in.fr, fn = in.fn;
     /* относительный поворот Q = Nn.Nr^T, его доля alpha; перенос и пивот — линейно */
     double Q[9];
@@ -11598,10 +18399,45 @@ static int warp_pc_make(float alpha, float wpc[16], int* stand, int dbg, double*
     double de = sqrt((double)(en3[0] - er[0]) * (en3[0] - er[0]) + (double)(en3[1] - er[1]) * (en3[1] - er[1]) + (double)(en3[2] - er[2]) * (en3[2] - er[2]));
     double dt = sqrt((double)(tn[0] - tr[0]) * (tn[0] - tr[0]) + (double)(tn[1] - tr[1]) * (tn[1] - tr[1]) + (double)(tn[2] - tr[2]) * (tn[2] - tr[2]));
     const int og = in.cams == 2 && (ang > 0.35 || de > 1200.0);   /* 26.10: камера игры (тип Original) за такт столько не ходит */
-    if (fn == fr || ang > 0.7 || de > 1800.0 || dt > 700.0 || og) {   /* нет следующей камеры / переход / телепорт */
+    /* ⭐ 26.11.2026 ночь - РЕЗКИЙ ПОВОРОТ МЫШЬЮ - НЕ ПЕРЕХОД (DC_WARP_ORBIT; игрок, слот 51: «когда резко движешь мышью... при резком
+     * повороте какой-то из кадров встает и дублируется... один кадр держится дольше, чем один кадр... пару кадров держится одна и та
+     * же»). Его запись moverec 20:36 (ST300, стоя, рывки мышью): поворот камеры за такт 0.7-1.4 рад (141 такт за полторы минуты), а
+     * ворота ниже (поворот больше 0.7 рад или глаз дальше 1800 ед. за такт) считали это переходом - кадров между тактами не было, и
+     * при его 165 Гц одна картинка стояла весь такт (5-6 обновлений). Переходы своей камеры (сцена, скрипт, камера смены, ролик)
+     * отсекает dc_nots_warp_cams, телепорт виден по пивоту (> 700 ед.). Теперь у своей камеры (cams == 1, глаз между тактами по дуге
+     * DC_WARP_EYE_ARC) поворот вокруг пивота - не переход до 2.5 рад за такт (дальше короткий путь поворота может пойти не в ту
+     * сторону), а вместо хода глаза меряется ход его места относительно пивота в виде камеры (Nr (er - tr) против Nn (en - tn)): у
+     * вращения он ноль при любом угле. Прогоны rg_s51_orb1/orb2 (копия слота 51, повороты 0.6-1.4 рад за такт стоя и на ходу): ни
+     * одного пропуска, показанная камера идёт ровными шагами (1.4 рад за такт - 0.254 рад на картинку при 165 Гц), кадры между
+     * тактами заполнены до краёв. Её собственный поворот игра даёт не быстрее 0.31 рад за такт - её предел 0.9 не тронут.
+     * DC_WARP_ORBIT=0 - как было. */
+    int orbit = 0; double dbm = 0.0;
+    { static int oen = -1;
+      if (oen < 0) {
+          const char* e = getenv("DC_WARP_ORBIT"); oen = (e && *e == '0') ? 0 : 1;
+          const char* a = getenv("DC_WARP_EYE_ARC"); if (a && *a == '0') oen = 0;   /* глаз по хорде - как было */
+          std::fprintf(stderr, "warp: a fast turn of our camera around its pivot (up to 2.5 rad a tick) keeps the frames between ticks - "
+                               "the eye is checked by its place around the pivot in the view, not by its own move (DC_WARP_ORBIT=%d; 0 - "
+                               "as before: over 0.7 rad or the eye over 1800 a tick - no frames between ticks)%c", oen, 10);
+      }
+      if (oen && in.cams == 1 && !in.so && fn != fr && dt <= 700.0 && ang <= 2.5 && (ang > 0.7 || de > 1800.0)) {
+          double d2 = 0.0;
+          for (int r = 0; r < 3; r++) {
+              const double cr = (double)Nr[r * 3] * ((double)er[0] - tr[0]) + (double)Nr[r * 3 + 1] * ((double)er[1] - tr[1]) +
+                                (double)Nr[r * 3 + 2] * ((double)er[2] - tr[2]);
+              const double cn = (double)Nn[r * 3] * ((double)en3[0] - tn[0]) + (double)Nn[r * 3 + 1] * ((double)en3[1] - tn[1]) +
+                                (double)Nn[r * 3 + 2] * ((double)en3[2] - tn[2]);
+              d2 += (cn - cr) * (cn - cr);
+          }
+          dbm = sqrt(d2);
+          orbit = dbm <= 1800.0;
+      } }
+    if (fn == fr || (!orbit && (ang > 0.7 || de > 1800.0)) || dt > 700.0 || og) {   /* нет следующей камеры / переход / телепорт */
         if (dbg) std::fprintf(stderr, "warp: skip flips %llu->%llu ang %.3f eye %.0f pivot %.0f%c", fr, fn, ang, de, dt, 10);
         return 0;
     }
+    if (orbit && dbg) std::fprintf(stderr, "warp: orbit flips %llu->%llu ang %.3f eye %.0f pivot %.0f, the eye around the pivot moved %.0f%c",
+                                   fr, fn, ang, de, dt, dbm, 10);
     if (ang < 1e-6 && de < 0.05 && dt < 0.05) *stand = 1;              /* камера стоит */
     double qa[4];
     { double half = 0.5 * ang * alpha, s = sin(ang * 0.5);
@@ -11615,12 +18451,193 @@ static int warp_pc_make(float alpha, float wpc[16], int* stand, int dbg, double*
             Nd[r * 3 + c] = Ra[r * 3] * Nr[c] + Ra[r * 3 + 1] * Nr[3 + c] + Ra[r * 3 + 2] * Nr[6 + c];
     double deye[3] = { alpha * (en3[0] - er[0]), alpha * (en3[1] - er[1]), alpha * (en3[2] - er[2]) };
     double dtgt[3] = { alpha * (tn[0] - tr[0]),  alpha * (tn[1] - tr[1]),  alpha * (tn[2] - tr[2]) };
+    /* ⭐ 26.11.2026 вечер - ГЛАЗ МЕЖДУ ТАКТАМИ ПО ДУГЕ (DC_WARP_EYE_ARC; игрок, слот 38: «Просто резко вращаешь камеру вокруг
+     * Регины достаточно быстро. И видно, что Регина дрожит. Ну, либо плечо камеры дрожит... Как будто геометрия Регины дрожит»).
+     * Поворот камеры между тактами шёл по дуге (slerp), а глаз - по хорде между глазами двух тактов: на кадре между тактами глаз
+     * ближе к ней на L (1 - cos(ang/2)). Его запись 11:58 (moverec, f 3540-6570): при быстром вращении 0.35-0.46 рад за такт она
+     * на каждом втором кадре больше на 1.5-2.7 % (до 11.7 % у стен) - пульс на 30 Гц, «дрожит геометрия». Теперь глаз между
+     * тактами - на дуге: его место относительно пивота в виде камеры (Nr (er - tr) и Nn (en - tn)) идёт по доле alpha, а вид
+     * поворачивается тем же slerp (Nd), глаз = пивот + Nd^T c. На краях alpha 0 и 1 - ровно глаза тактов; без поворота - ровно
+     * как было (хорда). Только своя камера (cams == 1); своё начало пути (in.so) и камера игры - как были. =0 - как было */
+    { static int arc = -1;
+      if (arc < 0) {
+          const char* e = getenv("DC_WARP_EYE_ARC"); arc = (e && *e == '0') ? 0 : 1;
+          std::fprintf(stderr, "warp: between ticks the eye goes on the arc around the pivot with the view's own turn, not on the "
+                               "chord between the two tick eyes - a fast turn (0.45 rad per tick) no longer brings it closer to her "
+                               "on every other frame (DC_WARP_EYE_ARC=%d; 0 - as before: the chord)%c", arc, 10);
+      }
+      if (arc && in.cams == 1) {
+          double cr[3], cn[3], cc[3];
+          for (int r = 0; r < 3; r++) {
+              cr[r] = (double)Nr[r * 3] * ((double)er[0] - tr[0]) + (double)Nr[r * 3 + 1] * ((double)er[1] - tr[1]) +
+                      (double)Nr[r * 3 + 2] * ((double)er[2] - tr[2]);
+              cn[r] = (double)Nn[r * 3] * ((double)en3[0] - tn[0]) + (double)Nn[r * 3 + 1] * ((double)en3[1] - tn[1]) +
+                      (double)Nn[r * 3 + 2] * ((double)en3[2] - tn[2]);
+              cc[r] = cr[r] + (double)alpha * (cn[r] - cr[r]);
+          }
+          for (int i = 0; i < 3; i++)                                 /* глаз = пивот + Nd^T c, от глаза кадра A */
+              deye[i] = (double)tr[i] + dtgt[i] + Nd[i] * cc[0] + Nd[3 + i] * cc[1] + Nd[6 + i] * cc[2] - (double)er[i];
+      } }
     wpc[0] = (float)qa[0]; wpc[1] = (float)qa[1]; wpc[2] = (float)qa[2]; wpc[3] = (float)qa[3];
     for (int r = 0; r < 3; r++)                                     /* t = -Nd.(eye_d - eye_r) */
         wpc[4 + r] = (float)-(Nd[r * 3] * deye[0] + Nd[r * 3 + 1] * deye[1] + Nd[r * 3 + 2] * deye[2]);
     wpc[7] = 1.f;
     for (int r = 0; r < 3; r++)                                     /* d = Nr.(tgt_d - tgt_r) */
         wpc[8 + r] = (float)(Nr[r * 3] * dtgt[0] + Nr[r * 3 + 1] * dtgt[1] + Nr[r * 3 + 2] * dtgt[2]);
+    double shN[9], shE[3], shT[3], shLag = 0.0;                      /* 25.11 вечер: показанная камера (строка warpshown) */
+    for (int i = 0; i < 9; i++) shN[i] = Nd[i];
+    for (int i = 0; i < 3; i++) { shE[i] = er[i] + deye[i]; shT[i] = tr[i] + dtgt[i]; }
+    if (in.so) {   /* 13.11 (4c): у пары своё начало пути (первый кадр мира после загрузки оружия) - от него к D, доля u;
+                    * 25.11 вечер (in.gl, DC_WARP_QS_GLIDE): миг пути камер тактов, плавно догоняющий обычный показ */
+        double NX[9], eX[3], tX[3], u = 0.0;
+        if (in.gl) {
+            const double qg = (double)in.gkr + (double)alpha;
+            double pg = wg_p(qg, in.gq0, in.gd0, in.gW);
+            if (pg > (double)in.gkr + 1.0) pg = (double)in.gkr + 1.0;
+            wg_cam(pg, in.gk0, (int)(in.gkr + 2 - in.gk0), in.gN, in.ge, in.gt, NX, eX, tX);
+            u = pg - qg; shLag = u;                                  /* шагов от обычного показа (минус - позади) */
+        } else {
+            u = in.sa0 < 0.999f ? ((double)alpha - (double)in.sa0) / (1.0 - (double)in.sa0) : 1.0;
+            if (u < 0.0) u = 0.0;
+            if (u > 1.0) u = 1.0;
+            double NS[9], NN[9];
+            for (int i = 0; i < 9; i++) { NS[i] = in.sN[i]; NN[i] = Nn[i]; }
+            wc_slerp(NS, NN, u, NX);
+            for (int i = 0; i < 3; i++) { eX[i] = (double)in.se[i] + u * ((double)en3[i] - in.se[i]); tX[i] = (double)in.st[i] + u * ((double)tn[i] - in.st[i]); }
+        }
+        double NR[9], ex[3], tx[3];
+        for (int i = 0; i < 9; i++) NR[i] = Nr[i];
+        for (int i = 0; i < 3; i++) { ex[i] = eX[i] - er[i]; tx[i] = tX[i] - tr[i]; }
+        double QX[9]; m3_mult(NX, NR, QX);                          /* вид кадра A -> вид этой камеры: Q = NX Nr^T */
+        double qx[4]; wq_from_m(QX, qx);
+        for (int i = 0; i < 4; i++) wpc[i] = (float)qx[i];
+        for (int r = 0; r < 3; r++) wpc[4 + r] = (float)-(NX[r * 3] * ex[0] + NX[r * 3 + 1] * ex[1] + NX[r * 3 + 2] * ex[2]);
+        for (int r = 0; r < 3; r++) wpc[8 + r] = (float)(NR[r * 3] * tx[0] + NR[r * 3 + 1] * tx[1] + NR[r * 3 + 2] * tx[2]);
+        *stand = fabs(qx[0]) < 1e-7 && fabs(qx[1]) < 1e-7 && fabs(qx[2]) < 1e-7 &&
+                 fabsf(wpc[4]) < 0.05f && fabsf(wpc[5]) < 0.05f && fabsf(wpc[6]) < 0.05f &&
+                 fabsf(wpc[8]) < 0.05f && fabsf(wpc[9]) < 0.05f && fabsf(wpc[10]) < 0.05f;
+        for (int i = 0; i < 9; i++) shN[i] = NX[i];
+        for (int i = 0; i < 3; i++) { shE[i] = eX[i]; shT[i] = tX[i]; }
+        if (dbg) {
+            if (in.gl) std::fprintf(stderr, "warp: glide flips %llu->%llu alpha %.3f shown %.3f steps from the normal display%c", fr, fn, alpha, u, 10);
+            else std::fprintf(stderr, "warp: own start of the path flips %llu->%llu alpha %.3f u %.3f%c", fr, fn, alpha, u, 10);
+        }
+    }
+    char shk = o_ang ? 'B' : 'A';                                    /* метка строки warpshown; 25.11 ночь: 'H', 'G' - DC_STAIRS_BURST_SHOW */
+    if (dc_stairs_burst_show_on()) {   /* ⭐ 25.11.2026 ночь: кадры удержания на прогоне лестницы и стыковка после него (s_bs, выше) */
+        const double yN = atan2(shN[6], shN[8]);
+        const double pN = asin(shN[7] > 1.0 ? 1.0 : (shN[7] < -1.0 ? -1.0 : shN[7]));
+        float lyf = 0.f, lpf = 0.f, ldf = 0.f; dc_nots_cam_get(&lyf, &lpf, &ldf);
+        LARGE_INTEGER bq, bf; QueryPerformanceCounter(&bq); QueryPerformanceFrequency(&bf);
+        const double tnow = (double)bq.QuadPart * 1000.0 / (double)bf.QuadPart;
+        double ty = yN, tp = pN; int rot = 0;
+        if (s_bs.ph == 1 && s_bs.hold) {                             /* кадр удержания: показанное прошлого кадра + ход живой орбиты */
+            if (s_bs.n == 0 && bshow_edges_on()) {
+                /* первый - путь кадра A, как у обычного показа (DC_STAIRS_BURST_SHOW_EDGES, у s_bs) */
+            } else if (s_bs.have && (s_bs.n > 0 || tnow - s_bs.t < 250.0)) {
+                ty = s_bs.sy + bs_wrap((double)lyf - s_bs.ly);
+                tp = s_bs.sp + ((double)lpf - s_bs.lp);
+            }
+            rot = 1; shk = 'H'; s_bs.n++;
+        } else if (s_bs.ph == 2) {                                   /* стыковка: разница показанного и настоящей камеры уходит */
+            if (s_bs.first) {
+                s_bs.first = 0; s_bs.ey = s_bs.ep = 0.0;
+                /* 25.11.2026 ночь: цель первого кадра после прогона - как у кадра удержания (показанное прошлого кадра и ход живой
+                 * орбиты с него): прогон rr_bs3 - первый кадр стыковки стоял (24.5 мс, ход глаза 0) */
+                const double vspan = s_bs.t - s_bs.t1;
+                if (s_bs.have && tnow - s_bs.t < 250.0 && bshow_edges_on() && s_bs.n >= 2 && vspan >= 20.0) {
+                    /* 25.11 ночь (DC_STAIRS_BURST_SHOW_EDGES): со скоростью кадров удержания */
+                    const double dt = tnow - s_bs.t;
+                    s_bs.ey = bs_wrap(s_bs.sy + bs_wrap(s_bs.sy - s_bs.y1) / vspan * dt - yN);
+                    s_bs.ep = s_bs.sp + (s_bs.sp - s_bs.p1) / vspan * dt - pN;
+                } else if (s_bs.have && tnow - s_bs.t < 250.0) {
+                    s_bs.ey = bs_wrap(s_bs.sy + bs_wrap((double)lyf - s_bs.ly) - yN);
+                    s_bs.ep = s_bs.sp + ((double)lpf - s_bs.lp) - pN;
+                }
+                std::fprintf(stderr, "stairs burst show: docking from yaw %+.4f pitch %+.4f rad (%s)%c", s_bs.ey, s_bs.ep,
+                             (fabs(s_bs.ey) > 0.5 || fabs(s_bs.ep) > 0.5) ? "a view change - not docked" : "fades out", 10);
+                if (fabs(s_bs.ey) > 0.5 || fabs(s_bs.ep) > 0.5) s_bs.ey = s_bs.ep = 0.0;   /* смена ракурса - без стыковки */
+            } else {
+                const double k = exp(-(tnow > s_bs.t ? tnow - s_bs.t : 0.0) / bshow_tau());
+                s_bs.ey *= k; s_bs.ep *= k;
+            }
+            if (fabs(s_bs.ey) < 1e-4 && fabs(s_bs.ep) < 1e-4) {
+                std::fprintf(stderr, "stairs burst show: docked after %ld frames%c", s_bs.nd, 10);
+                s_bs.ph = 0;
+            } else { ty = yN + s_bs.ey; tp = pN + s_bs.ep; rot = 1; shk = 'G'; s_bs.nd++; }
+        }
+        if (rot) {
+            const double dy = bs_wrap(ty - yN), dp = tp - pN;
+            if (fabs(dy) > 1e-7 || fabs(dp) > 1e-7) {
+                const double cs = cos(dy), sn = sin(dy);
+                const double Ry[9] = { cs, 0.0, sn,   0.0, 1.0, 0.0,   -sn, 0.0, cs };   /* курс y -> y + dy */
+                const double y1 = yN + dy, ax[3] = { -cos(y1), 0.0, sin(y1) };          /* ось наклона: a x dir = +Y (вниз) */
+                const double c = cos(dp), s = sin(dp), C1 = 1.0 - c;
+                const double Rp[9] = { c + C1 * ax[0] * ax[0],          -s * ax[2] + C1 * ax[0] * ax[1],  s * ax[1] + C1 * ax[0] * ax[2],
+                                       s * ax[2] + C1 * ax[1] * ax[0],  c + C1 * ax[1] * ax[1],          -s * ax[0] + C1 * ax[1] * ax[2],
+                                       -s * ax[1] + C1 * ax[2] * ax[0], s * ax[0] + C1 * ax[2] * ax[1],  c + C1 * ax[2] * ax[2] };
+                double R[9], N1[9], E1[3], d0[3], d1[3], NR[9], Q1[9], q1[4];
+                for (int r = 0; r < 3; r++)
+                    for (int cc = 0; cc < 3; cc++)
+                        R[r * 3 + cc] = Rp[r * 3] * Ry[cc] + Rp[r * 3 + 1] * Ry[3 + cc] + Rp[r * 3 + 2] * Ry[6 + cc];   /* R = Rp.Ry */
+                m3_mult(shN, R, N1);                                  /* оси камеры: N' = N.R^T */
+                for (int i = 0; i < 3; i++) d0[i] = shE[i] - shT[i];
+                m3_v(R, d0, d1);
+                for (int i = 0; i < 3; i++) E1[i] = shT[i] + d1[i];   /* глаз вокруг пивота: E' = T + R(E - T) */
+                for (int i = 0; i < 9; i++) NR[i] = Nr[i];
+                m3_mult(N1, NR, Q1);                                  /* вид кадра A -> показанный: Q = N'.Nr^T */
+                wq_from_m(Q1, q1);
+                for (int i = 0; i < 4; i++) wpc[i] = (float)q1[i];
+                for (int r = 0; r < 3; r++)
+                    wpc[4 + r] = (float)-(N1[r * 3] * (E1[0] - er[0]) + N1[r * 3 + 1] * (E1[1] - er[1]) + N1[r * 3 + 2] * (E1[2] - er[2]));
+                for (int i = 0; i < 9; i++) shN[i] = N1[i];           /* её сдвиг (wpc 8..10), доворот, кости, актёры - в виде кадра A */
+                for (int i = 0; i < 3; i++) shE[i] = E1[i];
+                *stand = 0;
+            }
+        }
+        { static int bdbg = -1;   /* 25.11.2026 ночь, только для разбора (DC_BSHOW_LOOK_DBG=1): кадры прогона и стыковки */
+          if (bdbg < 0) { const char* e = getenv("DC_BSHOW_LOOK_DBG"); bdbg = (e && *e == '1') ? 1 : 0; }
+          if (bdbg && (s_bs.ph != 0 || shk == 'G'))
+              std::fprintf(stderr, "bshowcam: %c ph %d hold %d live %+.5f prev %+.5f dlive %+.5f shown %+.5f natural %+.5f target %+.5f "
+                           "err %+.5f dt %.1f at %.3f%c", shk, s_bs.ph, s_bs.hold, (double)lyf, s_bs.ly, bs_wrap((double)lyf - s_bs.ly),
+                           s_bs.sy, yN, ty, s_bs.ey, tnow - s_bs.t, tnow, 10); }
+        if (s_bs.ph != 1 || s_bs.hold) {                             /* запомнить показанное (на прогоне - только кадры удержания) */
+            s_bs.sy = atan2(shN[6], shN[8]); s_bs.sp = asin(shN[7] > 1.0 ? 1.0 : (shN[7] < -1.0 ? -1.0 : shN[7]));
+            s_bs.ly = lyf; s_bs.lp = lpf; s_bs.t = tnow; s_bs.have = 1;
+            if (s_bs.ph == 1 && s_bs.hold && s_bs.n == 1) { s_bs.t1 = tnow; s_bs.y1 = s_bs.sy; s_bs.p1 = s_bs.sp; }   /* первый кадр удержания */
+        }
+    }
+    /* ⭐ 25.11.2026 вечер - ЕЁ ХОД МЕЖДУ ТАКТАМИ - СВОЙ (DC_WARP_HER_OWN; игрок: «бежишь... нажимаешь... смену оружия... камера...
+     * дрыгается»; раньше, 25.11: «в начале и в конце хождений есть дрыжки у камеры»). Её вершины на кадрах между тактами едут с
+     * пивотом камеры (20.10: без лага пивот - её точка, ближе всех к сдвигу модели). С 24.11 пивот - точка слежения с лагом
+     * (DC_CAM_LAG): на остановке она встаёт за такт (бег 130 -> 0), а пивот ещё догоняет её пружиной (по копии слота 37 - около 61,
+     * 49, 35, 26 ед. за такт), и между тактами модель уезжала вперёд с пивотом, а на каждом кадре A прыгала назад - пила на 30 Гц;
+     * на старте бега и на поворотах так же, и её доворот шёл вокруг пивота в стороне от неё. Теперь её ход между тактами - ход её
+     * точки (пивот минус лаг на тех же двух камерах, memory.c dc_nots_warp_lag), доворот - вокруг её оси; камера с лагом - как
+     * была. Без лага - ровно как было. DC_WARP_HER_OWN=0 - как было (с пивотом). */
+    double hax[3] = { tr[0], tr[1], tr[2] };                          /* точка на её оси в кадре A (для доворота) */
+    if (in.hon && in.hl && in.cams == 1) {
+        double hm[3];
+        for (int i = 0; i < 3; i++) { hax[i] = (double)tr[i] - in.lr[i]; hm[i] = (double)alpha * (((double)tn[i] - in.ln[i]) - hax[i]); }
+        for (int r = 0; r < 3; r++) wpc[8 + r] = (float)(Nr[r * 3] * hm[0] + Nr[r * 3 + 1] * hm[1] + Nr[r * 3 + 2] * hm[2]);
+        if (hm[0] * hm[0] + hm[1] * hm[1] + hm[2] * hm[2] > 0.05 * 0.05) *stand = 0;   /* камера стоит, а она идёт - кадр новый */
+    }
+    { static int sdb = -1; if (sdb < 0) { const char* e = getenv("DC_WARP_SHOWN_DBG"); sdb = (e && *e == '1') ? 1 : 0; }
+      if (sdb) {   /* 25.11 вечер (dev): показанная камера, её нарисованная точка и её место на экране (x/z, y/z * 1000) */
+          double hp[3], hw[3], v[3];
+          for (int i = 0; i < 3; i++) {
+              hp[i] = in.hl ? (double)tr[i] - in.lr[i] : (double)tr[i];
+              hw[i] = hp[i] + (Nr[i] * wpc[8] + Nr[3 + i] * wpc[9] + Nr[6 + i] * wpc[10]);
+          }
+          for (int r = 0; r < 3; r++) v[r] = shN[r * 3] * (hw[0] - shE[0]) + shN[r * 3 + 1] * (hw[1] - shE[1]) + shN[r * 3 + 2] * (hw[2] - shE[2]);
+          LARGE_INTEGER qf, qc; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qc);
+          std::fprintf(stderr, "warpshown: %c flips %llu->%llu a %.3f lag %.3f so %d eye %.1f,%.1f,%.1f piv %.1f,%.1f,%.1f "
+                               "N %.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f her %.1f,%.1f,%.1f hl %d scr %.2f,%.2f at %.3f%c",
+                       shk, fr, fn, alpha, shLag, in.so, shE[0], shE[1], shE[2], shT[0], shT[1], shT[2],
+                       shN[0], shN[1], shN[2], shN[3], shN[4], shN[5], shN[6], shN[7], shN[8], hw[0], hw[1], hw[2], in.hl,
+                       v[2] > 1.0 ? 1000.0 * v[0] / v[2] : 0.0, v[2] > 1.0 ? 1000.0 * v[1] / v[2] : 0.0,
+                       (double)qc.QuadPart * 1000.0 / (double)qf.QuadPart, 10);
+      } }
     /* 20.10.2026 замер (слот 49, ход в прицеле): её вершины едут с пивотом - он ближе всех к сдвигу нарисованной модели
      * (центр её вершин в мире от такта к такту: пивот 4.8 ед., живые ячейки места 5.1, тело столкновений 4.9); остаток - качание
      * самой походки (вверх-вниз до 5 ед. за такт), его по такту не предсказать. */
@@ -11670,7 +18687,7 @@ static int warp_pc_make(float alpha, float wpc[16], int* stand, int dbg, double*
               for (int c = 0; c < 3; c++)
                   M[r * 3 + c] = T[r * 3] * Nr[c * 3] + T[r * 3 + 1] * Nr[c * 3 + 1] + T[r * 3 + 2] * Nr[c * 3 + 2];
           wq_from_m(M, hq);
-          const double pv[3] = { (double)tr[0] - er[0], (double)tr[1] - er[1], (double)tr[2] - er[2] };
+          const double pv[3] = { hax[0] - er[0], hax[1] - er[1], hax[2] - er[2] };   /* 25.11 вечер: её ось (DC_WARP_HER_OWN), иначе пивот */
           for (int r = 0; r < 3; r++) hc[r] = Nr[r * 3] * pv[0] + Nr[r * 3 + 1] * pv[1] + Nr[r * 3 + 2] * pv[2];
           hon = 1; hdl_used = dher;
           *stand = 0;                                                          /* камера стоит, а она поворачивается - кадр новый */
@@ -11714,7 +18731,7 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
     } else if ((s_nverts != 0 && !s_wsnap.vcopy) || s_wsnap.nverts <= 0 || (!s_vmap && !s_wsnap.vcopy)) return nullptr;   /* поток уже пишет новый кадр; 26.10: с копией вершин - можно (main.cpp s_vb_held) */
     float wpc[16]; int stand = 0; double ang = 0.0, de = 0.0, dt = 0.0; unsigned long long fr = 0, fn = 0;
     const int pairB = s_wsnap.pairs;              /* 26.10: у кадра A пары кусков (двери) - камеры нет, строки пар ниже, под замком */
-    if (!pairB && !warp_pc_make(alpha, wpc, &stand, dbg, &ang, &de, &dt, &fr, &fn, in_pt)) return nullptr;
+    if (!pairB && !warp_pc_make(alpha, wpc, &stand, dbg, &ang, &de, &dt, &fr, &fn, in_pt ? in_pt : wia_get())) return nullptr;   /* 06.12: кадр B - входы его кадра A */
     if (dbg && !in_pt && s_nverts == 0 && s_vmap) { static int nn = 0;   /* 19.10: её вершины в снимке (F_ACTOR, с глубиной) */
         if (nn++ < 12) { int na = 0, naw = 0;
             const float* sv = snap_vmap();                           /* 29.10.2026 (async): набор снимка */
@@ -11726,6 +18743,7 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
     for (size_t i = 0; i < s_wsnap.scaps.size() && !scapB; i++) if (s_wsnap.scaps[i].ab == 2) scapB = 1;
     if (!pairB && stand && !scapB) return nullptr;                  /* камера стоит — кадр тот же */
     wpc[12] = s_wsnap.ox; wpc[13] = s_wsnap.oy; wpc[14] = s_wsnap.H; wpc[15] = s_wsnap.Hs;
+    if (hervtx_dbg() && !pairB) hervtx_log(extra ? 'X' : 'B', wpc, 1, alpha, fr, fn, wpc[12], wpc[13]);   /* 25.11 вечер (dev) */
 
     struct GpuGuard { GpuGuard() { ptvk_gpu_lock(); } ~GpuGuard() { ptvk_gpu_unlock(); } } gpu_guard;
     if (!raster_init_impl()) return nullptr;
@@ -11739,14 +18757,15 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
               float mo = 0.f; const float* pr = s_shUboMap + 668;
               for (int i = 0; i < s_pairSet.count; i++) for (int r = 0; r < 3; r++) { const float c = fabsf(pr[i * 12 + r * 4 + 3]); if (c > mo) mo = c; }
               int nt = 0, nm = 0;
-              if (!in_pt && s_nverts == 0 && s_pvMap) for (int i = 0; i < s_wsnap.nverts; i++) { const uint32_t t = snap_pvmap()[i];
+              if (!in_pt && s_nverts == 0 && s_pvMap) for (int i = 0; i < s_wsnap.nverts; i++) { const uint32_t t = snap_pvmap()[i] & 0xFFFFu;
                   if (t) { nt++; const int ix = (int)(t & 0x1FFFu) - 1;
-                           if ((int)(t >> 13) == (s_pairSet.passA & 3) && ix >= 0 && ix < s_pairSet.count && s_pairSet.p[ix].on) nm++; } }
+                           if ((int)((t & 0xFFFFu) >> 13) == (s_pairSet.passA & 3) && ix >= 0 && ix < s_pairSet.count && s_pairSet.p[ix].on) nm++; } }
               std::fprintf(stderr, "pairwarp-b: alpha %.3f extra %d thread %d frame %llu pass %d moving %d max offset %.2f, tags %d of %d verts, own pair %d%c",
                            alpha, extra, in_pt ? 1 : 0, s_wsnap.frame, s_pairSet.passA, s_pairSet.moving, mo, nt, s_wsnap.nverts, nm, 10); } }
         wpc[12] = s_wsnap.ox; wpc[13] = s_wsnap.oy; wpc[14] = s_wsnap.H; wpc[15] = s_wsnap.Hs;
         s_shUboMap[665] = (float)(s_pairSet.passA & 3); s_shUboMap[666] = (float)s_pairSet.count; s_shUboMap[667] = 0.f;
         s_shUboMap[664] = 1.f;
+        pair_floor_put(alpha, in_pt ? 1 : 0);   /* 22.11.2026: плоскость пола за строками пар (29.11 - вынесено в функцию) */
     }
     const int w = s_wsnap.w, h = s_wsnap.h;
     if (w <= 0 || h <= 0 || !ensureTargets(w, h)) return nullptr;
@@ -11770,13 +18789,50 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
     const int maskB = aoFrameB || volB || aaModeB;
     if (s_shUboMap) s_shUboMap[127] = reflB ? (s_pp[PP_RF_ALL] > 0.5f ? 2.f : 1.f) : 0.f;
     glint_ubo_update();                              /* 12.10: блеск предметов - и в кадре B */
-    VkPipeline* const P  = (msN > 1) ? s_pipesMS : raster_pipes_1x();   /* 30.10.2026: без вспышки - набор без её рельефа */
+    VkPipeline* P  = (msN > 1) ? s_pipesMS : raster_pipes_1x();   /* 30.10.2026: без вспышки - набор без её рельефа */
     const VkPipeline  BG = (msN > 1) ? s_bgPipeMS : s_bgPipe;
     const VkBuffer wvb = s_wsnap.vcopy ? s_wsVb : snap_vbuf(), wrv = s_wsnap.vcopy ? s_wsRv : snap_rvbuf();   /* 25.10: копия вершин кадра A */
     const VkBuffer wpv = s_wsnap.vcopy ? s_wsPv : snap_pvbuf();                                            /* 26.10: и его меток кусков */
     cmdBegin();
     pp_ts_reset();
     pp_ts(3);                 /* 29.10.2026: начало кадра B на GPU - для строки perf: (pp_ts_split) */
+    /* 29.11.2026 (слот 79, dc_scap_alpha): ячейки «третьей энергии» на долю пути этого кадра - вершины квада B в копии вершин кадра A
+     * (место и сдвиг центра от квада A к кваду B), до любого прохода, который читает копию */
+    const int scapLerp = s_wsnap.vcopy && !s_wsnap.scapV.empty() && dc_scap_alpha();
+    if (scapLerp) {
+        VkMemoryBarrier mb0{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb0.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb0, 0, nullptr, 0, nullptr);
+        float qv[6 * VERT_FLOATS];
+        for (const Scap& q : s_wsnap.scaps) {
+            if (q.ab != 2 || q.vo < 0 || q.vq < 0 || (size_t)q.vo + 12 * VERT_FLOATS > s_wsnap.scapV.size()) continue;
+            const float* S = s_wsnap.scapV.data() + q.vo;
+            const float* Pq = S + 6 * VERT_FLOATS;
+            memcpy(qv, S, sizeof qv);
+            for (int i = 0; i < 6; i++) {
+                float* dv = qv + i * VERT_FLOATS; const float* p = Pq + i * VERT_FLOATS; const float* s = S + i * VERT_FLOATS;
+                dv[0] = p[0] + (s[0] - p[0]) * alpha; dv[1] = p[1] + (s[1] - p[1]) * alpha;       /* место */
+                dv[9] = p[9] + (s[9] - p[9]) * alpha; dv[10] = p[10] + (s[10] - p[10]) * alpha;   /* сдвиг центра (x16 + 32768) */
+            }
+            vkCmdUpdateBuffer(s_cmd, s_wsVb, (VkDeviceSize)q.vq * VERT_FLOATS * sizeof(float), sizeof qv, qv);
+        }
+        VkMemoryBarrier mb1{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb1.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb1, 0, nullptr, 0, nullptr);
+    }
+    /* ⭐ 04.11.2026 (слот 19): своя карта теней - заслонившие на долю пути этого кадра (sh_layers_record), луна и пирамиды заново,
+     * в рамках кадра A с запасом на путь (sh_rects_between); растру wt.w = 2 (dc_raster.vert: точка тени - сдвинутая, как у всех).
+     * Пары кусков (двери) - карта кадра A, как было. DC_SHADOW_WARP=0 - как было. */
+    if (s_shOk && s_wsnap.nsh > 0 && s_shUboMap && s_shUboMap[96] > 0.5f && !pairB && sh_warp_on()) {
+        sh_layers_record(wvb, wrv, (uint32_t)(s_wsnap.nverts + s_wsnap.nshx), wpc + 12, wpc, s_wsnap.draws, &s_wsnap.mrefs, s_wsnap.nsh);
+        memcpy(s_shrSt, s_shrStB, sizeof s_shrSt); memcpy(s_shrRc, s_shrRcB, sizeof s_shrRc);
+        if (s_wsnap.mpf > 0 && s_wsnap.mpf - 1 < s_wsnap.nsh) mpf_run(s_wsnap.mpf - 1);
+        if (s_wsnap.spf)
+            for (int li = 0; li < s_wsnap.nsh && li < SH_MAX; li++)
+                if (s_wsnap.spf & (1 << li)) spf_run(li);
+        wpc[7] = 2.f;
+    }
     VkClearValue clears[2]{};
     clears[0].color = { { 0.f, 0.f, 0.f, 1.f } };
     clears[1].depthStencil = { 0.f, 0 };
@@ -11793,9 +18849,9 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
     if (glowB || reflB) {
         fx_init_layouts();
         if (reflB) fx_geom_pass(2, s_wsnap.draws, &s_wsnap.order, 0, w, h, s_wsnap.dispX, s_wsnap.dispY, s_wsnap.dispW, s_wsnap.dispH, wpc,
-                                wvb, &s_wsnap.mrefs, wpv);
+                                wvb, &s_wsnap.mrefs, wpv, s_wsnap.nrfx > 0 ? s_wsnap.nverts + s_wsnap.nshx : -1, s_wsnap.rfxN, wrv);
         if (glowB) fx_geom_pass(1, s_wsnap.draws, &s_wsnap.order, 0, w, h, s_wsnap.dispX, s_wsnap.dispY, s_wsnap.dispW, s_wsnap.dispH, wpc,
-                                wvb, &s_wsnap.mrefs, wpv);
+                                wvb, &s_wsnap.mrefs, wpv, -1, nullptr, wrv);   /* 08.12.2026: + копия второго буфера (HD) */
     }
     pp_ts(0);
     rbi.renderPass = rp_keep_main(rbi.renderPass, msN);   /* 30.10.2026: DC_RP_KEEP_LAYOUT */
@@ -11810,7 +18866,16 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
     vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, BG);
     vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, s_wsnap.bgpc);
     vkCmdDraw(s_cmd, 3, 1, 0, 0);
-    vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32, s_wsnap.pcp);
+    /* 10.11.2026 (игрок, слот 42: след на решётках при повороте камеры): взгляд кадра B - от его глаза (dc_raster.frag viewEye);
+     * DC_WARP_EYE=0 - от глаза кадра A, как было (бит 4 prevMap.w) */
+    float pcpB[8]; memcpy(pcpB, s_wsnap.pcp, sizeof pcpB);
+    { static int eon = -1;
+      if (eon < 0) { const char* e = getenv("DC_WARP_EYE"); eon = (e && *e == '0') ? 0 : 1;
+                     std::fprintf(stderr, "frame warp: frames between the game's ticks %s (DC_WARP_EYE=0 - from the eye of the tick's frame)%c",
+                                  eon ? "light the highlights, metal relief and room reflections from their own eye - the shine of metal "
+                                        "moves with the camera" : "light the highlights from the eye of the tick's frame, as before", 10); }
+      if (!eon) pcpB[7] = (float)((int)(pcpB[7] + 0.5f) | 4); }
+    vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32, pcpB);
     vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 64, 64, wpc);
     float pc[8]; memcpy(pc, s_wsnap.pc, sizeof pc);
     const float pc7_base = pc[7];
@@ -11820,6 +18885,10 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
     int bound = -1;
     int scapCurB = 0, scapPcpB = 0;
     s_scapLogN++;
+    /* 15.11.2026 (DC_ZFIRST): как в кадре A */
+    if (msN <= 1) P = raster_pipes_1x();     /* как в кадре A (DC_RASTER_LEAN) */
+    const int zfB = zfirst_frame(P, scapFrameB);
+    if (zfB) zfirst_pass(P, zfB, s_wsnap.draws, s_wsnap.order, pc, pc7_base + (maskB ? 384.0f : 0.0f), clipEn, w, h, dispX, dispY, dispW, dispH, scFull);
     for (size_t oi = 0; oi < s_wsnap.order.size(); oi++) {
         size_t di = s_wsnap.order[oi];
         if (di >= s_wsnap.draws.size()) continue;
@@ -11827,13 +18896,22 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
         if (d.scap > 0 && (size_t)d.scap <= s_wsnap.scaps.size() && s_wsnap.scaps[(size_t)d.scap - 1].ab == 1) continue;   /* 01.10 вечер: квад кадра A */
         if (scapFrameB && d.scap > 0 && (size_t)d.scap <= s_wsnap.scaps.size()) {
             if (dc_scap_dbg()) continue;                     /* 01.10 вечер: и в кадре B */
-            const Scap& sc_ = s_wsnap.scaps[(size_t)d.scap - 1];
+            const Scap& sc0 = s_wsnap.scaps[(size_t)d.scap - 1];
+            Scap scl; const Scap* scp = &sc0;                /* 29.11.2026 (dc_scap_alpha): место ячейки на долю пути, как её вершины выше */
+            if (scapLerp && sc0.vo >= 0 && sc0.pa > 0 && (size_t)sc0.pa <= s_wsnap.scaps.size()) {
+                const Scap& qa = s_wsnap.scaps[(size_t)sc0.pa - 1];
+                scl = sc0;
+                scl.fx = qa.fx + (sc0.fx - qa.fx) * alpha; scl.fy = qa.fy + (sc0.fy - qa.fy) * alpha;
+                scl.uDx = qa.uDx + (sc0.uDx - qa.uDx) * alpha; scl.uDy = qa.uDy + (sc0.uDy - qa.uDy) * alpha;
+                scp = &scl;
+            }
+            const Scap& sc_ = *scp;
             if (d.scap != scapCurB) { scap_switch(sc_, rbi, w, h, dispX, dispY, dispW, dispH); scapCurB = d.scap; scap_log('B', sc_); }
             float cp[8]; scap_pcp(sc_, w, h, dispX, dispY, dispW, dispH, cp);
             vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32, cp);
             scapPcpB = 1;
         } else if (scapPcpB) {
-            vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32, s_wsnap.pcp);
+            vkCmdPushConstants(s_cmd, s_plLay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32, pcpB);
             scapPcpB = 0;
         }
         VkRect2D scWant = scFull;
@@ -11862,7 +18940,8 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
             continue;
         }
         int want = (d.wire && P[10] != VK_NULL_HANDLE) ? 10 : d.kind;
-        if (want != bound) { vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, P[want]); bound = want; }
+        const int wantP = (zfB && zfirst_draw(d, zfB)) ? (int)RP_ZEQ : want;   /* 15.11.2026 (DC_ZFIRST) */
+        if (wantP != bound) { vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, P[wantP]); bound = wantP; }
         pc[7] = pc7_base + (d.wire ? 32.0f : 0.0f) +
                 (maskB ? (128.0f + ((want == 0 || (d.scap > 0 && dc_scap_ao())) ? 256.0f : 0.0f)) : 0.0f);   /* 01.10: ячейка — как мир */
         pc[4] = (float)d.pass;
@@ -11900,11 +18979,13 @@ static const unsigned int* warp_render_impl(float alpha_in, int extra, const War
     }
     pp_ts(5);                 /* 29.10.2026: после копии кадра B - для строки perf: (pp_ts_split) */
     const int asyncNow = asyncReq && s_asyncMode && shFrameB && !s_carryMesh;   /* 29.10.2026 (async): как у кадра A */
+    s_subKindDbg = 2;
     bool subOk = cmdSubmitAsync(1);
     if (subOk && !asyncNow) subOk = cmdWaitPending() != 0;
     if (!subOk) { rlog("[VKR] warp submit/hang\n"); rp_keep_forget(); return nullptr; }   /* 30.10.2026: rp_keep_forget */
     if (!asyncNow) test_gpu_slow(extra);
     s_lastShared = shFrameB ? 1 : 0;
+    rg_frame_done(shFrameB);        /* 17.11.2026 (dev, DC_RING_GPU) */
     if (asyncNow) s_pendKind = 2;   /* метки - после забора (dcvk_after_fence) */
     else pp_ts_read(2);
     QueryPerformanceCounter(&t1);
@@ -11931,22 +19012,25 @@ static unsigned long long s_wiPubFrame = ~0ull;
  * игры), кроме телепорта (dt > 700 - warp_pc_make пропускает). Пары кусков (двери) и ячейки захвата со своим кадром B - нет, как было */
 static int s_wiPubCamSt = 0;
 static int warp_cam_stands(const WarpIn& in) {
-    if (!in.cams || in.fn == in.fr) return 0;
+    if (!in.cams || in.fn == in.fr || in.so) return 0;              /* 13.11 (4c): своё начало пути - камера идёт */
+    const float* Nn = in.hold ? (in.hgo ? in.hN : in.Nr) : in.Nn;  /* 06.12.2026 (DC_ORIG_CUT_HOLD): как warp_pc_make; 08.12 hgo */
+    const float* en3 = in.hold ? (in.hgo ? in.he : in.er) : in.en3;
     double Q[9];
     for (int r = 0; r < 3; r++)
         for (int c = 0; c < 3; c++)
-            Q[r * 3 + c] = (double)in.Nn[r * 3] * in.Nr[c * 3] + (double)in.Nn[r * 3 + 1] * in.Nr[c * 3 + 1] + (double)in.Nn[r * 3 + 2] * in.Nr[c * 3 + 2];
+            Q[r * 3 + c] = (double)Nn[r * 3] * in.Nr[c * 3] + (double)Nn[r * 3 + 1] * in.Nr[c * 3 + 1] + (double)Nn[r * 3 + 2] * in.Nr[c * 3 + 2];
     double q[4]; wq_from_m(Q, q);
     const double ang = 2.0 * acos(q[3] > 1.0 ? 1.0 : q[3]);
     double de = 0.0, dt = 0.0;
-    for (int i = 0; i < 3; i++) { de += (double)(in.en3[i] - in.er[i]) * (in.en3[i] - in.er[i]); dt += (double)(in.tn[i] - in.tr[i]) * (in.tn[i] - in.tr[i]); }
+    for (int i = 0; i < 3; i++) { de += (double)(en3[i] - in.er[i]) * (en3[i] - in.er[i]); dt += (double)(in.tn[i] - in.tr[i]) * (in.tn[i] - in.tr[i]); }
     return ang < 1e-6 && de < 0.05 * 0.05 && dt <= 700.0 * 700.0;
 }
 extern "C" int dcvk_warp_pub(unsigned long long* frame) {
     if (s_warp_en < 0) { const char* e = getenv("DC_FRAME_WARP"); s_warp_en = (e && *e == '0') ? 0 : 1; }
     s_wiPubFrame = ~0ull; s_wiPubCamSt = 0;
     if (!s_warp_en || !s_wsnap.valid || s_wsnap.dropped || !s_wsnap.world || !s_wsnap.vcopy || s_wsnap.nverts <= 0) return 0;
-    warp_in_take(&s_wiPub);
+    { const WarpIn* wa = wia_get();                  /* 06.12.2026 (DC_WARP_IN_FRAME_A): и после кадра B - входы кадра A */
+      if (wa) s_wiPub = *wa; else warp_in_take(&s_wiPub); }
     s_wiPubFrame = s_wsnap.frame;
     if (frame) *frame = s_wsnap.frame;
     int scapB = 0;
@@ -11955,12 +19039,28 @@ extern "C" int dcvk_warp_pub(unsigned long long* frame) {
     return 1;
 }
 extern "C" int dcvk_warp_pub_camst(void) { return s_wiPubCamSt; }
+/* 11.11.2026 (dev): the camera pair of the present thread's snapshot - for the ring of presents (main.cpp ring_present_pt) */
+extern "C" void dcvk_warp_pub_info(int* cams, unsigned long long* fr, unsigned long long* fn, unsigned long long* frameA) {
+    if (cams) *cams = s_wiPub.cams;
+    if (fr) *fr = s_wiPub.fr;
+    if (fn) *fn = s_wiPub.fn;
+    if (frameA) *frameA = s_wiPubFrame;
+}
 extern "C" int dcvk_warp_pt_ok(unsigned long long frame) {
     return s_wiPubFrame == frame && s_wsnap.frame == frame && s_wsnap.valid && !s_wsnap.dropped && s_wsnap.world && s_wsnap.vcopy;
 }
 extern "C" const unsigned int* dcvk_render_warp_pt(float alpha) {
     if (s_wiPubFrame != s_wsnap.frame) return nullptr;
     return warp_render_impl(alpha, 1, &s_wiPub);
+}
+/* 25.11.2026 ночь (DC_STAIRS_BURST_SHOW): кадр удержания на прогоне смены комнаты на лестнице (main.cpp bshow_frame) - кадр
+ * между тактами из снимка последнего кадра, камера - с ходом живой орбиты (warp_pc_make, фаза 1) */
+extern "C" const unsigned int* dcvk_render_warp_hold(float alpha) {
+    if (s_bs.ph != 1) return nullptr;
+    s_bs.hold = 1;
+    const unsigned int* r = dcvk_render_warp_pt(alpha);
+    s_bs.hold = 0;
+    return r;
 }
 
 #ifndef PSX_NO_DEBUG_TOOLS
@@ -12016,6 +19116,8 @@ extern "C" float dcvk_body_fade_level(void) { return s_fade_level_pub; }
 extern "C" int dcvk_no_world_now(void) { return (!s_worldDrawn && !s_prev_no3d_pub && !s_frameCopy) ? 1 : 0; }
 /* 21.09: в накопленном потоке уже есть геометрия с глубиной — ждёт показа кадр МИРА (main.cpp: DC_MENU_EXIT_HOLD) */
 extern "C" int dcvk_world_pending(void) { return s_worldDrawn ? 1 : 0; }
+/* 04.11: ...и эта геометрия - игры, а не только наша комната (первый кадр после загрузки оружия: комната есть, мира и Регины нет) */
+extern "C" int dcvk_game_world_pending(void) { return s_gameWorldDrawn ? 1 : 0; }
 /* ...и последний ОТРИСОВАННЫЙ кадр был без единого примитива с глубиной (плоский экран, чёрный кадр) — в любом режиме соотношения */
 extern "C" int dcvk_last_no3d(void) { return s_prev_no3d_pub ? 1 : 0; }
 /* 27.09 вечер: примитивов интерфейса игры (Draw.ui) в последнем dcvk_render — main.cpp держит прежнюю картинку экрана SAVE DATA,
@@ -12085,7 +19187,35 @@ static void fuse_note2(const float* v, int semi, int ztest) {
         key ^= bits; key *= 1099511628211ull;
     }
     if (!key) key = 1;
-    FuseEnt* e2 = &s_fuse[(uint32_t)((key ^ (key >> 23)) & (FUSE_SLOTS - 1u))];
+    const uint32_t home = (uint32_t)((key ^ (key >> 23)) & (FUSE_SLOTS - 1u));
+    FuseEnt* e2 = &s_fuse[home];
+    /* ⭐ 26.11.2026 вечер (игрок, слот 37: «Плашка не должна пропадать, она всегда должна находиться там, а не мигать»): ЗАПИСЬ БЕЗ
+     * ВЫТЕСНЕНИЯ. Таблица была прямого отображения: треугольник с той же ячейкой (9 бит ключа) затирал запись другого. У зелёного
+     * огонька пульта лифта ST309 половина слоя 208,160 (ключ 3FAF9F23, ячейка 348) делила ячейку с полупрозрачным треугольником игры
+     * (ключ EC11DC84), который пишется в каждом показе раньше огонька: в показе без этого слоя чужой треугольник занимал ячейку до
+     * повтора, и половина слоя пропадала через кадр (замер DC_FUSE_LOG=1, прогон rp37_k6: каждая запись огонька в 348 находила там
+     * EC11DC84 того же показа). Теперь запись ищет в окне из DC_FUSE_PROBE (8) соседних ячеек свою же запись, иначе пустую или
+     * устаревшую (повтору не нужна: старше прошлого показа); живые записи других не трогает. Окно занято целиком - как было, своя
+     * ячейка. Повтор обходит всю таблицу, ему всё равно, где запись. DC_FUSE_PROBE=0 - как было. */
+    { static int np = -1;
+      if (np < 0) { const char* e = getenv("DC_FUSE_PROBE"); np = e ? atoi(e) : 8; if (np < 0) np = 0; if (np > 64) np = 64; }
+      if (np > 1) {
+          const uint64_t nowf = gpu_flip_seq();
+          FuseEnt *own = nullptr, *fr = nullptr;
+          for (int p = 0; p < np; p++) {
+              FuseEnt* c = &s_fuse[(home + (uint32_t)p) & (FUSE_SLOTS - 1u)];
+              if (c->key == key) { own = c; break; }
+              if (!fr && (!c->key || c->seen + 1 < nowf)) fr = c;
+          }
+          if (own) e2 = own;
+          else if (fr) e2 = fr;
+          else { static int fl = -1; static long nl = 0;
+                 if (fl < 0) { const char* e = getenv("DC_FUSE_LOG"); fl = (e && *e == '1') ? 1 : 0; }
+                 if (fl && (++nl % 64) == 1)
+                     fprintf(stderr, "fuse: all %d cells from %u hold live triangles of this present or the last - the home cell is overwritten, "
+                                     "as before (#%ld)\n", np, home, nl); }
+      } }
+    const uint64_t dbg_pk = e2->key, dbg_ps = e2->seen;      /* 26.11 вечер: журнал DC_FUSE_LOG=1 - что лежало в ячейке */
     e2->key = key; e2->semi = semi; e2->ztest = ztest;
     e2->room = g_dcvk_room_pass;          /* who submitted: room walk or the game */
     /* AND WHICH VRAM HALF IT WAS DRAWN INTO (2026-08-24). The positions in v[]
@@ -12113,7 +19243,68 @@ static void fuse_note2(const float* v, int semi, int ztest) {
             }
             e2->lent = ent; e2->lw0 = sw; e2->wok = 1;
         }
+        { static int fl = -1; static long nl = 0;                     /* 26.11 вечер: журнал слоёв огонька (DC_FUSE_LOG=1) */
+          if (fl < 0) { const char* e = getenv("DC_FUSE_LOG"); fl = (e && *e == '1') ? 1 : 0; }
+          if (fl && nl < 3000) {
+              nl++;
+              fprintf(stderr, "fuse led note: flip %llu slot %u key %08X uv %.0f,%.0f %.0f,%.0f %.0f,%.0f rgb %.0f,%.0f,%.0f centre %.1f,%.1f "
+                   "spot %d wok %d (cell had key %08X seen %llu)\n",
+                   (unsigned long long)e2->seen, (unsigned)(e2 - s_fuse), (unsigned)key, v[2], v[3], v[VERT_FLOATS + 2], v[VERT_FLOATS + 3],
+                   v[2 * VERT_FLOATS + 2], v[2 * VERT_FLOATS + 3], v[4], v[5], v[6], cx, cy, e2->lent, e2->wok,
+                   (unsigned)dbg_pk, (unsigned long long)dbg_ps);
+          } }
     }
+}
+/* ⭐ 06.12.2026 (игрок, слот 7: «вспышка после кат-сцены... она есть и с выключенными transitions... После конца сцены. Не
+ * починил ты»). Копии сглаживателя мигания ложились в самый конец кадра: с глубиной - в s_semiLate (их выкладывает начало
+ * dcvk_render после всего потока), плоские - в конец потока. В кадре без нашей комнаты (экран двери, меню) порядок вывода - порядок
+ * потока, и копии выходили ПОВЕРХ того, что игра рисует после мира: затемнения, интерфейса, текста. Замер слот 7 (дамп f1183):
+ * первый кадр экрана двери - дверь и полное затемнение игры (прямоугольник 0x62 «вычитание»), а за ним 70 треугольников огней
+ * пульта ST106 - копии прошлого показа (те же u,v, сдвиг на половину видеопамяти); в кольце огни до 144 из 255 на чёрном кадре,
+ * хотя игра в этом кадре рисует только дверь и затемнение. Теперь копии встают сразу за последним треугольником мира игры с
+ * глубиной (не нашей комнаты) - туда, где игра кладёт свои полупрозрачные мира: под её затемнение, интерфейс и текст. В потоке
+ * без мира копии с глубиной не рисуются (огням прошлой сцены не на чем стоять), плоские - как было. DC_FUSE_UNDER_2D=0 - как было. */
+static void fuse_place_under_2d(size_t d0, size_t l0) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DC_FUSE_UNDER_2D"); on = (e && *e == '0') ? 0 : 1;
+        std::fprintf(stderr, "fuse: copies of the last present %s (DC_FUSE_UNDER_2D)%c",
+                     on ? "go right after the game's world in the stream - under its fades, interface and text"
+                        : "go at the end of the frame, as before", 10); }
+    if (!on) return;
+    const size_t nd = s_draws.size() > d0 ? s_draws.size() - d0 : 0;
+    const size_t nl = s_semiLate.size() > l0 ? s_semiLate.size() - l0 : 0;
+    if (!nd && !nl) return;
+    long at = -1;                                          /* сразу за последним draw мира игры с глубиной */
+    for (long i = (long)d0 - 1; i >= 0; i--) {
+        const Draw& d = s_draws[(size_t)i];
+        if (d.room || d.wire) continue;
+        if (d.kind == 0 || (d.kind >= 2 && d.kind <= 5)) { at = i + 1; break; }
+    }
+    static long nsaid = 0;
+    if (at < 0) {                                          /* мира игры в потоке нет */
+        if (nl) {
+            s_semiLate.resize(l0);
+            if (++nsaid <= 20 || nsaid % 1000 == 0)
+                rlog("[VKR] fuse: no game world in the stream - %d depth-tested copies of the last present not drawn (#%ld)\n",
+                     (int)nl, nsaid);
+        }
+        return;
+    }
+    if ((size_t)at == d0 && !nl) return;                   /* плоские копии и так сразу за миром */
+    std::vector<Draw> blk;
+    blk.reserve(nd + nl);
+    blk.insert(blk.end(), s_semiLate.begin() + (long)l0, s_semiLate.end());
+    blk.insert(blk.end(), s_draws.begin() + (long)d0, s_draws.end());
+    s_semiLate.resize(l0);
+    s_draws.resize(d0);
+    s_draws.insert(s_draws.begin() + at, blk.begin(), blk.end());
+    const int n = (int)blk.size();
+    for (int k = 0; k < s_markCount; k++)
+        if (s_marks[k].draws >= at) s_marks[k].draws += n;
+    if (s_submitMarkDraws >= at) s_submitMarkDraws += n;
+    if ((size_t)at < d0 && (++nsaid <= 20 || nsaid % 1000 == 0))
+        rlog("[VKR] fuse: %d copies of the last present placed at draw %ld, after the game's world and under the %d draw(s) it drew "
+             "after it (#%ld)\n", n, at, (int)(d0 - (size_t)at), nsaid);
 }
 extern "C" void dcvk_flicker_replay(void) {
     static int en = -1;
@@ -12186,6 +19377,7 @@ extern "C" void dcvk_flicker_replay(void) {
           prev_have = 1; prev_flip = now; (void)prev_flip;
           if (moved) { if (!fuse_led_world_on()) return; fuse_moved = 1; }
       } }
+    const size_t fuseD0 = s_draws.size(), fuseL0 = s_semiLate.size();   /* 06.12: копии этого показа - отсюда (DC_FUSE_UNDER_2D) */
     s_fuse_replaying = 1;
     g_fuse_replayed_now = 0;
     for (int i = 0; i < FUSE_SLOTS; i++) {
@@ -12217,6 +19409,16 @@ extern "C" void dcvk_flicker_replay(void) {
         /* missing for exactly one present, and not already replayed twice in a
          * row (a replay must never keep itself alive) */
         const int ledw = e2->led && e2->wok && fuse_led_world_on();      /* 28.09 (5): огонёк — по миру, и на ходу */
+        { static int fl = -1; static long nl = 0;                     /* 26.11 вечер: журнал слоёв огонька (DC_FUSE_LOG=1) */
+          if (fl < 0) { const char* e = getenv("DC_FUSE_LOG"); fl = (e && *e == '1') ? 1 : 0; }
+          if (fl && e2->led && e2->seen + 1 == now && nl < 3000) {
+              nl++;
+              float a_, b_, c_;
+              const int sp = e2->wok ? dc_led_now_get(e2->lent, now, &a_, &b_, &c_) : -1;
+              fprintf(stderr, "fuse led replay: flip %llu slot %d key %08X uv %.0f,%.0f %.0f,%.0f spot %d wok %d moved %d spot now %d\n",
+                   (unsigned long long)now, i, (unsigned)e2->key, e2->v[2], e2->v[3], e2->v[VERT_FLOATS + 2], e2->v[VERT_FLOATS + 3],
+                   e2->lent, e2->wok, fuse_moved, sp);
+          } }
         if (fuse_moved && !ledw) continue;
         if (e2->seen + 1 == now && e2->replayed != now) {
             e2->replayed = now;
@@ -12267,6 +19469,7 @@ extern "C" void dcvk_flicker_replay(void) {
         }
     }
     s_fuse_replaying = 0;
+    fuse_place_under_2d(fuseD0, fuseL0);
 }
 /* ===== PRIM DUMP (2026-08-30) =====
  * One-shot CSV of every triangle the raster will draw this present — screen
@@ -12276,6 +19479,7 @@ extern "C" void dcvk_flicker_replay(void) {
  * disputes (wall signs, laser beams) instead of guessing from screenshots. */
 extern "C" volatile int  g_dcvk_primdump = 0;
 extern "C" char          g_dcvk_primdump_path[260] = { 0 };
+extern "C" uint64_t s_frame_count_ref(void);   /* счётчик кадров (memory.c) */
 static void dcvk_primdump_write(int drawFrom) {
     /* BURST MODE (2026-08-31, sub-pixel shimmer forensics): touching
      * primburst.on next to the exe arms a CSV dump of the next 20 RENDERS
@@ -12300,20 +19504,215 @@ static void dcvk_primdump_write(int drawFrom) {
                                                : "primdump.csv";
     FILE* f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "draw,kind,pass,room,wire,vi,x,y,u,v,r,g,b,seq,tpage,i1,i2,flags,w\n");
+    /* 09.12.2026: последний столбец pair - слово третьего потока вершины (s_pvMap: младшие 16 бит - метка, старшие - oct16
+     * гладкой нормали); DC_PRIMDUMP_LATE=1 - дамп после прохода нормалей кадра (sm_nrm_frame), а не до него */
+    fprintf(f, "draw,kind,pass,room,wire,vi,x,y,u,v,r,g,b,seq,tpage,i1,i2,flags,w,pair\n");
     for (size_t di = (size_t)drawFrom; di < s_draws.size(); di++) {
         const Draw& d = s_draws[di];
         for (int t = 0; t < d.count; t++) {
             const float* v = s_vmap + (size_t)(d.first + t) * VERT_FLOATS;
             fprintf(f, "%zu,%d,%d,%d,%d,%d,%.2f,%.2f,%.1f,%.1f,%.0f,%.0f,%.0f,"
-                       "%.0f,%.0f,%.0f,%.0f,%.0f,%.4f\n",
+                       "%.0f,%.0f,%.0f,%.0f,%.0f,%.4f,%08X\n",
                     di, d.kind, d.pass, d.room, d.wire, t,
                     v[0], v[1], v[2], v[3], v[4], v[5], v[6],
-                    v[7], v[8], v[9], v[10], v[11], v[12]);
+                    v[7], v[8], v[9], v[10], v[11], v[12],
+                    s_pvMap ? (unsigned)s_pvMap[(size_t)(d.first + t)] : 0u);
         }
     }
     fclose(f);
-    rlog("[VKR] primdump: %zu draws -> %s\n", s_draws.size(), path);
+    rlog("[VKR] primdump: %zu draws -> %s (f=%llu)\n", s_draws.size(), path, (unsigned long long)s_frame_count_ref());   /* 30.11: номер кадра - сопоставить дамп с кольцом */
+}
+/* ⭐ 21.11.2026 поздно (E, слот 27) - КАРТОЧКА ПОДОБРАННОГО ПРЕДМЕТА (игрок, на снимке окна обвёл окошко предмета и строку
+ * «You got the Hemostat»: «Всё это без фона. Вот этот фон большой прямоугольный за окошком и за текстом, его не нужно. И то же
+ * самое с нижним текстом. Вот эта плашка серая за текстом, её тоже не нужно»; затем: «убери описание предмета... при подборе
+ * предмета будет показываться окошко с предметом, с картинкой предмета, и подпись, что you got the... Это всё по центру»).
+ * Замер (dump_prims экрана предметов, копия слота 27, скретчпад r1121b\pickprims_a): кадр 320x480; картинка предмета вместе с
+ * синим полем и серой рамкой окошка - ОДИН квад 8 бит (страница (832,0), палитра 768,500) 80..176 x 100..228; строка сообщения -
+ * квады страницы шрифта (768,0) 4 бита (палитра 768,504: индекс 0 прозрачный, 1 - обводка) на 375..390; серая плашка под ней -
+ * квад без текстуры во всю ширину 370..436 (серый 64 -> 32); фон панели, описание, колонка вкладок и портрет - другие квады.
+ * Пока main.cpp держит окно (g_dcvk_pv_card = 1): место картинки - самый большой 8-битный текстурный квад в кадре левее трёх
+ * четвертей ширины (main.cpp вырезает его из кадра как есть); буквы в полосе плашки собираются здесь, на процессоре, из
+ * видеопамяти в холст ARGB с прозрачностью (без плашки), по строкам с границами видимых точек - main.cpp ставит их по центру. */
+struct DcPvCard {                  /* то же объявление - в main.cpp */
+    int gen, pic, rows, w, h;      /* номер сборки; картинка найдена; строк; холст букв (точки кадра) */
+    float dw, dh;                  /* кадр (точки) */
+    float px0, py0, px1, py1;      /* картинка - в точках кадра */
+    int row[4][4];                 /* строка на холсте: y0, y1, x0, x1 (x - видимые точки; правый и нижний края исключительно) */
+};
+extern "C" volatile int g_dcvk_pv_card = 0;
+static std::mutex s_pvc_mx;
+static DcPvCard s_pvc = {};
+static std::vector<uint32_t> s_pvc_px;
+static uint64_t s_pvc_hash = 0;
+static int s_pvc_armed = 0;
+/* треугольник шрифта или картинки - в холст (точки кадра ox,oy..): центры точек, uv по барицентрам, выборка из видеопамяти как
+ * у консоли (4/8/15 бит, палитра), 0x0000 - прозрачно, цвет квада x/128 */
+static void pvc_tri(const float* a, const unsigned short* vr, uint32_t* out, int cw, int ch, int ox, int oy) {
+    const float* b = a + VERT_FLOATS; const float* c = a + 2 * VERT_FLOATS;
+    const float area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    if (fabsf(area) < 1e-3f) return;
+    const float sgn = area < 0.f ? -1.f : 1.f, inv = 1.0f / fabsf(area);
+    const int tp = (int)(a[8] + 0.5f), cx = (int)(a[9] + 0.5f) & 0x3FF, cy = (int)(a[10] + 0.5f) & 0x1FF;
+    const int tx = (tp & 0xF) * 64, ty = ((tp >> 4) & 1) * 256, depth = (tp >> 7) & 3;
+    const float mr = a[4], mg = a[5], mb = a[6];
+    const int x0 = std::max(ox, (int)floorf(std::min(a[0], std::min(b[0], c[0])))),
+              x1 = std::min(ox + cw, (int)ceilf(std::max(a[0], std::max(b[0], c[0])))),
+              y0 = std::max(oy, (int)floorf(std::min(a[1], std::min(b[1], c[1])))),
+              y1 = std::min(oy + ch, (int)ceilf(std::max(a[1], std::max(b[1], c[1]))));
+    for (int py = y0; py < y1; py++)
+        for (int px = x0; px < x1; px++) {
+            const float fx = px + 0.5f, fy = py + 0.5f;
+            const float w0 = sgn * ((b[0] - fx) * (c[1] - fy) - (c[0] - fx) * (b[1] - fy));
+            const float w1 = sgn * ((c[0] - fx) * (a[1] - fy) - (a[0] - fx) * (c[1] - fy));
+            const float w2 = sgn * ((a[0] - fx) * (b[1] - fy) - (b[0] - fx) * (a[1] - fy));
+            if (w0 < 0.f || w1 < 0.f || w2 < 0.f) continue;
+            const int iu = (int)floorf((w0 * a[2] + w1 * b[2] + w2 * c[2]) * inv) & 0xFF;
+            const int iv = (int)floorf((w0 * a[3] + w1 * b[3] + w2 * c[3]) * inv) & 0xFF;
+            uint16_t col;
+            if (depth == 0) {
+                const uint16_t w = vr[((ty + iv) & 511) * 1024 + ((tx + (iu >> 2)) & 1023)];
+                col = vr[cy * 1024 + ((cx + ((w >> ((iu & 3) * 4)) & 0xF)) & 1023)];
+            } else if (depth == 1) {
+                const uint16_t w = vr[((ty + iv) & 511) * 1024 + ((tx + (iu >> 1)) & 1023)];
+                col = vr[cy * 1024 + ((cx + ((w >> ((iu & 1) * 8)) & 0xFF)) & 1023)];
+            } else {
+                col = vr[((ty + iv) & 511) * 1024 + ((tx + iu) & 1023)];
+            }
+            if (col == 0) continue;
+            const int r5 = col & 31, g5 = (col >> 5) & 31, b5 = (col >> 10) & 31;
+            const int r = std::min(255, (int)(((r5 << 3) | (r5 >> 2)) * mr / 128.f));
+            const int g = std::min(255, (int)(((g5 << 3) | (g5 >> 2)) * mg / 128.f));
+            const int bl = std::min(255, (int)(((b5 << 3) | (b5 >> 2)) * mb / 128.f));
+            out[(size_t)(py - oy) * cw + (px - ox)] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+        }
+}
+static void dcvk_pv_card_scan(int drawFrom, int dispW, int dispH) {
+    if (!g_dcvk_pv_card) { s_pvc_armed = 0; return; }
+    if (!s_vmap || dispW <= 0 || dispH <= 0) return;
+    const float W = (float)dispW, H = (float)dispH;
+    if (!s_pvc_armed) {                                  /* новое окно - прежняя карточка не годится */
+        s_pvc_armed = 1;
+        std::lock_guard<std::mutex> lk(s_pvc_mx);
+        const int g = s_pvc.gen + 1;
+        s_pvc = {}; s_pvc.gen = g; s_pvc_px.clear(); s_pvc_hash = 0;
+    }
+    /* плашка сообщения: квад без текстуры от края до края в нижней половине, не во весь кадр; картинка предмета: самый большой
+     * 8-битный текстурный квад целиком в кадре, центр левее трёх четвертей ширины (портрет справа - мимо) */
+    int bar = 0, pic = 0;
+    float by0 = 0.f, by1 = 0.f, pa = 0.f, pr[4] = { 0.f, 0.f, 0.f, 0.f };
+    std::vector<const float*> gl;
+    for (size_t di = (size_t)drawFrom; di < s_draws.size(); di++) {
+        const Draw& d = s_draws[di];
+        if (d.room || d.wire || d.mesh >= 0) continue;
+        for (int t = 0; t + 3 <= d.count; t += 3) {
+            const float* v = s_vmap + (size_t)(d.first + t) * VERT_FLOATS;
+            float x0 = v[0], x1 = v[0], y0 = v[1], y1 = v[1];
+            for (int k = 1; k < 3; k++) {
+                const float* q = v + k * VERT_FLOATS;
+                x0 = std::min(x0, q[0]); x1 = std::max(x1, q[0]); y0 = std::min(y0, q[1]); y1 = std::max(y1, q[1]);
+            }
+            const int fl = (int)(v[11] + 0.5f), tp = (int)(v[8] + 0.5f);
+            if (!(fl & 1)) {
+                if (x0 <= 0.05f * W && x1 >= 0.95f * W && y0 >= 0.5f * H && y1 <= H + 1.f && y1 - y0 > 0.02f * H && y1 - y0 < 0.4f * H) {
+                    bar = 1; by0 = y0; by1 = y1;
+                }
+                continue;
+            }
+            /* ⭐ 12.12.2026 (игрок, арабская версия: «не появляется под окошком предмета подписи... на своем языке»): буквы
+             * сообщения - любой мелкий 4-битный квад, не только страница шрифта игры (768,0). Арабский перевод рисует строку
+             * своими буквами со страниц (896,256) и (960,256) (дамп экрана предметов: плашка 0,370-320,436, буквы 3..14 x
+             * 8..26 точек на 375..405), японская игра - своими. В полосу плашки берутся только квады с серединой в ней. */
+            if (((tp >> 7) & 3) == 0 && (x1 - x0) <= 0.25f * W && (y1 - y0) <= 0.1f * H) {
+                if (x0 >= 0.f && x1 <= W + 1.f) gl.push_back(v);
+                continue;
+            }
+            if (((tp >> 7) & 3) == 1 && x0 >= 0.f && y0 >= 0.f && x1 <= W + 1.f && y1 <= H + 1.f && (x0 + x1) * 0.5f < 0.75f * W) {
+                const float ar = (x1 - x0) * (y1 - y0);
+                if (ar > 0.02f * W * H && ar > pa) { pa = ar; pr[0] = x0; pr[1] = y0; pr[2] = x1; pr[3] = y1; pic = 1; }
+            }
+        }
+    }
+    if (!pic && !bar) return;                            /* не экран предметов (чёрный кадр подгрузки) - прежняя карточка */
+    /* буквы в полосе плашки: холст по их рамке */
+    int ox = 0, oy = 0, cw = 0, ch = 0;
+    std::vector<const float*> msg;
+    if (bar) {
+        float gx0 = 1e9f, gx1 = -1e9f, gy0 = 1e9f, gy1 = -1e9f;
+        for (const float* v : gl) {
+            float x0 = v[0], x1 = v[0], y0 = v[1], y1 = v[1];
+            for (int k = 1; k < 3; k++) {
+                const float* q = v + k * VERT_FLOATS;
+                x0 = std::min(x0, q[0]); x1 = std::max(x1, q[0]); y0 = std::min(y0, q[1]); y1 = std::max(y1, q[1]);
+            }
+            const float cy = (y0 + y1) * 0.5f;
+            if (cy < by0 || cy > by1) continue;
+            msg.push_back(v);
+            gx0 = std::min(gx0, x0); gx1 = std::max(gx1, x1); gy0 = std::min(gy0, y0); gy1 = std::max(gy1, y1);
+        }
+        if (!msg.empty()) {
+            ox = (int)floorf(gx0); oy = (int)floorf(gy0);
+            cw = std::min(320, (int)ceilf(gx1) - ox); ch = std::min(96, (int)ceilf(gy1) - oy);
+        }
+    }
+    std::vector<uint32_t> px;
+    DcPvCard c = {};
+    c.dw = W; c.dh = H;
+    if (pic) { c.pic = 1; c.px0 = pr[0]; c.py0 = pr[1]; c.px1 = pr[2]; c.py1 = pr[3]; }
+    if (cw > 0 && ch > 0) {
+        const unsigned short* vr = sw_vram_base();
+        if (vr) {
+            px.assign((size_t)cw * ch, 0u);
+            for (const float* v : msg) pvc_tri(v, vr, px.data(), cw, ch, ox, oy);
+            /* строки: по верху квадов букв (±2 точки), границы видимых точек */
+            std::vector<std::pair<int, int>> rws;
+            for (const float* v : msg) {
+                int y0 = (int)floorf(std::min(v[1], std::min(v[1 + VERT_FLOATS], v[1 + 2 * VERT_FLOATS]))) - oy;
+                int y1 = (int)ceilf(std::max(v[1], std::max(v[1 + VERT_FLOATS], v[1 + 2 * VERT_FLOATS]))) - oy;
+                bool found = false;
+                for (auto& rw : rws) if (std::abs(rw.first - y0) <= 2) { rw.first = std::min(rw.first, y0); rw.second = std::max(rw.second, y1); found = true; break; }
+                if (!found) rws.push_back({ y0, y1 });
+            }
+            std::sort(rws.begin(), rws.end());
+            for (const auto& rw : rws) {
+                if (c.rows >= 4) break;
+                const int ry0 = std::max(0, rw.first), ry1 = std::min(ch, rw.second);
+                int rx0 = cw, rx1 = -1;
+                for (int y = ry0; y < ry1; y++)
+                    for (int x = 0; x < cw; x++)
+                        if (px[(size_t)y * cw + x]) { rx0 = std::min(rx0, x); rx1 = std::max(rx1, x); }
+                if (rx1 < rx0) continue;                 /* пустая строка */
+                c.row[c.rows][0] = ry0; c.row[c.rows][1] = ry1; c.row[c.rows][2] = rx0; c.row[c.rows][3] = rx1 + 1;
+                c.rows++;
+            }
+            c.w = cw; c.h = ch;
+        }
+    }
+    /* меняется только при новом содержимом */
+    uint64_t hv = 1469598103934665603ull;
+    const uint32_t* hw = (const uint32_t*)&c;
+    for (size_t i = 0; i < sizeof(DcPvCard) / 4; i++) hv = (hv ^ hw[i]) * 1099511628211ull;
+    for (uint32_t p : px) hv = (hv ^ p) * 1099511628211ull;
+    std::lock_guard<std::mutex> lk(s_pvc_mx);
+    if (hv == s_pvc_hash) return;
+    s_pvc_hash = hv;
+    c.gen = s_pvc.gen + 1;
+    s_pvc = c;
+    s_pvc_px.swap(px);
+    static int said = 0;
+    if (said < 20) { said++;
+        rlog("[VKR] pickup card: frame %dx%d, item picture %s (%.0f,%.0f)-(%.0f,%.0f), message %d row(s) %dx%d from the font quads, "
+             "its grey bar %s\n", dispW, dispH, c.pic ? "at" : "not found", c.px0, c.py0, c.px1, c.py1, c.rows, c.w, c.h,
+             bar ? "left out" : "not found"); }
+}
+/* показ (main.cpp): новая сборка карточки - в c и px (до cap точек); 1 - была новая */
+extern "C" int dcvk_pv_card_take(int have, DcPvCard* c, uint32_t* px, int cap) {
+    std::lock_guard<std::mutex> lk(s_pvc_mx);
+    if (s_pvc.gen == have) return 0;
+    *c = s_pvc;
+    const size_t n = std::min((size_t)cap, s_pvc_px.size());
+    if (n) memcpy(px, s_pvc_px.data(), n * 4);
+    if ((size_t)c->w * c->h > n) c->rows = 0;           /* не влез - без букв */
+    return 1;
 }
 /* 22.09: сколько вершин НАШЕЙ комнаты в накопленном потоке (для правила «кадр без комнаты» в main.cpp) */
 extern "C" int dcvk_stream_room_verts(void) {
@@ -12369,16 +19768,51 @@ extern "C" int dcvk_dump_last(const char* path) {
 /* Copy the last rendered frame, decimated, into a caller buffer (the flight
  * recorder keeps a ring of these in RAM so a mark can dump the seconds BEFORE
  * it). Returns 0 if nothing has been rendered yet or the buffer is too small. */
+/* 17.11.2026 (dev, DC_RING_GPU): последний кадр ушёл в общую текстуру с копией для кольца тех же f / обрезки - она в dst */
+static int rg_take(unsigned int* dst, int cap, int crop) {
+    if (s_rgF <= 0 || !s_rgMap || cap != s_rgCap || !dst) return 0;
+    if ((crop != 0) != (s_rgCrop[2] > 0)) return 0;
+    if (vk_pending() || s_pendKind) async_guard("ring copy");   /* кадр в полёте - сначала его забор */
+    if (!s_lastShared || s_rgW <= 0 || s_rgH <= 0 || s_rgW * s_rgH > cap) return 0;
+    memcpy(dst, s_rgMap, (size_t)s_rgW * (size_t)s_rgH * 4u);
+    return 1;
+}
 extern "C" int dcvk_copy_last_small(unsigned int* dst, int cap, int f, int* ow, int* oh) {
+    if (f == s_rgF && s_rgCrop[2] <= 0 && rg_take(dst, cap, 0)) {   /* 17.11.2026 (dev, DC_RING_GPU) */
+        if (ow) *ow = s_rgW; if (oh) *oh = s_rgH;
+        return 1;
+    }
     dx_full_readback();       /* 09.10 */
     if (!s_rbMap || !s_outW || !s_outH || !dst) return 0;
     if (f < 1) f = 1;
     int w = s_outW / f, h = s_outH / f;
+    /* 12.11.2026: кадр не влез в буфер кольца (вывод крупнее, чем ждали) - прореживание сильнее, а не пустое кольцо */
+    while (w * h > cap && f < 16) { f++; w = s_outW / f; h = s_outH / f; }
     if (w < 1 || h < 1 || w * h > cap) return 0;
     const unsigned int* src = (const unsigned int*)s_rbMap;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++)
             dst[(size_t)y * w + x] = src[(size_t)(y * f) * s_outW + (size_t)x * f];
+    if (ow) *ow = w; if (oh) *oh = h;
+    return 1;
+}
+/* 05.11.2026: the same, a FULL-SIZE crop x0, y0, w, h of the output (the flight recorder with DC_RING_CROP: a weapon's or a
+ * door frame's small polygons are lost at the decimated sizes). Clipped to the frame; 0 if it does not fit the buffer. */
+extern "C" int dcvk_copy_last_crop(unsigned int* dst, int cap, int x0, int y0, int w, int h, int* ow, int* oh) {
+    if (x0 == s_rgCrop[0] && y0 == s_rgCrop[1] && w == s_rgCrop[2] && h == s_rgCrop[3] && rg_take(dst, cap, 1)) {   /* 17.11.2026 */
+        if (ow) *ow = s_rgW; if (oh) *oh = s_rgH;
+        return 1;
+    }
+    dx_full_readback();
+    if (!s_rbMap || !s_outW || !s_outH || !dst) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x0 + w > s_outW) w = s_outW - x0;
+    if (y0 + h > s_outH) h = s_outH - y0;
+    if (w < 1 || h < 1 || w * h > cap) return 0;
+    const unsigned int* src = (const unsigned int*)s_rbMap;
+    for (int y = 0; y < h; y++)
+        memcpy(dst + (size_t)y * w, src + (size_t)(y0 + y) * s_outW + x0, (size_t)w * 4);
     if (ow) *ow = w; if (oh) *oh = h;
     return 1;
 }

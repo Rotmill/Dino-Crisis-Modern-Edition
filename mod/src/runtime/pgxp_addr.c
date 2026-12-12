@@ -209,7 +209,7 @@ void pgxp_addr_rtps_push(float fx, float fy, float w, uint32_t packed, int valid
     PxCell* n = &s_fifo[2];
     n->x = fx; n->y = fy; n->z = w;
     n->raw = packed;
-    n->bits = valid ? (PX_XY | PX_ZOK) : 0u;
+    n->bits = valid ? (PX_XY | PX_ZOK | (valid == 2 ? PX_GCBEHIND : 0u)) : 0u;   /* 11.12: 2 - behind the game camera */
     n->origin = (g_pgxp_rtp_vi >= 0 && g_pgxp_rtp_vi < 3) ? s_vxy_from[g_pgxp_rtp_vi] : 0u;
 }
 
@@ -251,6 +251,16 @@ void px_gte_to_mem(uint32_t addr, int reg, uint32_t v) {
     const int k = sxy_slot(reg);
     if (k < 0) return;
     PxCell* s = &s_fifo[k];
+    {   /* 11.12.2026 DC_PGXP_POOL_STAT=1: SXY going into the character pool - how many leave without a precise point and why */
+        static int st = -1; static long n = 0, n_raw = 0, n_nobits = 0, said = 0;
+        if (st < 0) st = env_one("DC_PGXP_POOL_STAT");
+        if (st && in_actor_pool(addr)) {
+            n++;
+            if (s->raw != v) { n_raw++; if (said < 40) { said++; fprintf(stderr, "poolstat: swc2 SXY%d -> %08X word %08X, the slot holds %08X (bits %02X)%c", k, addr, v, s->raw, s->bits, 10); } }
+            else if ((s->bits & PX_XY) != PX_XY) { n_nobits++; if (said < 40) { said++; fprintf(stderr, "poolstat: swc2 SXY%d -> %08X word %08X, the slot has no point (bits %02X)%c", k, addr, v, s->bits, 10); } }
+            if (n % 100000 == 0) fprintf(stderr, "poolstat: %ld SXY stores into the pool, word differs from the slot %ld, slot without a point %ld%c", n, n_raw, n_nobits, 10);
+        }
+    }
     if (s->raw != v) s->bits = 0;
     put_word(addr, s);
     extern int  pt_poolgeom_is_pool(uint32_t addr);
@@ -358,14 +368,41 @@ int pgxp_addr_nclip(uint32_t s0, uint32_t s1, uint32_t s2, int32_t* out) {
  * drops body polygons under a pixel and the room shows through; world geometry is not touched. */
 int pgxp_addr_actor_area(uint32_t s0, uint32_t s1, uint32_t s2, double* area) {
     if (!g_pgxp_addr_on || !area || !fifo_matches(s0, s1, s2, NULL)) return 0;
+    if ((s_fifo[0].bits | s_fifo[1].bits | s_fifo[2].bits) & PX_GCBEHIND) return 0;   /* 11.12: mirrored sign - the game's own */
     for (int k = 0; k < 3; k++)
         if (!(s_fifo[k].bits & PX_ACTOR)) return 0;
     *area = fifo_cross();
     return 1;
 }
 
+/* 05.11.2026 (slot 34, Regina's hand and weapon): the exact area of the FIFO triangle for vertices with known x/y from
+ * any source (declared in pgxp_addr.h long ago, defined only now; NCLIP of the game's lit builder, gte.cpp). */
+int pgxp_addr_area(uint32_t s0, uint32_t s1, uint32_t s2, double* area) {
+    if (!g_pgxp_addr_on || !area || !fifo_matches(s0, s1, s2, NULL)) return 0;
+    if ((s_fifo[0].bits | s_fifo[1].bits | s_fifo[2].bits) & PX_GCBEHIND) return 0;   /* 11.12: mirrored sign - the game's own */
+    *area = fifo_cross();
+    return 1;
+}
+
 int pgxp_addr_sxy_actor(void) {
     return ((s_fifo[0].bits | s_fifo[1].bits | s_fifo[2].bits) & PX_ACTOR) != 0;
+}
+
+/* 11.12.2026 (gte.cpp, DC_NCLIP_FLICK_DBG): why the FIFO triangle has no exact area - per slot k, 4 bits from bit 4k:
+ * 1 no precise x, 2 no precise y, 4 the slot's word differs from the SXY register, 8 the character pool mark; bit 12+k -
+ * the slot's point is behind the camera (depth <= 0). */
+int pgxp_addr_fifo_why(uint32_t s0, uint32_t s1, uint32_t s2) {
+    if (!g_pgxp_addr_on) return -1;
+    const uint32_t want[3] = { s0, s1, s2 };
+    int m = 0;
+    for (int k = 0; k < 3; k++) {
+        if (!(s_fifo[k].bits & PX_XOK)) m |= 1 << (4 * k);
+        if (!(s_fifo[k].bits & PX_YOK)) m |= 2 << (4 * k);
+        if (s_fifo[k].raw != want[k]) m |= 4 << (4 * k);
+        if (s_fifo[k].bits & PX_ACTOR) m |= 8 << (4 * k);
+        if ((s_fifo[k].bits & PX_ZOK) && s_fifo[k].z <= 0.f) m |= 1 << (12 + k);   /* the point is behind the camera */
+    }
+    return m;
 }
 
 /* 15.09.2026: where the triangle's vertices were loaded from (NCLIP, gte.cpp): VXY0 of a polygon record (or of

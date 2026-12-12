@@ -1,0 +1,51 @@
+DC ME texture packs module - DC ME Studio S112, 08.12.2026
+
+Compile these 18 (the rest are the headers they include):
+  disc.cpp dat.cpp mesh.cpp room.cpp sound.cpp content.cpp library.cpp i18n.cpp wic.cpp
+  packs.cpp hd_import.cpp png.cpp convert_out.cpp convert_tex.cpp iface_map_tex.cpp texpacks.cpp dcme_texpacks.cpp workers.cpp
+
+ lines  SHA-256   file
+   569  7D3EA700  src/content.cpp   (compile)
+   104  33F9E4BC  src/content.h
+   170  AD226C70  src/convert_out.cpp   (compile)
+    29  61CB28F6  src/convert_out.h
+    27  5B6FB52A  src/convert_report.h
+   336  72D07F2D  src/convert_tex.cpp   (compile)
+    31  36BFEF85  src/convert_tex.h
+   261  9D445907  src/core.h
+   305  DE37CCBC  src/dat.cpp   (compile)
+    44  A46FED15  src/dcme_texpacks.cpp   (compile)
+    46  2AA3F283  src/dcme_texpacks.h
+   314  E2C70CF3  src/disc.cpp   (compile)
+    28  2EA7DB9A  src/export_log.h
+  2329  43D0A44E  src/hd_import.cpp   (compile)
+    85  511D53FA  src/hd_import.h
+    20  0052ABC3  src/i18n.cpp   (compile)
+     9  CE9CA258  src/i18n.h
+   121  C5AFC551  src/iface_map.h
+   158  5CA730C7  src/iface_map_tex.cpp   (compile)
+    18  8632FDA4  src/json_inc.h
+   655  290AB87A  src/library.cpp   (compile)
+   194  787847CB  src/library.h
+   397  F5CFA8A1  src/mesh.cpp   (compile)
+   456  198175A5  src/packs.cpp   (compile)
+    71  4B4347A9  src/packs.h
+    37  E27E1C80  src/png.cpp   (compile)
+   317  A0E8DB4C  src/room.cpp   (compile)
+    24  D8CA14B1  src/script.h
+   194  DFB21FA5  src/sound.cpp   (compile)
+   249  DE3427A0  src/texpacks.cpp   (compile)
+    36  45994462  src/texpacks.h
+    59  6B204B05  src/wic.cpp   (compile)
+    12  A94DB08D  src/wic.h
+   191  C9D4DF16  src/workers.cpp   (compile)
+   113  D55FA177  src/workers.h
+ 20842  4C121A62  deps/json/json.hpp
+  7890  4C5B65C5  deps/stb/stb_image.h
+  1724  E4340B3E  deps/stb/stb_image_write.h
+    48  7A9555C8  deps/xxhash/LICENSE
+     3  A1ED56EA  deps/xxhash/NOTE.txt
+  4766  56586C4D  deps/xxhash/xxhash.h
+
+Our code: 35 files, 8009 lines (the studio's src: 134742 lines). Deps: 35222 lines (json 20842, stb_image 7890,
+stb_image_write 1724, xxhash 4766) - header only.

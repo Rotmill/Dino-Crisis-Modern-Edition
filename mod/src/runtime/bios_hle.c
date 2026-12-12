@@ -35,6 +35,7 @@ extern void     psx_exception_longjmp(void);   /* traps.c: выход из об�
 extern void     dirty_ram_mark_executable_range(uint32_t phys, uint32_t len);
 extern int      psx_get_in_exception(void);
 extern void     debug_server_poll(void);
+extern int      dc_snd_tick_skip(void);        /* main.cpp, 04.11.2026: скорость инвентаря - тик звука в настоящем времени */
 
 /* --------------------------------------------------------------------------
  * Включение
@@ -497,7 +498,9 @@ static int hle_sys_counters(CPUState* cpu) {
     int stop = 0;
     for (int i = 0; i < 4; i++) {
         if (!(act & RCNT_EVENTS[i].bit)) continue;
-        hle_DeliverEvent(cpu, RCNT_EVENTS[i].cls, EVS_CNT);
+        /* 04.11.2026: таймер 2 - тик звукового драйвера игры (func_8005E458); на ускоренном инвентаре доставляется только
+         * доля тиков (main.cpp dc_snd_tick_skip), музыка идёт в настоящем времени. Флаг и подтверждение - как всегда. */
+        if (i != 2 || !dc_snd_tick_skip()) hle_DeliverEvent(cpu, RCNT_EVENTS[i].cls, EVS_CNT);
         if (rw(RCNT_CLEAR_FLAG(i))) {
             ww(0x1F801070u, ~RCNT_EVENTS[i].bit);   /* запись в I_STAT — это И */
             stop = 1;
@@ -834,6 +837,7 @@ extern int memcard_write_sector(int card, int sector, const uint8_t* buf);
 extern int memcard_is_present(int card);
 extern void memcard_flush(int card);
 extern int memcard_flush_checked(int card);   /* memcard.c: 0 = в файле, -1 = файл не записан */
+extern void memcard_file_write_stats(unsigned* n, double* ms);   /* memcard.c: 15.11.2026 - записей образа на диск и их время */
 
 #define CARD_EVENT_CLASS 0xF4000001u      /* SwCARD — файловая система BIOS */
 #define CARD_EVENT_HW    0xF0000011u      /* HwCARD — драйвер SIO (железо)   */
@@ -1199,7 +1203,14 @@ static uint32_t hle_nextfile(CPUState* cpu, uint32_t entry) {
 }
 
 #define CARD_FD_N 8
-static struct { int used, card, first, pos, size; char name[24]; } s_cfd[CARD_FD_N];
+static struct { int used, card, first, pos, size; char name[24]; unsigned w0; double ms0; } s_cfd[CARD_FD_N];
+
+/* 15.11.2026 (проверка кода, находка P2 - СНЯТА замером). Находка была: «образ карты пишется на диск после каждого куска
+ * сейва, до 5 раз на сохранение». Замер на копии карты (WORK_2026-11-15_REVIEW\tests\t2_probe.py, копия слота 39): игра
+ * пишет сейв ОДНИМ куском 2432 байта и закрывает файл - образ и так идёт на диск один раз (1.1 мс на NVMe). Запись
+ * «только когда файл дописан до конца» ничего бы не дала, а сообщение игре об ошибке записи (18.10: «Save failed»)
+ * потеряла бы: до конца файла (8192) игра не дописывает. Поведение оставлено прежним; от пробы осталась строка журнала
+ * при закрытии файла - сколько раз писался образ карты и за сколько (w0, ms0 - счёт на открытии). */
 
 /* «bu00:ИМЯ» → слот 0, «bu10:ИМЯ» → слот 1. Возвращает 1, если путь наш. */
 static int card_path(const char* path, int* card, const char** name) {
@@ -1240,6 +1251,7 @@ static int hle_file_open(CPUState* cpu, uint32_t name_addr, uint32_t mode) {
         if (size <= 0) size = CARD_BLK_BYTES;
         s_cfd[i].used = 1; s_cfd[i].card = card; s_cfd[i].first = first;
         s_cfd[i].pos = 0;  s_cfd[i].size = size;
+        memcard_file_write_stats(&s_cfd[i].w0, &s_cfd[i].ms0);   /* 15.11.2026: счёт записей карты за этот файл */
         snprintf(s_cfd[i].name, sizeof s_cfd[i].name, "%s", name);
         if (card_log_on())
             fprintf(stderr, "card: open '%s' mode %08X -> fd=%d (block %d, %d bytes)\n",
@@ -1311,6 +1323,13 @@ static int hle_file_seek(int fd, int off, int whence) {
 static int hle_file_close_cpu(CPUState* cpu, int fd) {
     if (!fd_ok(fd)) return -1;
     memcard_flush(s_cfd[fd - 1].card);
+    {   /* 15.11.2026: сколько раз образ карты писался на диск за этот файл и сколько это заняло */
+        unsigned w1 = 0; double ms1 = 0.0;
+        memcard_file_write_stats(&w1, &ms1);
+        if (w1 != s_cfd[fd - 1].w0 && card_log_on())
+            fprintf(stderr, "card: '%s' - the card file was written %u time(s), %.1f ms in all\n", s_cfd[fd - 1].name,
+                    w1 - s_cfd[fd - 1].w0, ms1 - s_cfd[fd - 1].ms0);
+    }
     /* После записи директория могла измениться (новый файл) — кэш ядра, из
      * которого игра строит список сохранений, обновляем сразу. */
     card_cache_dir(cpu, s_cfd[fd - 1].card);
@@ -1705,6 +1724,21 @@ static void write_trampoline(uint32_t at, uint32_t target, int reg) {
     ww(at + 12, 0x00000000u);
 }
 
+/* ⭐ 15.11.2026 (проверка кода, находка E3; игрок: «Е3 делай») - МЕТКА ВЕРСИИ ДИСКА ДЛЯ КВИКСЕЙВОВ: программа игры, как она
+ * лежит на диске (PS-X EXE до модов) - хеш FNV-1a 64 полей заголовка 0x10..0x3B и тела, размер и адрес тела. У каждой
+ * версии диска программа своя, у одной версии - одна и та же в деве и в релизе, с модами и без. savestate.c пишет её
+ * хвостовым куском 'DCVR' и не грузит сейв с чужой меткой. Все нули - программа этим путём не загружалась (метки нет). */
+static uint32_t s_game_id[4];
+void hle_game_id(uint32_t out[4]) { memcpy(out, s_game_id, sizeof s_game_id); }
+static void hle_game_id_set(const uint8_t* hdr, const uint8_t* body, uint32_t size, uint32_t t_addr) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0x10; i < 0x3C; i++) { h ^= hdr[i]; h *= 1099511628211ULL; }
+    for (uint32_t i = 0; i < size; i++) { h ^= body[i]; h *= 1099511628211ULL; }
+    s_game_id[0] = (uint32_t)h; s_game_id[1] = (uint32_t)(h >> 32); s_game_id[2] = size; s_game_id[3] = t_addr;
+    fprintf(stderr, "hle: the game's program - %u bytes at 0x%08X, mark %08X%08X (quicksaves carry it)\n",
+            (unsigned)size, (unsigned)t_addr, (unsigned)s_game_id[1], (unsigned)s_game_id[0]);
+}
+
 uint32_t hle_bios_boot(CPUState* cpu, const char* exe_path, uint32_t stack_base) {
     s_cpu = cpu;
     /* 23.10.2026: the log names the file, not the folder - no player's path in it */
@@ -1738,6 +1772,7 @@ uint32_t hle_bios_boot(CPUState* cpu, const char* exe_path, uint32_t stack_base)
     if (!body) { fclose(f); return 0; }
     size_t got = fread(body, 1, t_size, f);
     fclose(f);
+    if (got == t_size) hle_game_id_set(hdr, body, t_size, t_addr);   /* 15.11.2026 (E3): до модов - программа как на диске */
     { extern int dc_mods_exe_patch(uint32_t t_addr, uint8_t *body, uint32_t size);   /* 05.10: таблицы и тексты из mods */
       if (got == t_size) dc_mods_exe_patch(t_addr, body, (uint32_t)got); }
     for (uint32_t i = 0; i < got; i++) cpu->write_byte(t_addr + i, body[i]);

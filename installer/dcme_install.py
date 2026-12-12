@@ -1154,6 +1154,24 @@ def step_apply_mod(tools, fw):
     copy_file(os.path.join(MOD_DIR, 'deps', 'stb', 'stb_truetype.h'), stb)
     os.utime(stb, None)
 
+    # 07.12.2026 (1.08): the HD texture pack import of the mod's studio, built into the game (dc_mods.c runs it at the
+    # start; runtime.cmake names its sources): src\ and deps\ side by side, as runtime\texpacks of the framework tree
+    tp_dst = os.path.join(fw, 'runtime', 'texpacks')
+    nt = 0
+    for sub in ('src', 'deps'):
+        base = os.path.join(MOD_DIR, 'texpacks', sub)
+        if not os.path.isdir(base):
+            raise InstallError(L('The mod package is incomplete: no folder %s' % base,
+                                 'Пакет мода неполный: нет папки %s' % base))
+        for root, dirs, names in os.walk(base):
+            dirs.sort(key=str.casefold)
+            out = os.path.normpath(os.path.join(tp_dst, sub, os.path.relpath(root, base)))
+            os.makedirs(out, exist_ok=True)
+            for name in sorted(names, key=str.casefold):
+                copy_file(os.path.join(root, name), os.path.join(out, name))
+                nt += 1
+    write_log(L('texture pack import copied', 'импорт паков текстур скопирован') + ' (%d)' % nt, 'ok')
+
     # 08.10.2026: another game version - the runtime addresses by its map and its edits (the same positional format,
     # only our bytes; the sha256 of each file is checked against the USA v1.1 tree made above)
     v = S.version
@@ -1248,10 +1266,13 @@ def step_extract_exe(tools, proj):
     # recompiler and the game (data\SLUS_009.22) need the program itself: unpacked by the tool of the package build and
     # checked by sha256.
     if v and v.get('exe_unpack'):
-        if v['exe_unpack'].lower() != 'lzss':
+        # 15.11.2026: stub_run - the Brazilian Portuguese translation (its unpacker runs in an interpreter, ~20 s)
+        # 02.12.2026: gather_widen - the Polish translation (its stub gathers and widens the text, the program stays)
+        if v['exe_unpack'].lower() not in ('lzss', 'stub_run', 'gather_widen'):
             raise InstallError('exe_unpack: ' + v['exe_unpack'])
         unp = out + '.unpacked'
-        run_tool(tools['python'], [os.path.join(MOD_DIR, 'tools', 'dc_extract', 'unpack_exe.py'), out, unp])
+        run_tool(tools['python'], [os.path.join(MOD_DIR, 'tools', 'dc_extract', 'unpack_exe.py'), out, unp,
+                                   v['exe_unpack'].lower()])
         if not os.path.isfile(unp) or sha256(unp) != v.get('exe_unpacked_sha256', '').lower():
             raise InstallError(L('The game executable did not unpack as expected.',
                                  'Исполняемый файл игры распаковался не так, как ожидалось.'))
@@ -1283,7 +1304,26 @@ def step_recompile(tools, fw, proj):
     if not os.path.exists(exe):
         raise InstallError(L('Recompiler did not build: no ' + exe, 'Рекомпилятор не собрался: нет ' + exe))
 
-    run_tool(exe, ['--config', 'game.toml'], workdir=proj, quiet=True)
+    # 02.12.2026 (the Polish translation): the recompiler reads only the program's code (recomp_range of the version,
+    # mod\tools\dc_extract\exe_view.py, as tools\make_version.py of the package) - the translation's data after the
+    # game's code, read as code, cut the game's functions. game.toml and the game (data\SLUS_009.22) keep the whole exe.
+    v = S.version
+    rng = v.get('recomp_range') if v else None
+    game_exe = os.path.join(proj, 'SLUS_009.22')
+    whole_exe = game_exe + '.whole'
+    if rng:
+        m = re.match(r'^(0x[0-9A-Fa-f]{8})\s+(0x[0-9A-Fa-f]{8})$', rng)
+        if not m:
+            raise InstallError('recomp_range: ' + rng)
+        copy_file(game_exe, whole_exe)
+        run_tool(tools['python'], [os.path.join(MOD_DIR, 'tools', 'dc_extract', 'exe_view.py'), whole_exe, game_exe,
+                                   m.group(1), m.group(2)])
+    try:
+        run_tool(exe, ['--config', 'game.toml'], workdir=proj, quiet=True)
+    finally:
+        if rng and os.path.isfile(whole_exe):
+            copy_file(whole_exe, game_exe)
+            remove_file(whole_exe)
     full = os.path.join(proj, 'generated', 'SLUS_009.22_full.c')
     if not os.path.exists(full):
         raise InstallError(L('Recompiler produced no generated\\SLUS_009.22_full.c',
@@ -1344,8 +1384,12 @@ def step_rooms(tools, proj):
         _rmtree(_long(rooms), True)
     # --library-only: without it the exporter puts two more copies of every room next to the library (ST*.obj to look
     # at in an editor and ST*.dcroom under the ST name); the game reads only library/room_*.dcroom and two lists
-    run_tool(tools['python'], [os.path.join(MOD_DIR, 'tools', 'dc_extract', 'export_rooms.py'), '--library-only',
-                               O.disc_path, rooms], quiet=True)
+    # 15.11.2026: a disc whose ISO directory does not list the rooms (the Brazilian Portuguese translation) - by the
+    # version's file list
+    v = S.version
+    files = ['--files=' + os.path.join(v['dir'], v['disc_files'])] if v and v.get('disc_files') else []
+    run_tool(tools['python'], [os.path.join(MOD_DIR, 'tools', 'dc_extract', 'export_rooms.py'), '--library-only'] + files +
+             [O.disc_path, rooms], quiet=True)
     lib = os.path.join(rooms, 'library')
     try:
         n = sum(1 for x in os.listdir(lib) if fnmatch.fnmatch(x.lower(), 'room_*.dcroom'))
@@ -1412,6 +1456,79 @@ def step_pack_data(tools, proj):
         src = os.path.join(MOD_DIR, doc)
         if os.path.isfile(src):
             copy_file(src, os.path.join(stage, doc))
+    # 15.11.2026 (v1.08): the room bakes of the mod (mod\roombake\display\STxxx.json - our decisions about the rooms: what
+    # to show, hide or pull out, by the address of a group and the hash of its vertices; no data of the game) - into the
+    # pack under roombake/display. The game reads them from the program (runtime/src/pt_renderer.c bk_read; dc_env.cfg:
+    # DC_ROOM_BAKE_DIR = roombake\display). The folder of an earlier run goes first: a bake dropped from the package must
+    # not stay in the pack.
+    bakes = os.path.join(MOD_DIR, 'roombake', 'display')
+    bakes_dst = os.path.join(stage, 'roombake')
+    if os.path.exists(bakes_dst):
+        _rmtree(_long(bakes_dst), True)
+    nb = count_files(bakes, 'ST*.json') if os.path.isdir(bakes) else 0
+    if nb < 100:
+        raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет:') + ' roombake\\display (%d)' % nb)
+    os.makedirs(os.path.join(bakes_dst, 'display'), exist_ok=True)
+    copy_glob(bakes, os.path.join(bakes_dst, 'display'), 'ST*.json')
+    write_log(L('room bakes:', 'запекания комнат:') + ' %d' % nb, 'ok')
+    # 12.12.2026 (the player: "everything baked is static - only with the install, nothing at run time"): the maps of
+    # the fixtures' light (mod\roombake\light_v107 - the dev's 1.07 light, and order.txt, newest first) - into the
+    # pack under roombake/light_v107. The game reads them from the program (runtime gpu_vk_raster.cpp lm_load_file /
+    # lm_load_any, release_edits.py light_maps_inside) and writes none.
+    lms = os.path.join(MOD_DIR, 'roombake', 'light_v107')
+    nlm = count_files(lms, '*.dclm') if os.path.isdir(lms) else 0
+    if nlm < 100 or not os.path.isfile(os.path.join(lms, 'order.txt')):
+        raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет:') + ' roombake\\light_v107 (%d)' % nlm)
+    os.makedirs(os.path.join(bakes_dst, 'light_v107'), exist_ok=True)
+    copy_glob(lms, os.path.join(bakes_dst, 'light_v107'), '*.dclm')
+    copy_file(os.path.join(lms, 'order.txt'), os.path.join(bakes_dst, 'light_v107', 'order.txt'))
+    write_log(L('light maps of the fixtures:', 'карты света светильников:') + ' %d' % nlm, 'ok')
+    # 12.12.2026 evening (the player: the z-fight / chain-link decisions are the static part of the room, "bake it as
+    # the dev shows it"): mod\roombake\zfight\stxxx.txt - written by the dev - into the pack under roombake/zfight;
+    # the game reads them from the program (runtime pt_renderer.c zb_read) and writes none.
+    zbs = os.path.join(MOD_DIR, 'roombake', 'zfight')
+    nzb = count_files(zbs, 'st*.txt') if os.path.isdir(zbs) else 0
+    if nzb < 3:
+        raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет:') + ' roombake\\zfight (%d)' % nzb)
+    os.makedirs(os.path.join(bakes_dst, 'zfight'), exist_ok=True)
+    copy_glob(zbs, os.path.join(bakes_dst, 'zfight'), 'st*.txt')
+    write_log(L('z-fight decisions of the rooms:', 'решения z-fight комнат:') + ' %d' % nzb, 'ok')
+    # 15.11.2026 (v1.08): the rooms the mod's author edited in the Studio (characters in cutscenes, polygons whose black
+    # is a colour, the script, zones, UV). The package carries only "what to change" (mod\roomedits\room_edits.json:
+    # offsets and lengths of pieces of a room block, the bytes of the mod's own, hashes - no room of the game);
+    # mod\tools\room_edits.py takes the rooms from the player's own disc, makes the edited rooms of them and writes them
+    # under roomedit\ of the pack folder: rooms\STxxx.DAT (the game reads them in place of the disc's, dc_mods.c),
+    # rooms\STxxx\script.txt (the new pieces of a room's script, pt_renderer.c sk_load) and opaque.txt (the polygons
+    # whose black is a colour, po_load). A room the disc has in a form the edits do not know stays as on the disc; if
+    # the tool fails, all rooms stay as on the disc - the game works either way. The folder of an earlier run goes first.
+    red = os.path.join(stage, 'roomedit')
+    if os.path.exists(red):
+        _rmtree(_long(red), True)
+    edits = os.path.join(MOD_DIR, 'roomedits', 'room_edits.json')
+    if os.path.isfile(edits):
+        files = ['--files=' + os.path.join(v['dir'], v['disc_files'])] if v and v.get('disc_files') else []
+        run_tool(tools['python'], [os.path.join(MOD_DIR, 'tools', 'room_edits.py'), 'apply', edits, O.disc_path, red] + files,
+                 allow_failure=True)
+        if S.last_tool_exit != 0:
+            if os.path.exists(red):
+                _rmtree(_long(red), True)
+            write_log(L('The room edits of the mod were not applied: the rooms stay as on the disc.',
+                        'Правки комнат мода не применились: комнаты остаются как на диске.'), 'warn')
+        else:
+            write_log(L('rooms with the mod\'s edits:', 'комнаты с правками мода:') +
+                      ' %d' % count_files(os.path.join(red, 'rooms'), 'ST*.DAT'), 'ok')
+    # 15.11.2026 (v1.08, later): a disc whose ISO9660 directory does not list the game's files (the Brazilian Portuguese
+    # translation hides them, the game reads them by its own table of sectors) - the version's list of them goes into
+    # the program (disc_files.tsv: path, first sector, bytes). The game takes the files of the disc from it when the
+    # directory gives none (runtime/src/dc_mods.c dc_mods_init); without it nothing replaces a file of such a disc -
+    # neither the rooms with the mod's edits above nor a mod of the player. The file of an earlier run goes first.
+    dlist = os.path.join(stage, 'disc_files.tsv')
+    if os.path.isfile(dlist):
+        os.remove(_long(dlist))
+    if v and v.get('disc_files'):
+        copy_file(os.path.join(v['dir'], v['disc_files']), dlist)
+        write_log(L('the list of the disc\'s files for the game:', 'список файлов диска для игры:') +
+                  ' %d' % sum(1 for ln in read_text(dlist).splitlines() if ln.strip() and not ln.startswith('#')), 'ok')
 
     # game.toml points at the image of the user where it lies: no need to copy 400+ MB. The path with "/": in a TOML
     # string the backslash escapes. UTF-8 without a byte order mark.
@@ -1504,10 +1621,16 @@ def step_layout(game_dir, runtime_exe, sdl2_dir, proj):
     # dc_pak.c). No options in the game. What already lies in mods is left alone on a reinstall. V4 (05.10.2026): the
     # folders as in the PC version of the game - movie, sound\bgm, sound\se, sound\voice; the game still reads the old V3
     # folders (dc_mods.c) - the empty ones are removed, those with files of the player stay. V6 (06.10.2026): weapons.
+    # 07.12.2026 (1.08): HD texture packs, each an unpacked folder of pictures; at its start the game imports a new one
+    # itself (dc_mods.c, no other program). 08.12.2026: their folder is 'Third-Party Texture Packs' (the player: "rename
+    # texture packs to ... third-party texture packs"); with an old 'Texture Packs' there no new one - the game's first
+    # start moves the old one into it whole (the import built into the game).
     mods = os.path.join(game_dir, 'mods')
     for sub in ('rooms', 'doors', 'characters', 'weapons', 'items', 'screens', 'movie', 'sound\\bgm', 'sound\\se',
                 'sound\\voice', 'textures', 'collision', 'other'):
         os.makedirs(os.path.join(mods, sub), exist_ok=True)
+    if not os.path.isdir(os.path.join(mods, 'Texture Packs')):
+        os.makedirs(os.path.join(mods, 'Third-Party Texture Packs'), exist_ok=True)
     for old in ('sounds\\effects', 'sounds\\stage', 'sounds\\speech', 'sounds\\music', 'sounds', 'videos'):
         p = os.path.join(mods, old)
         if os.path.isdir(p) and not os.listdir(p):

@@ -25,9 +25,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "dc_perfrec.h"     /* 02.11.2026: имя потока роликов - отчёт записи скорости */
 
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "ole32.lib")
+
+extern "C" int dc_thread_fail(const char* what);   /* main.cpp: 15.11.2026 (E5) - поток не создан: строка журнала; DC_THREAD_GUARD=0 - игра закрывается, как было */
+extern "C" int dc_thread_test_fail(void);          /* main.cpp: дев, DC_TEST_THREAD_FAIL=1 */
 
 namespace {
 
@@ -153,6 +157,7 @@ struct Reader {
 bool g_stop = false;             // выход из игры: поток заканчивает работу (под g_mu)
 
 void worker() {
+    dcpr_thread_name(L"dc_movie");
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     mf_start();
     Reader rd;
@@ -218,7 +223,10 @@ struct WorkerStop {
 // ролик id (номер в таблице dc_mods.c) читается игрой; t — время его текущего кадра (с)
 extern "C" void dc_movie_at(int id, const wchar_t* path, double t) {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_thr.joinable()) g_thr = std::thread(worker);
+    if (!g_thr.joinable()) {
+        try { if (dc_thread_test_fail()) throw 1; g_thr = std::thread(worker); }
+        catch (...) { dc_thread_fail("the movie reader"); return; }   /* 15.11.2026 (E5): идёт ролик игры */
+    }
     if (id != g_req_id) { g_req_id = id; g_req_path = path ? path : L""; g_show.t = -1; }
     g_req_t = t;
     g_req_tick = GetTickCount64();
@@ -240,7 +248,7 @@ extern "C" const uint32_t* dc_movie_frame(int* w, int* h) {
 extern "C" int dc_movie_audio(const wchar_t* path, int16_t** pcm, uint32_t* frames, int* ch, int* rate) {
     *pcm = nullptr; *frames = 0; *ch = 0; *rate = 0;
     int ok = 0;
-    std::thread th([&] {                                     // свой поток: COM-апартамент вызывающего не трогаем
+    auto job = [&] {                                         // свой поток: COM-апартамент вызывающего не трогаем
         struct Com { Com() { CoInitializeEx(nullptr, COINIT_MULTITHREADED); } ~Com() { CoUninitialize(); } } com;
         IMFSourceReader* r = nullptr;
         if (!mf_start() || FAILED(pMFCreateSourceReaderFromURL(path, nullptr, &r))) return;
@@ -293,7 +301,8 @@ extern "C" int dc_movie_audio(const wchar_t* path, int16_t** pcm, uint32_t* fram
             for (int k = 0; k < oc; k++) out[(size_t)i * oc + k] = all[(size_t)i * c + k];
         *pcm = out; *frames = fr; *ch = oc; *rate = (int)sr;
         ok = 1;
-    });
-    th.join();
+    };
+    try { if (dc_thread_test_fail()) throw 1; std::thread th(job); th.join(); }
+    catch (...) { dc_thread_fail("the movie sound reader"); }   /* 15.11.2026 (E5): дорожки нет - звук ролика игры */
     return ok;
 }

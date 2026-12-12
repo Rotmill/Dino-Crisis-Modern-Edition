@@ -66,6 +66,30 @@ void mesh_vertex(bool light, out vec3 p, out vec3 col) {
     p = vec3(dot(d0.xyz, v) + d0.w, dot(d1.xyz, v) + d1.w, dot(d2.xyz, v) + d2.w);
 }
 
+// 10.11.2026 ночь: нормаль вершины в виде нашей камеры - свету ламп комнаты на персонажах (dc_mesh.vert v_cn, dc_raster.frag
+// rlChrLit); те же кости и перенос, что у точки в mesh_vertex; 0 - нет
+vec3 mesh_normal() {
+    const int I = gl_InstanceIndex * 9;
+    const vec4 misc = mi[I + 1], bk = mi[I + 3], rg = mi[I + 4];
+    const int base = int(mi[I + 8].x + 0.5), nb = int(bk.w + 0.5), root = int(rg.w + 0.5);
+    vec3 n = vec3(0.0);
+    if (misc.z < 0.5) {
+        for (int k = 0; k < 4; k++) {
+            const float w = in_wt[k];
+            if (w <= 0.0) continue;
+            int b = int(in_j[k]);
+            if (b >= nb) b = root;
+            n += w * mb_rot((base + b) * 10, in_n);
+        }
+    } else {
+        n = mb_rot(base * 10, in_n);
+    }
+    const vec4 d0 = mi[I + 5], d1 = mi[I + 6], d2 = mi[I + 7];
+    n = vec3(dot(d0.xyz, n), dot(d1.xyz, n), dot(d2.xyz, n));
+    const float l = length(n);
+    return l > 1e-6 ? n / l : vec3(0.0);
+}
+
 // отсечённые координаты x, y без деления на глубину (видеокарта сама режет то, что ушло за камеру): экран = o + H·x/w
 vec2 mesh_clip(vec4 pr, vec4 view, vec3 p) {
     return vec2(((pr.x - view.x) / view.z * 2.0 - 1.0) * p.z + 2.0 * pr.w * p.x / view.z,

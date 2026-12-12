@@ -1,0 +1,592 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "294BB5E9"
+  },
+  "100D5C": {
+   "sig": "7B8AF885"
+  },
+  "101248": {
+   "sig": "A39FE33F"
+  },
+  "105B60": {
+   "sig": "3AB6DE2B"
+  },
+  "108560": {
+   "sig": "852DD7FC"
+  },
+  "10B4E4": {
+   "sig": "5458A130"
+  },
+  "10DB1C": {
+   "sig": "A8FFE26C"
+  },
+  "10FC0C": {
+   "sig": "34EFF3AD"
+  },
+  "110368": {
+   "sig": "2EB9B7CE"
+  },
+  "111F7C": {
+   "sig": "04E45F99"
+  },
+  "112948": {
+   "sig": "95AEC515"
+  }
+ },
+ "made": "2026-11-13 23:03:21",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [
+  {
+   "gp": "10DB1C",
+   "i": 30,
+   "mark": "pull",
+   "move": [
+    0.0,
+    0.0,
+    -2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 4,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 5,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 7,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 8,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 9,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 10,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 11,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 6,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 126,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 127,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 130,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 131,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 132,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 133,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 129,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "101248",
+   "i": 128,
+   "mark": "pull",
+   "move": [
+    2.0,
+    0.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 3,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 2,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 1,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "110368",
+   "i": 0,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10FC0C",
+   "i": 21,
+   "mark": "twin_win",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 22,
+   "mark": "twin_win",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 23,
+   "mark": "twin_win",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 24,
+   "mark": "twin_win",
+   "t": "q"
+  },
+  {
+   "from": "twin_win",
+   "gp": "10FC0C",
+   "i": 25,
+   "mark": "twin_lose",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "t": "q"
+  },
+  {
+   "from": "twin_win",
+   "gp": "10FC0C",
+   "i": 26,
+   "mark": "twin_lose",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "t": "q"
+  },
+  {
+   "from": "twin_win",
+   "gp": "10FC0C",
+   "i": 27,
+   "mark": "twin_lose",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "t": "q"
+  },
+  {
+   "from": "twin_win",
+   "gp": "10FC0C",
+   "i": 28,
+   "mark": "twin_lose",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 0,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 2,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 3,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 4,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 5,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 6,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 7,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 8,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 9,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 11,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 12,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 14,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 15,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 16,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 17,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 18,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 19,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 20,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 21,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 22,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 23,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 24,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 25,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 26,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 27,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 28,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 31,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 32,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 33,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FC0C",
+   "i": 34,
+   "mark": "two_sided",
+   "t": "q"
+  }
+ ],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "100D5C",
+   "show": "always"
+  },
+  {
+   "gp": "101248",
+   "show": "always"
+  },
+  {
+   "gp": "105B60",
+   "show": "always"
+  },
+  {
+   "gp": "108560",
+   "show": "always"
+  },
+  {
+   "gp": "10B4E4",
+   "show": "always"
+  },
+  {
+   "gp": "10DB1C",
+   "show": "always"
+  },
+  {
+   "gp": "110368",
+   "show": "always"
+  },
+  {
+   "gp": "111F7C",
+   "show": "always"
+  },
+  {
+   "gp": "112948",
+   "show": "always"
+  }
+ ],
+ "room": "30C",
+ "scenes": [],
+ "version": 1
+}

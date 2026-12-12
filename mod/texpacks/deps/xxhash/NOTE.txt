@@ -1,0 +1,3 @@
+xxHash 0.8.0 (BSD 2-Clause, LICENSE here): xxhash.h from Unreal Engine 5.7 ThirdParty\xxhash, with its three Unreal
+lines (PGO_LINK_DISABLE_WARNINGS / PGO_LINK_ENABLE_WARNINGS and their comment) taken out - the rest is xxHash as released.
+Used by hd_import.cpp: XXH3-64, the hash DuckStation names texture replacements by.

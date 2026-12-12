@@ -1,0 +1,691 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "ED23127D"
+  },
+  "1067DC": {
+   "sig": "09F91D70"
+  },
+  "1078C4": {
+   "sig": "91E25BD8"
+  },
+  "108394": {
+   "sig": "D71916E8"
+  },
+  "1089B8": {
+   "sig": "23D29A8F"
+  },
+  "108DD4": {
+   "sig": "7185BB22"
+  },
+  "108F4C": {
+   "sig": "2B59B9C7"
+  },
+  "109CF4": {
+   "sig": "71F1518B"
+  },
+  "10AA9C": {
+   "sig": "1D0454F4"
+  },
+  "10B844": {
+   "sig": "6155EF15"
+  },
+  "10BD30": {
+   "sig": "20AFF072"
+  },
+  "10CAD8": {
+   "sig": "2F8C18E3"
+  },
+  "10D3A0": {
+   "sig": "20D50EFD"
+  },
+  "10DBCC": {
+   "sig": "BB18E199"
+  },
+  "10DE7C": {
+   "sig": "7CCF61E5"
+  },
+  "112DEC": {
+   "sig": "5FE1DDCB"
+  },
+  "11B574": {
+   "sig": "D924DDE4"
+  },
+  "11DB7C": {
+   "sig": "F4E85F25"
+  },
+  "11DCC0": {
+   "sig": "55609409"
+  },
+  "11DE04": {
+   "sig": "8E0CC015"
+  }
+ },
+ "made": "2026-11-15 13:43:49",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [
+  {
+   "gp": "10001C",
+   "i": 0,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 329,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 330,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.96,
+    0.39
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 331,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.96,
+    0.39
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 332,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.39,
+    1.96,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 333,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.39,
+    1.96,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 334,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -1.41,
+    1.41,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 335,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.39,
+    1.96,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 336,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 337,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.39,
+    1.96,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1067DC",
+   "i": 6,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -5.5
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 5.5
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1067DC",
+   "i": 7,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -5.9
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 5.9
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1067DC",
+   "i": 8,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -5.6
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 5.6
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1067DC",
+   "i": 9,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -6.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 6.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1067DC",
+   "i": 10,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    -5.8
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 5.8
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1067DC",
+   "i": 11,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    8.7,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.7
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1067DC",
+   "i": 79,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1078C4",
+   "i": 0,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    7.5,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 7.5
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1078C4",
+   "i": 1,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    7.3,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 7.3
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1078C4",
+   "i": 2,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    8.3,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.3
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "1078C4",
+   "i": 3,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    8.9,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.9
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "108394",
+   "i": 21,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.96,
+    0.39
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "108394",
+   "i": 22,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.96,
+    0.39
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "108394",
+   "i": 23,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "1089B8",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "1089B8",
+   "i": 9,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.96,
+    0.39
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "1089B8",
+   "i": 10,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.96,
+    0.39
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "1089B8",
+   "i": 11,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    1.96,
+    0.39
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "1089B8",
+   "i": 12,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    0.0,
+    1.41,
+    1.41
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D3A0",
+   "i": 4,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10D3A0",
+   "i": 20,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10DBCC",
+   "i": 0,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    7.8,
+    -0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 7.8
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10DBCC",
+   "i": 1,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    8.6,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.6
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10DBCC",
+   "i": 3,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    8.3,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.3
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10DBCC",
+   "i": 4,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    7.9,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 7.9
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10DBCC",
+   "i": 5,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    8.7,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.7
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10DBCC",
+   "i": 6,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    8.3,
+    0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 8.3
+  }
+ ],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "1067DC",
+   "show": "always"
+  },
+  {
+   "gp": "1078C4",
+   "show": "always"
+  },
+  {
+   "gp": "108394",
+   "show": "always"
+  },
+  {
+   "gp": "1089B8",
+   "show": "always"
+  },
+  {
+   "gp": "108DD4",
+   "show": "always"
+  },
+  {
+   "gp": "108F4C",
+   "show": "always"
+  },
+  {
+   "gp": "109CF4",
+   "show": "always"
+  },
+  {
+   "gp": "10AA9C",
+   "show": "always"
+  },
+  {
+   "gp": "10B844",
+   "show": "always"
+  },
+  {
+   "gp": "10BD30",
+   "show": "always"
+  },
+  {
+   "gp": "10DE7C",
+   "show": "always"
+  },
+  {
+   "gp": "112DEC",
+   "show": "always"
+  },
+  {
+   "gp": "11B574",
+   "show": "always"
+  },
+  {
+   "gp": "11DB7C",
+   "show": "always"
+  },
+  {
+   "gp": "11DE04",
+   "show": "always"
+  }
+ ],
+ "room": "609",
+ "scenes": [],
+ "version": 1
+}

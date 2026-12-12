@@ -61,10 +61,44 @@ layout(constant_id = 2) const bool DC_F_MATER  = true;   // GRAPHICS -> Material
 // держит производные текстуры живыми через весь шейдер. В кадре без вспышки программа берёт конвейеры с false
 // (gpu_vk_raster.cpp s_pipesNF): вызова нет, регистров меньше (RGA, gfx1035: 75 -> 62). Ветка там и так не идёт (flp.w = 0).
 layout(constant_id = 4) const bool DC_F_FLASH_RELIEF = true;
+// 15.11.2026 (игрок о слабых ПК: «пиксель дороже. Так сделаем, чтобы было, как в старой игре»; gpu_vk_raster.cpp s_pipesNF,
+// бит 8 опций, DC_RASTER_LEAN): СВЕТ ВСПЫШКИ И СВОЙ СВЕТ КОМНАТЫ (relight). В кадре, где нет ни вспышки, ни карты relight, эти
+// ветки и так не идут, но держат в шейдере свои входы и регистры. С false их в шейдере нет вовсе: остаётся тексель × цвет
+// вершины и то, что включено опциями. Картинка та же бит в бит. Без константы - всё, как было.
+layout(constant_id = 5) const bool DC_F_LIGHTS = true;
+// 15.11.2026 (игрок: «Тени только на динамических объектах... Вся статика, вся комната, прочее, оно с запеченным светом»;
+// gpu_vk_raster.cpp DC_SHADOW_OCC_FIRST): ТЕНЬ ЛАМПЫ - СНАЧАЛА «ЕСТЬ ЛИ ЗАСЛОНИВШИЙ». Свет комнаты запечён, лампа только
+// отнимает там, где персонаж перекрыл путь до неё; а доля света ламп (12 расчётов lampE) считалась у каждой точки комнаты.
+// С true точка сначала спрашивает карты теней ламп (вне конуса тел - сразу «нет») и долю света считает только там, где
+// тень есть. Результат тот же: без заслонившего потеря света равна нулю. false - прежний порядок.
+layout(constant_id = 6) const bool DC_F_OCC1 = true;
+// 15.11.2026 (gpu_vk_raster.cpp DC_LM_VERTEX): место в карте света даёт вершинная ступень (dc_raster.vert lmVertex, v_lmuv /
+// v_lmrc / v_lmst) - пиксель таблицу полигона не читает. false (и без константы) - прежний путь: таблицу читает каждая точка
+layout(constant_id = 7) const bool DC_F_LMVS = false;
 // 28.10.2026: полная маска выборок конвейера MSAA (2x - 3, 4x - 15, 8x - 255) для одного текселя на пиксель (main,
 // DC_SAMPLE_LOOP). 0 - тексель на каждую выборку, как было (DC_MSAA_FAST=0).
 #ifdef DC_SAMPLE_LOOP
 layout(constant_id = 3) const int DC_MS_FULL = 0;
+#endif
+// 17.11.2026 (игрок, слот 7, ST109: «на полу ... очень тонкие зазоры ... В студии этого нет»): КРАЙ ПОЛИГОНА ПРИ MSAA БЕЗ
+// «MSAA texture smoothing» (этот вариант - шейдер раз на пиксель). Пиксель на краю полигона покрыт частью выборок, а UV
+// берётся в его центре, который лежит уже вне полигона: координата выходит за край, и у плиток пола с зеркальной текстурой
+// (у общего края у обеих плиток u = 64) читается тексель соседней (63) - светлая точка или тёмный штрих на каждый тексель
+// вдоль шва, на полу и стенах всей комнаты. Студия рисует без MSAA - там чисто. С константой (число выборок MSAA,
+// gpu_vk_raster.cpp RasterSpec msEdge) у пикселя, покрытого частью выборок, UV берётся в середине покрытых выборок
+// (стандартные места выборок Vulkan, сдвиг по производным): середина покрытых выборок лежит внутри полигона, тексель - свой.
+// Пиксель, покрытый целиком, полоса слотов (F_UIEDGE, у неё свой край uiMlaa) и прочие варианты шейдера - как было.
+// 0 (DC_MS_EDGE_UV=0) - как было.
+layout(constant_id = 8) const int DC_MS_EDGE = 0;
+// 08.12.2026 (игрок: «Спекулер, там, это вот все, что есть, когда материалы включаешь, опции материалов» - из HD): у текстуры из
+// паков рельеф и зерно металла - по самой HD-картинке (metalRelief). false (gpu_vk_raster.cpp RasterSpec matHd, DC_MAT_HD=0) -
+// по текселям игры под ней, как было
+layout(constant_id = 9) const bool DC_MAT_HD = true;
+#if !defined(DC_SAMPLE_SHADING) && !defined(DC_SAMPLE_LOOP) && !defined(DC_FX_PASS)
+const vec2 MS_POS2[2] = vec2[2](vec2(0.75, 0.75), vec2(0.25, 0.25));
+const vec2 MS_POS4[4] = vec2[4](vec2(0.375, 0.125), vec2(0.875, 0.375), vec2(0.125, 0.625), vec2(0.625, 0.875));
+const vec2 MS_POS8[8] = vec2[8](vec2(0.5625, 0.3125), vec2(0.4375, 0.6875), vec2(0.8125, 0.5625), vec2(0.3125, 0.1875),
+                                vec2(0.1875, 0.8125), vec2(0.0625, 0.4375), vec2(0.6875, 0.9375), vec2(0.9375, 0.0625));
 #endif
 // 25.10.2026: DC_SAFE - the safe shaders (gpu_vk_raster.cpp s_rasterSafe: the driver did not build the pipelines, or it cannot
 // index a texture array per pixel): no non-uniform indexing, the array has one place, textures from mods are off
@@ -93,6 +127,22 @@ layout(binding = 8) uniform sampler2D repTex[DC_REP_N];
 layout(binding = 5) uniform sampler2D reflTex;   // отражение пола — цель прохода отражения (половинное разрешение)
 layout(binding = 6) uniform sampler2D moonPF;    // 25.09 ночь: лунная тень, сглаженная заранее: rg — размытая (доля, доля·глубина), ba — резкая
 layout(binding = 7) uniform sampler2DArray shadowPF;   // 27.09 (2): пирамида карт теней ламп — r доля заслонённого, g доля × расстояние / 4096
+// 09.11.2026: ЗАПЕЧЁННЫЙ СВЕТ ЛАМП КОМНАТЫ (gpu_vk_raster.cpp lm_*): номер полигона модели комнаты (0 - нет), свет в текселе
+// карты (rgb), какие лампы тексель видят (маска, бит b - лампа b запекания), где полигон в карте (4 текселя на номер)
+layout(location = 8) flat in uint v_lmid;
+layout(binding = 9) uniform sampler2D lmTex;
+layout(binding = 10) uniform usampler2D lmMask;
+layout(binding = 11) uniform sampler2D lmPoly;
+// 15.11.2026 (DC_F_LMVS): место в карте света из вершины - см. dc_raster.vert
+layout(location = 10)      in vec2  v_lmuv;
+layout(location = 11) flat in vec4  v_lmrc;
+layout(location = 12) flat in uvec4 v_lmst;
+// 10.11.2026 ночь: гладкая нормаль вершины персонажа (вид кадра A; dc_raster.vert v_cn, gpu_vk_raster.cpp rl_chr_frame); 0 - нет
+#ifdef DC_SAMPLE_SHADING
+layout(location = 9) sample in vec3 v_cn;
+#else
+layout(location = 9) in vec3 v_cn;
+#endif
 #endif
 
 // 18.09.2026: карта теней — глубина сцены, снятая из точки лампы игры.
@@ -141,10 +191,12 @@ layout(binding = 4, std140) uniform ShadowUBO {
     // 27.09 вечер: ШЕРОХОВАТЫЙ МЕТАЛЛ (см. ниже) — x шероховатость (0 — гладкий, как было), y сила рельефа из текстуры,
     // z матовость ржавчины и грязи, w зерно текселя; все 0 — как было
     vec4 mrg;
-    vec4 veilV[4];    // 28.09 (6): пелена игры (dc_vol_common.glsl) — здесь не читается, только ради раскладки блока
+    vec4 veilV[4];    // 28.09 (6): пелена игры (dc_vol_common.glsl); 08.12.2026: её читает блок бликов (specUnderVeil, DC_SPEC_VEIL)
     // 12.10.2026: БЛЕСК ПРЕДМЕТОВ — x сила (0 — выкл), y где полоса (0..1 вдоль диагонали предмета), z общий отсвет, w полуширина
     vec4 glint;
-    vec4 rsv460;      // 460..463 - запас
+    vec4 rfx;         // 04.11.2026: x - до скольких единиц над плоскостью проход отражения отбрасывает пол (0 - 3, как было);
+                      // 20.11.2026 ночь: y = 1 - тени разных ламп умножаются (DC_SHADOW_MUL; «ДОЛЯ СВЕТА»);
+                      // 08.12.2026 ночь: z = 1 - блики материалов гаснут под пеленой игры (DC_SPEC_VEIL, specUnderVeil); w - запас
     // 19.10.2026: СВЕТ СВЕТЯЩИХСЯ ТЕКСТУР, источники 9..16 (первые 8 — glp/glc; сколько здесь — spare.w): точка вида кадра A +
     // радиус и цвет × сила + обтекание, как у glp/glc. Пыль берёт только первые 8; дымка - все по своей доле (28.10, ghz).
     vec4 glp2[8];
@@ -157,9 +209,178 @@ layout(binding = 4, std140) uniform ShadowUBO {
     vec4 glp3[16];
     vec4 glc3[16];
     vec4 ghz[8];
+    // 09.11.2026: лампы игры для бликов 5..16 (первые 4 - spp/spc; сколько всего - spare.z, до 16): точка вида кадра A + радиус
+    // блика и цвет × сила, как у spp/spc (gpu_vk_raster.cpp SH_UBO_SPEC)
+    vec4 spp2[12];
+    vec4 spc2[12];
+    // 09.11.2026: ЗАПЕЧЁННЫЙ СВЕТ ЛАМП КОМНАТЫ (gpu_vk_raster.cpp SH_UBO_LM): x > 0.5 - карта этого кадра, y - множитель силы
+    // запечённого, z - сколько поправок, w - доля карты (новая входит за 0.5 с); lmb.x - биты источников 0..31 (glP), чей свет
+    // уже в карте; поправки - лампы, чей свет сейчас не такой, как при запекании: точка вида кадра A + радиус и разница цвета,
+    // w - номер лампы запекания (бит маски). 10.11.2026: lmb.y = 1 - карта RELIGHT (свой свет комнаты вместо нарисованного,
+    // lm_relight_frame), lmb.z = 1 - свет светящихся текстур на ней прибавлять, lmb.w = 1 - луну прибавлять
+    vec4 lmc;
+    uvec4 lmb;
+    vec4 lmdp[8];
+    vec4 lmdc[8];
+    // 09.11.2026: ФОРМА ЛАМП ИЗ lights.json СТУДИИ (gpu_vk_raster.cpp SH_UBO_SPA): половина оси капсулы в виде кадра A; номер оси
+    // + 1 - в w цвета лампы блика (spc: × 65536, остаток - радиус сферы источника)
+    vec4 spa[7];
+    // ⭐ 27.11.2026 (игрок, слот 64: «все динамические объекты сразу же на них они действуют. В зависимости от дальности своей»):
+    // СЛОИ КАРТЫ 4..7 - хвост блока за 16 КБ (gpu_vk_raster.cpp SH_UBO_L4): матрица, параметры, точка лампы, эллипс мягкости,
+    // полуоси полутени и сила света - как у слоёв 0..3 (vp, par, lpos, lsh, skA, spw); читать через shVP..shSpw
+    mat4 vp4[4];
+    vec4 par4[4];
+    vec4 lpos4[4];
+    vec4 lsh4[4];
+    vec4 skA4[4];
+    vec4 spw4;
+    // ⭐ 29.11.2026 (игрок, слот 64: «С тенями на стенах ты не решил... Свет просто светит. Тень распространяется на полигоны»):
+    // КУБИЧЕСКИЕ КАРТЫ ЛАМП (gpu_vk_raster.cpp SH_UBO_CVP..; pt_renderer.c sh_cube_on). У лампы слота i шесть граней по осям
+    // комнаты (+X -X +Y -Y +Z -Z), грань fi = i * 6 + f: cvp - её матрица, cskA - полуоси полутени в её плоскости (UV грани ·
+    // расстояние), ctile - четверть слоя карты под неё (слой * 4 + четверть; < 0 - в грани заслонивших нет), cC - три строки «вид
+    // кадра A -> комната минус точка карты» лампы, ccfg: x > 0.5 - кубический режим, y - предел уровня пирамиды, zw - A и B глубины.
+    // 29.11.2026 (окна граней по группам, pt_renderer.c CW_K): cvp и cskA - по ЧЕТВЕРТЯМ слоёв (матрица окна), ctile[грань] =
+    // первая четверть + 64 * сколько их
+    mat4 cvp[48];
+    vec4 cskA[48];
+    vec4 ctile[12];
+    vec4 cC[24];
+    vec4 ccfg;
 } sh;
+mat4  shVP(int i)   { return (i < 4) ? sh.vp[clamp(i, 0, 3)]   : sh.vp4[clamp(i - 4, 0, 3)]; }
+vec4  shPar(int i)  { return (i < 4) ? sh.par[clamp(i, 0, 3)]  : sh.par4[clamp(i - 4, 0, 3)]; }
+vec4  shLpos(int i) { return (i < 4) ? sh.lpos[clamp(i, 0, 3)] : sh.lpos4[clamp(i - 4, 0, 3)]; }
+vec4  shLsh(int i)  { return (i < 4) ? sh.lsh[clamp(i, 0, 3)]  : sh.lsh4[clamp(i - 4, 0, 3)]; }
+vec4  shSkA(int i)  { return (i < 4) ? sh.skA[clamp(i, 0, 3)]  : sh.skA4[clamp(i - 4, 0, 3)]; }
+float shSpw(int i)  { return (i < 4) ? sh.spw[clamp(i, 0, 3)]  : sh.spw4[clamp(i - 4, 0, 3)]; }
 vec4 glP(int i) { return (i < 8) ? sh.glp[min(i, 7)] : (i < 16) ? sh.glp2[clamp(i - 8, 0, 7)] : sh.glp3[clamp(i - 16, 0, 15)]; }
 vec4 glC(int i) { return (i < 8) ? sh.glc[min(i, 7)] : (i < 16) ? sh.glc2[clamp(i - 8, 0, 7)] : sh.glc3[clamp(i - 16, 0, 15)]; }
+vec4 spP(int i) { return (i < 4) ? sh.spp[min(i, 3)] : sh.spp2[clamp(i - 4, 0, 11)]; }
+vec4 spC(int i) { return (i < 4) ? sh.spc[min(i, 3)] : sh.spc2[clamp(i - 4, 0, 11)]; }
+
+#ifndef DC_FX_PASS
+#ifndef DC_LEAN
+// ===== 10.11.2026 ночь: СВЕТ ЛАМП КОМНАТЫ НА ПЕРСОНАЖАХ (relight; gpu_vk_raster.cpp rl_chr_frame, rl_chr_row) =====
+// Игрок: «давай на персонажах тоже включи. Эффект света. Только нормали сгладь для освещения у персонажей. Сделай smooth normals...
+// по принципу материалов остальных... именно диффуз текстуру... Кожа, одежда, волосы, там, глаза. У динозавров... кожа их. Как у
+// ящериц». Те же лампы, что запечены в модель комнаты (строка lmdp[1].z образа lmPoly): ambient + отражённый + направленные + лампы
+// с конусом, формулой запекания (rl_texel: спад 1 - d/R, косинус, пучок), без теней стен; по гладкой нормали v_cn. Текстура × свет
+// вместо света игры в вершинах (как полигон комнаты, до 255/128), мягкость терминатора и блик - по материалу текселя.
+vec3 rlX(vec3 p) { return vec3(dot(sh.v2r[0].xyz, p) + sh.v2r[0].w, dot(sh.v2r[1].xyz, p) + sh.v2r[1].w, dot(sh.v2r[2].xyz, p) + sh.v2r[2].w); }
+vec3 rlR(vec3 n) { return vec3(dot(sh.v2r[0].xyz, n), dot(sh.v2r[1].xyz, n), dot(sh.v2r[2].xyz, n)); }
+vec4 rlRow(int x, int row) { return texelFetch(lmPoly, ivec2(x, row), 0); }
+float rlEdge(float a, float i, float o) {
+    if (a <= i) return 1.0;
+    if (a >= o) return 0.0;
+    const float t = (o - a) / max(o - i, 1e-6);
+    return t * t * (3.0 - 2.0 * t);
+}
+// пучок лампы-прожектора в точке (r = точка - центр лампы), как rl_spot_at
+float rlSpot(int b, int row, vec3 r) {
+    const vec4 t2 = rlRow(10 + b * 8, row), t3 = rlRow(11 + b * 8, row), t4 = rlRow(12 + b * 8, row), t5 = rlRow(13 + b * 8, row);
+    const float z = dot(r, t2.xyz);
+    if (z <= 0.0) return 0.0;
+    const float x = dot(r, t3.xyz), y = dot(r, t4.xyz);
+    const bool rect = t5.z > 0.5;
+    vec2 io, oo;
+    for (int i = 0; i < 2; i++) {
+        const float an = (rect && i == 1) ? t3.w : t2.w, ar = (rect && i == 1) ? t5.y : t5.x;
+        const float a = clamp(an, 1.0, 89.0), sf = clamp(t4.w, 0.0, a), h = max(ar, 0.0) * 0.5;
+        oo[i] = h + z * tan(radians(a));
+        io[i] = h + z * tan(radians(a - sf));
+    }
+    if (!rect) return rlEdge(length(vec2(x, y)), io.x, oo.x);
+    return rlEdge(abs(x), io.x, oo.x) * rlEdge(abs(y), io.y, oo.y);
+}
+// цвет точки персонажа (0..255): alb8 - тексель (диффуз), vp / eyeVp - точка и глаз кадра A, nV - гладкая нормаль (вид кадра A)
+vec3 rlChrLit(vec3 alb8, bool regina, vec3 vp, vec3 eyeVp, vec3 nV) {
+    const int row = int(sh.lmdp[1].z + 0.5);
+    const vec3 P = rlX(vp), V = normalize(rlX(eyeVp) - P), N = normalize(rlR(nV));
+    // материал по цвету текселя: 1 - кожа (оттенок от красного к жёлтому, умеренная насыщенность), 2 - волосы (у неё: красные,
+    // насыщенные), 0 - одежда (у неё всё прочее), 3 - кожа ящера (у прочих всё, что не кожа человека)
+    const vec3 a = alb8 / 255.0;
+    const float mx = max(a.r, max(a.g, a.b)), mn = min(a.r, min(a.g, a.b));
+    const float sat = mx > 0.02 ? (mx - mn) / mx : 0.0, lum = dot(a, vec3(0.299, 0.587, 0.114));
+    const float hue = (a.r >= a.g && a.r >= a.b && mx - mn > 0.01) ? (a.g - a.b) / (mx - mn) : -1.0;
+    float wr = 0.3, ks = 0.0, shn = 8.0, rim = 0.0;
+    if (sh.lmdp[1].w > 0.5) {
+        if (hue >= 0.15 && hue <= 0.8 && sat >= 0.12 && sat <= 0.7 && mx >= 0.2) {
+            wr = 0.5; ks = 0.10; shn = 20.0;                  // кожа: свет заходит за край мягко, блик широкий и слабый
+        } else if (regina && hue >= 0.0 && hue < 0.15 && sat > 0.35 && mx > 0.15) {
+            wr = 0.35; ks = 0.22; shn = 40.0;                 // волосы: блик уже и ярче
+        } else if (regina) {
+            wr = 0.2; ks = 0.05; shn = 10.0; rim = 0.12;      // одежда: матовая, лёгкий ворс по краю
+        } else {
+            wr = 0.25; ks = 0.12 + 0.25 * lum; shn = 32.0;    // кожа ящера: плотная, чешуя блестит по светлому
+        }
+    }
+    ks *= sh.lmdp[2].x;
+    const vec4 r0 = rlRow(0, row), r1 = rlRow(1, row);
+    vec3 E = r0.rgb + r1.rgb, S = vec3(0.0);
+    const float nv = max(dot(N, V), 0.0), fres = 1.0 + 1.5 * pow(1.0 - nv, 4.0), rimK = rim * pow(1.0 - nv, 3.0);
+    const int nd = int(r1.w + 0.5);
+    for (int d = 0; d < 2; d++) {
+        if (d >= nd) break;
+        const vec3 c = rlRow(2 + d * 2, row).rgb, L = rlRow(3 + d * 2, row).xyz;
+        const float ndl = dot(N, L);
+        E += c * (clamp((ndl + wr) / (1.0 + wr), 0.0, 1.0) + rimK);
+        if (ks > 0.0 && ndl > 0.0) S += c * (pow(max(dot(N, normalize(L + V)), 0.0), shn) * min(ndl * 4.0, 1.0));
+    }
+    const int nb = int(r0.w + 0.5);
+    for (int b = 0; b < 64; b++) {
+        if (b >= nb) break;
+        if (((uint(sh.lmdp[0][b >> 4] + 0.5) >> uint(b & 15)) & 1u) == 0u) continue;   // лампа не достаёт до персонажей
+        const vec4 t0 = rlRow(8 + b * 8, row);
+        const vec3 toL = t0.xyz - P;
+        const float d2 = dot(toL, toL);
+        if (d2 >= t0.w * t0.w) continue;
+        const float dd = sqrt(d2);
+        const vec3 L = dd > 1e-3 ? toL / dd : N;
+        const vec4 t1 = rlRow(9 + b * 8, row);
+        float att = 1.0 - dd / t0.w;
+        if (int(t1.w + 0.5) == 2) att *= rlSpot(b, row, P - t0.xyz);
+        if (att <= 0.0) continue;
+        const float ndl = dot(N, L);
+        E += t1.rgb * (att * (clamp((ndl + wr) / (1.0 + wr), 0.0, 1.0) + rimK));
+        if (ks > 0.0 && ndl > 0.0) S += t1.rgb * (att * pow(max(dot(N, normalize(L + V)), 0.0), shn) * min(ndl * 4.0, 1.0));
+    }
+    const float g = sh.lmdp[1].y;
+    return min(alb8 * clamp(E * g, vec3(0.0), vec3(255.0 / 128.0)) + S * (ks * fres * g * 128.0), vec3(255.0));
+}
+// ===== 11.11.2026 (задача E): МЕСТО КОМНАТЫ БЕЗ КАРТЫ - ТЕ ЖЕ ЛАМПЫ (gpu_vk_raster.cpp rl_chr_frame, lmdp[2].y = 1) =====
+// Игрок: «при включенном том освещении освещение игровое ты соответственно выключи». То, что в комнате едет или крутится (лифт,
+// ящик, створка; pt_renderer.c md_put - номер 65535), и места, появившиеся после входа, в карту не запечены, и на них оставался свет
+// игры в вершинах. Теперь - формула запекания (rl_texel): ambient + отражённый (средний карты, как у персонажей) + направленные и
+// лампы по косинусу со спадом 1 - d/R и пучком; плоская нормаль полигона, все лампы комнаты, без теней стен; текстура × свет
+vec3 rlObjLit(vec3 alb8, vec3 vp, vec3 nV) {
+    const int row = int(sh.lmdp[1].z + 0.5);
+    const vec3 P = rlX(vp), N = normalize(rlR(nV));
+    const vec4 r0 = rlRow(0, row), r1 = rlRow(1, row);
+    vec3 E = r0.rgb + r1.rgb;
+    const int nd = int(r1.w + 0.5);
+    for (int d = 0; d < 2; d++) {
+        if (d >= nd) break;
+        E += rlRow(2 + d * 2, row).rgb * max(dot(N, rlRow(3 + d * 2, row).xyz), 0.0);
+    }
+    const int nb = int(r0.w + 0.5);
+    for (int b = 0; b < 64; b++) {
+        if (b >= nb) break;
+        const vec4 t0 = rlRow(8 + b * 8, row);
+        const vec3 toL = t0.xyz - P;
+        const float d2 = dot(toL, toL);
+        if (d2 >= t0.w * t0.w) continue;
+        const float dd = sqrt(d2);
+        const float ndl = dd > 1e-3 ? dot(N, toL / dd) : 1.0;
+        if (ndl <= 0.0) continue;
+        const vec4 t1 = rlRow(9 + b * 8, row);
+        float att = 1.0 - dd / t0.w;
+        if (int(t1.w + 0.5) == 2) att *= rlSpot(b, row, P - t0.xyz);
+        if (att > 0.0) E += t1.rgb * (att * ndl);
+    }
+    return min(alb8 * clamp(E, vec3(0.0), vec3(255.0 / 128.0)), vec3(255.0));
+}
+#endif
+#endif
 
 layout(push_constant) uniform PC {
     vec4 view;
@@ -207,6 +428,21 @@ const int F_DPH      = 4194304;  // bit 22: checker phase (which parity of u+v i
 const int F_SUBST    = 1024;     // red grille -> sample the page's chain-link window inside the checker zone
 const int F_CHAR     = 8388608;  // bit 23, 18.09: полигон персонажа (Регина, NPC, звери) — окклюдер тени
 const int F_GLASS    = 2097152;  // bit 21, 01.10 вечер: стекло (gpu_sw_renderer.c dc_glass_prim; проход params.x = 2, конвейер 11)
+const int F_FLAT2D   = 16777216; // bit 24, 02.11.2026: плоский полигон без глубины PGXP (dc_raster.vert) - меню, текст, HUD
+const int F_UIEDGE   = 8192;     // bit 13, 05.11.2026: полоса быстрых слотов (dc_quickslots.c qb_quad) - края по MLAA (uiMlaa)
+const int F_SMOOTHN  = 4096;     // bit 12, 13.11.2026: вещь комнаты с гладкими нормалями (pt_renderer.c DC_SMOOTH_EDGES); не у F_DLATT/F_SUBST/F_UIEDGE
+const int F_BLOODDEC = 32768;    // bit 15, 14.11.2026: пятна пола ST204 - кровь (pt_renderer.c bdec): проход крови, цвет - цвет вершины
+const int F_OPAQ0    = 16384;    // bit 14, 13.11.2026: Opaque студии (polygon_uv.json, pt_renderer.c po_find) - тексель 0000 = 8000, чёрный цвет; не у F_DITHER/F_UIEDGE
+const int F_HUDW     = 67108864; // bit 26, 06.12.2026: шкала здоровья над динозавром (gpu_vk_raster.cpp dcvk_hpbars_dma) - без света, теней и бликов мира
+#ifdef DC_FX_PASS
+const int F_REFLBODY = 1048576;  // bit 20, 21.11.2026: вещь комнаты, у которой стоит живое существо (pt_renderer.c rb_tick) - в отражении своим цветом; не у F_DITHER/F_DLATT/F_SUBST/F_UIEDGE
+#endif
+// 02.11.2026 (игрок: «добавь еще сглаживание линейное... чтобы не пиксельно было, а мыльно»): Texture Filtering из GRAPHICS -
+// params.w бит 2, только 3D: плоские полигоны - точками, как на консоли; бит 512 (DC_TEX_FILTER_2D=1) - и они, как до 02.11
+bool texFilt() {
+    const int pw = int(pc.params.w + 0.5);
+    return (pw & 2) != 0 && ((pw & 512) != 0 || (v_info.w & F_FLAT2D) == 0);
+}
 
 // 29.09 поздно (игрок: «назначь сам материалы текстурам: металл, бумага, бетон (матовая), кафель, жидкость (кровь),
 // экран»): материал текстуры — биты 21..22 и 20 страницы (gpu.c dc_tex_class): 0 нет, 1 кафель, 2 металл, 3 глянец,
@@ -315,11 +551,23 @@ const int dither4[16] = int[16](-4, 0, -3, 1, 2, -2, 3, -1,
 // 01.10.2026: доля затенения у ячейки «третьей энергии» (1 — обычная точка). Альфа 0.5..1 = «затенять с долей»:
 // dc_ssao_z.frag кладёт долю в g, dc_ssao_comp.frag гасит затенение этой долей.
 float g_aoCell = 1.0;
+// ⭐ 01.12.2026 (слот 87, ST506, игрок: «Надо, чтобы все было как в студии со статикой»): полигон, проигравший двойнику в
+// запекании студии (twin_lose), стоит на месте и позади только по глубине теста (gpu_vk_raster.cpp twz_seq, в 1.002 раза дальше,
+// как студия S45). Проход глубины SSAO восстанавливает w из глубины теста и видел бы у его краёв ступеньку 0,2 % (тёмная полоса
+// у шва с соседкой в той же плоскости). params.w бит 2048 (DC_TWZ_AO): такая точка (dc_raster.vert, бит 25 флагов) пишет в альфу
+// метку - 254 у обычной, 64..126 у ячейки «третьей энергии» (доля 0..1); dc_ssao_z*.frag снимает отступ и берёт долю. Ячейка
+// без метки за неё себя не выдаёт (254 -> 253). Без бита - как было.
+const int F_TWZ = 33554432;
 float aoMaskOut() {
     int pw = int(pc.params.w + 0.5);
     if ((pw & 128) == 0) return 1.0;
     if ((pw & 256) == 0) return 0.0;
-    return (g_aoCell >= 0.999) ? 1.0 : 0.5 + 0.5 * g_aoCell;
+    float a = (g_aoCell >= 0.999) ? 1.0 : 0.5 + 0.5 * g_aoCell;
+    if ((pw & 2048) != 0) {
+        if ((v_info.w & F_TWZ) != 0) return (g_aoCell >= 0.999) ? 254.0 / 255.0 : (64.0 + 62.0 * g_aoCell) / 255.0;
+        if (a < 1.0 && abs(a * 255.0 - 254.0) < 0.5) a = 253.0 / 255.0;
+    }
+    return a;
 }
 
 // TEXEL COORDINATE SNAP (15.09.2026 late night, player, slot 0: "the lamp - double polygons z-fighting"). Not
@@ -329,9 +577,58 @@ float aoMaskOut() {
 // interpolates in fixed point: exactly 222. Round to 1/256 texel before truncating - far below a
 // texel, far above the float error. pc.params.w bit 64, DC_UV_SNAP=0 - as before.
 const int P_UVSNAP = 64;
+// 05.11.2026: Texture Filtering = Sharp Bilinear (gpu_vk_raster.cpp tex_filt_bits) - square texels, a one-pixel smooth step
+// between neighbours; where a texel is smaller than a pixel it is plain bilinear.
+const int P_TEXSHARP = 1024;
 vec2 texelUV() {
     if ((int(pc.params.w + 0.5) & P_UVSNAP) == 0) return g_uv;
     return floor(g_uv * 256.0 + 0.5) / 256.0;
+}
+
+// ===== КРОВЬ: ПРОЗРАЧНОСТЬ ОТ ЯРКОСТИ (13.11.2026, игрок, слот 5, ST113; разбор - в main у прохода крови) =====
+// Палитра крови - лесенка от почти чёрного к красному (ST113: CLUT 912,507, индексы 2..14 - (8,0,0)..(128,8,0), 0/1/15 -
+// прозрачные). bloodPal: x - яркость светлейшего цвета палитры (8..248), y = 1 - палитра красная (у светлейшего цвета ведёт
+// красный, зелёный и синий в среднем меньше 0.6 красного); не красная (вода, слизь) - y = 0, как было. pcol - сам светлейший
+// цвет (один тон крови для всего пятна).
+const float BLOOD_A_MAX = 1.0;     // светлейший цвет палитры - кровь непрозрачна («белое» маски)
+const float BLOOD_A_GAMMA = 0.75;  // доля яркости в прозрачность; < 1 - середина лужи плотнее, края всё так же тают (1.0 - пятнами)
+vec2 bloodPal(const int cx, const int cy, const int tp, out vec3 pcol) {
+    pcol = vec3(0.0);
+    if (((tp >> 7) & 3) != 0) return vec2(248.0, 0.0);
+    float pm = 0.0;
+    vec3 pc8 = vec3(0.0);
+    for (int i = 0; i < 16; i++) {
+        const uint c = vramFetch(cx + i, cy);
+        if (c == 0u) continue;
+        const vec3 c8 = t5to8(c);
+        const float m = max(c8.r, max(c8.g, c8.b));
+        if (m > pm) { pm = m; pc8 = c8; }
+    }
+    const bool red = pm >= 8.0 && pc8.r >= pm - 0.5 && (pc8.g + pc8.b) * 0.5 < 0.6 * pc8.r;
+    pcol = pc8;
+    return vec2(max(pm, 8.0), red ? 1.0 : 0.0);
+}
+float bloodTexA(const uint t, const float inv) {
+    if (t == 0u) return 0.0;
+    const vec3 c = t5to8(t);
+    return BLOOD_A_MAX * pow(clamp(max(c.r, max(c.g, c.b)) * inv, 0.0, 1.0), BLOOD_A_GAMMA);
+}
+// прозрачность пикселя: доля яркости текселя от светлейшего цвета палитры, плавно (билинейно) между соседними текселями;
+// прозрачный тексель - 0. Палитра не красная - -1 (вызывающий оставляет половину, как у PS1). pcol - тон крови (bloodPal).
+float bloodAlpha(out vec3 pcol) {
+    const int iy = v_info.y, iz = v_info.z, tp = v_info.x;
+    const vec2 pal = bloodPal(iy & 0x3FF, iz & 0x3FF, tp, pcol);
+    if (pal.y < 0.5 && (v_info.w & F_BLOODDEC) == 0) return -1.0;   // 14.11: пятна ST204 - серая палитра, но кровь
+    const float inv = 1.0 / pal.x;
+    const vec2 tuv = texelUV() - 0.5;
+    const vec2 f0 = floor(tuv);
+    const vec2 d = tuv - f0;
+    const int u0 = int(f0.x), v0 = int(f0.y);
+    const float a00 = bloodTexA(sampleWin(u0, v0, iy, iz, tp), inv);
+    const float a10 = bloodTexA(sampleWin(u0 + 1, v0, iy, iz, tp), inv);
+    const float a01 = bloodTexA(sampleWin(u0, v0 + 1, iy, iz, tp), inv);
+    const float a11 = bloodTexA(sampleWin(u0 + 1, v0 + 1, iy, iz, tp), inv);
+    return mix(mix(a00, a10, d.x), mix(a01, a11, d.x), d.y);
 }
 
 // ===== МЯГКАЯ ТЕНЬ ОТ ЛАМП ИГРЫ (18.09.2026, вечер) ====================
@@ -350,7 +647,7 @@ const vec2 SH_DISK[12] = vec2[12](
 vec2 shRot(vec2 v, vec2 r) { return vec2(v.x * r.x - v.y * r.y, v.x * r.y + v.y * r.x); }
 // 27.09: форма мягкости слоя (лампа-текстура — вытянутая полоса, панель): выборки диска растянуты эллипсом её осей в карте
 vec2 shShape(int idx, vec2 v) {
-    vec4 e = sh.lsh[idx];
+    vec4 e = shLsh(idx);
     if (abs(e.x) + abs(e.y) + abs(e.z) + abs(e.w) < 1e-4) return v;     // старый блок без формы — круг
     return vec2(e.x * v.x + e.z * v.y, e.y * v.x + e.w * v.y);
 }
@@ -365,34 +662,48 @@ vec3 shadowViewPoint() {
     if ((v_info.w & F_ACTOR) != 0) p -= pc.wd.xyz;           // её вершины ехали с пивотом
     return p;
 }
+// 10.11.2026 (игрок, слот 42, ST107: «когда я двигал камерой... решетки, которые сверху и на стене... было визуально заметно вот
+// этот вот след») - ГЛАЗ КАДРА B. Точку кадра B shadowViewPoint возвращает в пространство кадра A, а взгляд (блики материалов,
+// рельеф металла, отблеск окружения, сторона двустороннего полигона) брался от начала координат - от глаза кадра A: между тактами
+// блеск решёток стоял на месте, хотя камера уже ушла, и догонял её рывком на такте. Глаз кадра B в пространстве кадра A - та точка,
+// которую shadowViewPoint даёт для v_view = 0. Бит 4 prevMap.w - прежний глаз (DC_WARP_EYE=0, gpu_vk_raster.cpp)
+vec3 viewEye() {
+    if (pc.wt.w <= 0.5) return vec3(0.0);                    // обычный кадр: глаз в начале координат
+    if ((int(pc.prevMap.w + 0.5) & 4) != 0) return vec3(0.0);
+    if ((v_info.w & F_ACTOR) != 0 && pc.wd.w > 0.5) return vec3(0.0);
+    if ((v_info.w & F_ACTOR) != 0 && sh.hc.w > 0.5) return vec3(0.0);
+    vec3 p = qrotf(vec4(-pc.wq.xyz, pc.wq.w), -pc.wt.xyz);
+    if ((v_info.w & F_ACTOR) != 0) p -= pc.wd.xyz;
+    return p;
+}
 
 // 0 — фрагмент вне поля зрения лампы, 1 — в нём, 2 — грань от лампы отвёрнута
 int shadowProbe(int idx, vec3 P, vec3 N) {
-    vec4 lp = sh.vp[idx] * vec4(P, 1.0);
+    vec4 lp = shVP(idx) * vec4(P, 1.0);
     if (lp.w <= 0.0) return 0;
     vec3 nd = lp.xyz / lp.w;
     vec2 uv = nd.xy * 0.5 + 0.5;
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || nd.z <= 0.0 || nd.z >= 1.0) return 0;
-    vec3 toL = sh.lpos[idx].xyz - P;
+    vec3 toL = shLpos(idx).xyz - P;
     float Ld = length(toL);
     return (Ld > 1e-3 && dot(N, toL / Ld) > 0.03) ? 1 : 2;
 }
 
 float shadowLit(int idx, vec3 P, vec3 N, vec2 rot, float biasK) {
-    vec4 lp = sh.vp[idx] * vec4(P, 1.0);
+    vec4 lp = shVP(idx) * vec4(P, 1.0);
     if (lp.w <= 0.0) return 1.0;
     vec3 nd = lp.xyz / lp.w;
     vec2 uv = nd.xy * 0.5 + 0.5;
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || nd.z <= 0.0 || nd.z >= 1.0)
         return 1.0;
-    vec3 toL = sh.lpos[idx].xyz - P;
+    vec3 toL = shLpos(idx).xyz - P;
     float Ld = length(toL);
     float ndl = (Ld > 1e-3) ? dot(N, toL / Ld) : 0.0;
     if (ndl <= 0.03) return 1.0;            // грань отвёрнута от лампы — её света там и так нет
-    float A = sh.par[idx].y, B = sh.par[idx].z;
+    float A = shPar(idx).y, B = shPar(idx).z;
     float zr = B / max(A - nd.z, 1e-6);     // расстояние лампа -> фрагмент, в единицах комнаты
     float bias = sh.cfg.y * biasK * (1.0 + 3.0 * (1.0 - ndl));   // смещение тоже в единицах комнаты
-    float kp = sh.par[idx].w;               // размер источника, пересчитанный в UV·расстояние
+    float kp = shPar(idx).w;               // размер источника, пересчитанный в UV·расстояние
     float texel = sh.cfg.z;
     float srad = clamp(kp / zr, texel, 0.06);
     // 1) кто заслонил и насколько он дальше от лампы, чем приёмник
@@ -417,9 +728,11 @@ float shadowLit(int idx, vec3 P, vec3 N, vec2 rot, float biasK) {
     // 3) тень тает с удалением от того, кто её отбросил, и по краю поля лампы.
     //    rr — расстояние, на котором свет лампы сходит на нет (радиус из
     //    таблицы игры, умноженный на DC_SHADOW_FADE): там же гаснет и тень.
-    float rr = max(sh.lpos[idx].w, 1.0);                  /* докуда тень вообще видна */
-    float rgap = max(rr * sh.cfg2.w, 1.0);                /* на чём она распыляется к концу */
-    lit = mix(1.0, lit, clamp(1.0 - (zr - zb) / rgap, 0.0, 1.0));
+    float rr = max(shLpos(idx).w, 1.0);                  /* докуда тень вообще видна */
+    if (sh.cfg2.w > 0.0) {                                /* 20.11.2026 вечер: только при DC_SHADOW_GAPFADE=1 (см. shadowOccPF) */
+        float rgap = max(rr * sh.cfg2.w, 1.0);            /* на чём она распыляется к концу */
+        lit = mix(1.0, lit, clamp(1.0 - (zr - zb) / rgap, 0.0, 1.0));
+    }
     lit = mix(1.0, lit, clamp((rr - Ld) / (rr * 0.45), 0.0, 1.0));
     vec2 e = min(uv, 1.0 - uv);
     lit = mix(1.0, lit, smoothstep(0.0, 0.03, min(e.x, e.y)));
@@ -436,7 +749,7 @@ float shadowLit(int idx, vec3 P, vec3 N, vec2 rot, float biasK) {
 float moonLitPF(int idx, vec3 P, vec3 N) { return 1.0; }
 #else
 float moonLitPF(int idx, vec3 P, vec3 N) {
-    vec4 lp = sh.vp[idx] * vec4(P, 1.0);
+    vec4 lp = shVP(idx) * vec4(P, 1.0);
     if (lp.w <= 0.0) return 1.0;
     vec3 nd = lp.xyz / lp.w;
     vec2 uv = nd.xy * 0.5 + 0.5;
@@ -446,7 +759,7 @@ float moonLitPF(int idx, vec3 P, vec3 N) {
     if (ndl <= 0.03) return 1.0;            // грань отвёрнута от луны — её света там и так нет
     vec4 m = texture(moonPF, uv);
     if (m.r < 0.002 && m.b < 0.002) return 1.0;
-    float A = sh.par[idx].y, B = sh.par[idx].z;
+    float A = shPar(idx).y, B = shPar(idx).z;
     float zr = B / max(A - nd.z, 1e-6);
     float z1 = B / max(A - m.g / max(m.r, 1e-4), 1e-6);    // средняя глубина заслонивших: размыто
     float z0 = B / max(A - m.a / max(m.b, 1e-4), 1e-6);    //                                 резко
@@ -471,6 +784,7 @@ float moonLitPF(int idx, vec3 P, vec3 N) {
 // по двум соседним уровням. Вытянутая лампа (полоса) — до 5 таких выборок вдоль её длинной оси. Ни зерна, ни полос.
 #ifdef DC_FX_PASS
 float shadowOccPF(int idx, vec3 P, float biasK) { return 0.0; }
+float shadowOccCube(int idx, vec3 P, float biasK) { return 0.0; }
 #else
 vec2 pfCubic(vec2 uv, float layer, int lv) {
     vec2 ts = vec2(textureSize(shadowPF, lv).xy);
@@ -505,17 +819,17 @@ float pfLod(float r) { return log2(max(r, 1e-4) * (1.0 / 1.7)); }
 
 // доля заслонённого света лампы слоя idx в точке P: 0 — ничто не заслоняет, 1 — лампу не видно вовсе
 float shadowOccPF(int idx, vec3 P, float biasK) {
-    vec4 lp = sh.vp[idx] * vec4(P, 1.0);
+    vec4 lp = shVP(idx) * vec4(P, 1.0);
     if (lp.w <= 0.0) return 0.0;
     vec3 nd = lp.xyz / lp.w;
     vec2 uv = nd.xy * 0.5 + 0.5;
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || nd.z <= 0.0 || nd.z >= 1.0) return 0.0;
-    const float A = sh.par[idx].y, B = sh.par[idx].z;
+    const float A = shPar(idx).y, B = shPar(idx).z;
     const float zr = B / max(A - nd.z, 1e-6);                  // лампа -> точка, единицы комнаты
     const int nlv = textureQueryLevels(shadowPF);
     const float R0 = float(textureSize(shadowPF, 0).x);
     const float lay = float(idx);
-    const vec4 k = sh.skA[idx];                                // полуоси лампы в плоскости карты, UV · расстояние
+    const vec4 k = shSkA(idx);                                // полуоси лампы в плоскости карты, UV · расстояние
     const float la = length(k.xy), lb = length(k.zw);
     const float lmax = float(nlv - 1);
     // 1) заслонившие вокруг: окно — лампа, видимая из точки (как поиск PCSS), одна выборка пирамиды
@@ -548,14 +862,110 @@ float shadowOccPF(int idx, vec3 P, float biasK) {
         occ += v.r * smoothstep(bias, bias + tw, zr - v.g / v.r * 4096.0);   // заслонившие перед точкой, а не за ней
     }
     occ /= float(n);
-    // 4) тень распыляется к концу (зазор до заслонившего, «spread») и гаснет у края карты
-    const float rgap = max(sh.lpos[idx].w * sh.cfg2.w, 1.0);
-    occ *= clamp(1.0 - (zr - zb) / rgap, 0.0, 1.0);
+    // 4) тень распыляется к концу (зазор до заслонившего, «spread») и гаснет у края карты.
+    //    20.11.2026 вечер (игрок, слот 15: «тень динозавра на тень Регины ложится... отдельной маской... там не тень, а свет
+    //    наоборот... это не мультиплай, это просто есть тень или нет... один градиент у всего»): карта помнит только БЛИЖНЕГО к
+    //    лампе заслонившего - где тень динозавра легла на тень Регины, зазор брался до динозавра, и распыление по нему светлило
+    //    тень Регины. Теперь распыления по зазору нет: тень одной лампы - объединение всех заслонивших, сила одна (мягчает она
+    //    полутенью, гаснет - со светом самой лампы, долей). cfg2.w > 0 (DC_SHADOW_GAPFADE=1) - как было.
+    if (sh.cfg2.w > 0.0) {
+        const float rgap = max(shLpos(idx).w * sh.cfg2.w, 1.0);
+        occ *= clamp(1.0 - (zr - zb) / rgap, 0.0, 1.0);
+    }
     const vec2 e = min(uv, 1.0 - uv);
     occ *= smoothstep(0.0, 0.03, min(e.x, e.y));
     return clamp(occ, 0.0, 1.0);
 }
+// ⭐ 29.11.2026 (слот 64): КУБИЧЕСКАЯ КАРТА ЛАМПЫ (см. у cvp в блоке) - та же выборка, что у shadowOccPF (заслонившие вокруг,
+// полутень от зазора, доля заслонённого), только грань выбирается по направлению «лампа -> точка» (главная ось), выборки идут в
+// её четверти слоя, окно размытия не выходит за четверть (точка выборки не ближе 3.5 · 2^уровень текселей к краю грани; запас
+// у грани - тангенс 1.35 против 1), и края карты больше нет: у лампы карта во все стороны на весь её свет
+vec2 cubeUV(vec2 q0, vec2 u, float l, float Rt) {
+    const float m = min(0.49, 3.5 * exp2(ceil(l)) / Rt);
+    return (q0 + clamp(u, vec2(m), vec2(1.0 - m))) * 0.5;
+}
+float shadowOccCube(int idx, vec3 P, float biasK) {
+    const vec4 P1 = vec4(P, 1.0);
+    const int li = clamp(idx, 0, 7);
+    const vec3 d = vec3(dot(sh.cC[li * 3], P1), dot(sh.cC[li * 3 + 1], P1), dot(sh.cC[li * 3 + 2], P1));
+    const vec3 ad = abs(d);
+    const int f = (ad.x >= ad.y && ad.x >= ad.z) ? ((d.x >= 0.0) ? 0 : 1)
+                : (ad.y >= ad.z)                  ? ((d.y >= 0.0) ? 2 : 3)
+                                                  : ((d.z >= 0.0) ? 4 : 5);
+    const int fi = li * 6 + f;
+    const float tf = sh.ctile[fi >> 2][fi & 3];
+    if (tf < -0.5) return 0.0;                                  // в этой грани заслонивших нет
+    // 29.11.2026: у грани окна по группам заслонивших (pt_renderer.c CW_K) - четверти t0..t0+tn-1 от мелкого к крупному, в каждой
+    // все заслонившие (окно их только режет). Точке - первое окно, где вокруг неё помещается окно размытия (запас band у края),
+    // иначе первое, куда она попала; ни в одно - в этой стороне заслонивших нет, точка освещена
+    const int code = int(tf + 0.5), t0 = code & 63, tn = code >> 6;
+    const int nlv = textureQueryLevels(shadowPF);
+    const float Rt = 0.5 * float(textureSize(shadowPF, 0).x);  // тексели уровня 0 на четверть
+    const float lmax = clamp(sh.ccfg.y, 0.0, float(nlv - 1));
+    const float inner = 1.0 - 7.0 * exp2(ceil(lmax)) / Rt;      // 1 - 2 band (band = 3.5 * 2^предел / Rt, как у cubeUV)
+    int t = -1, tIn = -1;
+    vec3 nd = vec3(0.0);
+    for (int kk = 0; kk < 4; kk++) {
+        if (kk >= tn) break;
+        const vec4 lpk = sh.cvp[clamp(t0 + kk, 0, 47)] * P1;
+        if (lpk.w <= 0.0) continue;
+        const vec3 n3 = lpk.xyz / lpk.w;
+        const float e = max(abs(n3.x), abs(n3.y));
+        if (e > 1.0 || n3.z <= 0.0 || n3.z >= 1.0) continue;
+        if (tIn < 0) { tIn = t0 + kk; nd = n3; }
+        if (e <= inner) { t = t0 + kk; nd = n3; break; }
+    }
+    if (t < 0) t = tIn;
+    if (t < 0) return 0.0;
+    const vec2 uvF = nd.xy * 0.5 + 0.5;                          // UV окна
+    const vec2 q0 = vec2(float(t & 1), float((t >> 1) & 1));    // его четверть слоя
+    const float lay = float(t >> 2);
+    const float A = sh.ccfg.z, B = sh.ccfg.w;
+    const float zr = B / max(A - nd.z, 1e-6);                  // вдоль оси грани, единицы комнаты
+    const vec4 k = sh.cskA[clamp(t, 0, 47)];
+    const float la = length(k.xy), lb = length(k.zw);
+    // 1) заслонившие вокруг: окно - лампа, видимая из точки
+    const float l1 = clamp(pfLod(max(la, lb) / zr * Rt), 0.0, lmax);
+    vec2 m = textureLod(shadowPF, vec3(cubeUV(q0, uvF, l1, Rt), lay), l1).rg;
+    if (m.r < 0.002) return 0.0;
+    float zb = m.g / m.r * 4096.0;
+    // 2) полутень от зазора «заслонивший -> точка», зазор уточняется по окну самой полутени
+    float g = max(zr - zb, 0.0) / max(zb * zr, 1.0);
+    for (int it = 0; it < 2; it++) {
+        const float l2 = clamp(pfLod(lb * g * Rt), 0.0, lmax);
+        vec2 m2 = textureLod(shadowPF, vec3(cubeUV(q0, uvF, l2, Rt), lay), l2).rg;
+        if (m2.r < 0.002) break;
+        zb = m2.g / m2.r * 4096.0;
+        g = max(zr - zb, 0.0) / max(zb * zr, 1.0);
+    }
+    const float bias = sh.spf.z * biasK, tw = max(sh.spf.w, 1.0);
+    // 3) доля заслонённого по окну полутени; у вытянутой лампы - выборки вдоль её длинной оси
+    const float rMaj = la * g * Rt, rMin = lb * g * Rt;
+    int n = 1; float span = 0.0;
+    if (rMaj > rMin * 1.5) { n = (rMaj > rMin * 3.5) ? 5 : 3; span = rMaj - rMin; }
+    const float stp = (n > 1) ? 2.0 * span / float(n - 1) : 0.0;
+    const float lod = clamp(pfLod(max(rMin, stp * 0.6)), 0.0, lmax);
+    const vec2 dirA = (la > 1e-9) ? k.xy / la : vec2(1.0, 0.0);
+    float occ = 0.0;
+    for (int s = 0; s < 5; s++) {
+        if (s >= n) break;
+        const vec2 q = cubeUV(q0, uvF + dirA * ((-span + stp * float(s)) / Rt), lod, Rt);
+        const vec2 v = pfSmooth(q, lay, lod, nlv);
+        if (v.r < 0.002) continue;
+        occ += v.r * smoothstep(bias, bias + tw, zr - v.g / v.r * 4096.0);
+    }
+    occ /= float(n);
+    if (sh.cfg2.w > 0.0) {                                      // DC_SHADOW_GAPFADE=1 - как у shadowOccPF
+        const float rgap = max(shLpos(idx).w * sh.cfg2.w, 1.0);
+        occ *= clamp(1.0 - (zr - zb) / rgap, 0.0, 1.0);
+    }
+    return clamp(occ, 0.0, 1.0);
+}
 #endif
+// 29.11.2026: доля заслонённого света лампы слота idx - по кубической карте (ccfg.x) или по подогнанной, как было
+float shadowOcc(int idx, vec3 P, float biasK) {
+    return (sh.ccfg.x > 0.5) ? shadowOccCube(idx, P, biasK) : shadowOccPF(idx, P, biasK);
+}
 // сила света лампы в точке (для доли света): спад (1 - (d/R)^2)^2 и косинус с обтеканием wr
 float lampE(vec3 L, float R, float pw, vec3 P, vec3 N, float wr) {
     vec3 toL = L - P;
@@ -564,6 +974,115 @@ float lampE(vec3 L, float R, float pw, vec3 P, vec3 N, float wr) {
     float x = d / R, a = 1.0 - x * x;
     float ndl = (d > 1e-3) ? dot(N, toL / d) : 1.0;
     return pw * a * a * clamp((ndl + wr) / (1.0 + wr), 0.0, 1.0);
+}
+
+// 05.11.2026 (игрок: «иконок при быстрой смене оружия... там тоже ты можешь взять полутона. Чтобы они не выглядели такими
+// обрубленными, вырезанными»): ПОЛОСА БЫСТРЫХ СЛОТОВ (dc_quickslots.c qb_quad) - плашки, значки оружия и цифры, тексели игры
+// в 3-7 раз крупнее точки экрана, края - ступеньками. Сглаживание MLAA прямо в текселях: у границы текселя, ближней к точке,
+// берётся пролёт этой границы (до 16 текселей в каждую сторону); если на конце пролёта ступенька в один тексель (край уходит
+// на соседний ряд и идёт дальше), линия края идёт от середины ступеньки к середине пролёта - лесенка становится прямой.
+// Настоящий угол (перпендикулярный край длиннее текселя) и бугор (ступеньки на обоих концах в одну сторону) не трогаются -
+// форма значков и цифр остаётся. Переход - на ширину точки экрана (производные UV); у прозрачного края доля 1/4..3/4 -
+// тексель полупрозрачного прохода (режим 0 видеочипа, половина на половину), меньше - пусто. Окно квада: начало - UV первой
+// вершины (у обоих треугольников квада она одна), ширина - биты 14..19 флагов, высота - биты 15..20 поля CLUT x; вне окна -
+// прозрачно (соседний значок страницы не лезет в край). Первая проба 05.11 - xBR (Hyllian): пологие края плашек выходили
+// пилой, «1» и «4» оплывали - заменён. DC_QS_BAR_SMOOTH=0 (dc_quickslots.c) - флага нет, как было.
+// 05.11.2026 вечер (игрок: «у этих вот иконок черные вот эти края, черные точки, это на самом деле прозрачность»): тёмные
+// края плашек нарисованы художником под тёмный фон инвентаря (там их не видно), а на полосе поверх мира и светлых плашек это
+// чёрные точки и рамка. ⭐ 05.11 ночь (игрок: «тебе нужно превратить его было в градиент прозрачности, по сути... И обводку
+// вокруг значков оружия самого не нужно было вырезать»): правило - бит 21 поля CLUT y (dc_quickslots.c qb_quad), только
+// плашки: край сглажен под чёрное (тексель = цвет x покрытие), у текселя с пустотой сверху или снизу НЕПРОЗРАЧНОСТЬ = яркость /
+// яркость соседа с другой стороны (до 1), цвет - без затемнения (тексель / доля); доля едет в битах 16..23 текселя (uxP).
+// Полоса идёт конвейером 11 (предумноженная альфа, gpu_vk_raster.cpp dcvk_push_tri) - доля края MLAA и эта прозрачность
+// ложатся плавно, без «пусто / половина / целиком» режима 0. Значки (с чёрной обводкой) и цифры (с тенью) - как есть, только
+// MLAA. DC_QS_BAR_DARK=0 - правила нет.
+int g_uxMode = 0;
+float g_uxA = 1.0;          // 05.11 ночь: непрозрачность точки полосы (texelPath -> вывод прохода 2)
+uint uxRaw(int u, int v, ivec4 rc, int tpage, int cx, int cy) {
+    if (u < rc.x || v < rc.y || u >= rc.z || v >= rc.w) return 0u;
+    return sampleTexel(u, v, tpage, cx, cy);
+}
+float uxLum(uint t) { return float(t & 31u) + float((t >> 5) & 31u) + float((t >> 10) & 31u); }
+uint uxT(int u, int v, ivec4 rc, int tpage, int cx, int cy) {
+    const uint t = uxRaw(u, v, rc, tpage, cx, cy);
+    if (t == 0u || g_uxMode != 2) return t;
+    const uint a = uxRaw(u, v - 1, rc, tpage, cx, cy), b = uxRaw(u, v + 1, rc, tpage, cx, cy);
+    uint r = t;
+    if (a == 0u && b != 0u) r = b;
+    else if (b == 0u && a != 0u) r = a;
+    else return t;
+    const float c = uxLum(t) / max(uxLum(r), 1.0);
+    if (c >= 1.0) return t;
+    const uint al = uint(clamp(floor(c * 255.0 + 0.5), 1.0, 254.0));
+    const vec3 q = min(floor(vec3(float(t & 31u), float((t >> 5) & 31u), float((t >> 10) & 31u)) / c + 0.5), vec3(31.0));
+    return (t & 0x8000u) | uint(q.r) | (uint(q.g) << 5) | (uint(q.b) << 10) | (al << 16);
+}
+bool uxNe(uint a, uint b) {                // разные цвета: сумма разниц каналов в долях 5 бит от 5.4; прозрачный - от всех
+    if (a == b) return false;
+    if (a == 0u || b == 0u) return true;
+    const vec3 d = abs(vec3(float(a & 31u), float((a >> 5) & 31u), float((a >> 10) & 31u))
+                     - vec3(float(b & 31u), float((b >> 5) & 31u), float((b >> 10) & 31u)));
+    return d.r + d.g + d.b >= 5.4;
+}
+vec4 uxP(uint t) {                         // цвет с долей, предумноженный (прозрачный - 0; доля плашки - биты 16..23, uxT)
+    if (t == 0u) return vec4(0.0);
+    const uint al = (t >> 16) & 255u;
+    const float a = al != 0u ? float(al) / 255.0 : 1.0;
+    return vec4(t5to8(t) * a, a);
+}
+bool uxEH(int u, int y, ivec4 rc, int tp, int cx, int cy) {    // край между рядами y-1 и y в столбце u
+    return uxNe(uxT(u, y - 1, rc, tp, cx, cy), uxT(u, y, rc, tp, cx, cy));
+}
+bool uxEV(int x, int v, ivec4 rc, int tp, int cx, int cy) {    // край между столбцами x-1 и x в ряду v
+    return uxNe(uxT(x - 1, v, rc, tp, cx, cy), uxT(x, v, rc, tp, cx, cy));
+}
+// ступенька на конце x пролёта по границе рядов y: -0.5 вверх, +0.5 вниз, 0 - нет её или это угол
+float uxEndH(int x, int y, ivec4 rc, int tp, int cx, int cy) {
+    const bool up = uxEV(x, y - 1, rc, tp, cx, cy), dn = uxEV(x, y, rc, tp, cx, cy);
+    if (up == dn) return 0.0;
+    if (up) return uxEV(x, y - 2, rc, tp, cx, cy) ? 0.0 : -0.5;
+    return uxEV(x, y + 1, rc, tp, cx, cy) ? 0.0 : 0.5;
+}
+// то же на конце y пролёта по границе столбцов x: -0.5 влево, +0.5 вправо
+float uxEndV(int x, int y, ivec4 rc, int tp, int cx, int cy) {
+    const bool lf = uxEH(x - 1, y, rc, tp, cx, cy), rt = uxEH(x, y, rc, tp, cx, cy);
+    if (lf == rt) return 0.0;
+    if (lf) return uxEH(x - 2, y, rc, tp, cx, cy) ? 0.0 : -0.5;
+    return uxEH(x + 1, y, rc, tp, cx, cy) ? 0.0 : 0.5;
+}
+float uxLine(float h0, float h1, float t) {     // сдвиг края по пролёту (t 0..1): от середины ступенек к середине пролёта
+    if (h0 * h1 > 0.0) return 0.0;               // бугор - как есть
+    return h0 * max(0.0, 1.0 - 2.0 * t) + h1 * max(0.0, 2.0 * t - 1.0);
+}
+const int UX_RUN = 16;
+vec4 uiMlaa(vec2 uv, ivec4 rc, int tp, int cx, int cy, vec2 w) {
+    const int u = int(floor(uv.x)), v = int(floor(uv.y));
+    const vec4 own = uxP(uxT(u, v, rc, tp, cx, cy));
+    float cH = 0.0, cV = 0.0;
+    vec4 nH = own, nV = own;
+    const int y = (uv.y - float(v)) < 0.5 ? v : v + 1;      // граница рядов, ближняя к точке
+    if (uxEH(u, y, rc, tp, cx, cy)) {
+        int a = u, b = u + 1;
+        for (int k = 0; k < UX_RUN; k++) { if (!uxEH(a - 1, y, rc, tp, cx, cy)) break; a--; }
+        for (int k = 0; k < UX_RUN; k++) { if (!uxEH(b, y, rc, tp, cx, cy)) break; b++; }
+        const float h0 = uxEH(a - 1, y, rc, tp, cx, cy) ? 0.0 : uxEndH(a, y, rc, tp, cx, cy);
+        const float h1 = uxEH(b, y, rc, tp, cx, cy) ? 0.0 : uxEndH(b, y, rc, tp, cx, cy);
+        const float yl = float(y) + uxLine(h0, h1, (uv.x - float(a)) / float(b - a));
+        if (v == y) { cH = clamp((yl - uv.y) / w.y + 0.5, 0.0, 1.0); nH = uxP(uxT(u, y - 1, rc, tp, cx, cy)); }
+        else        { cH = clamp((uv.y - yl) / w.y + 0.5, 0.0, 1.0); nH = uxP(uxT(u, y, rc, tp, cx, cy)); }
+    }
+    const int x = (uv.x - float(u)) < 0.5 ? u : u + 1;      // граница столбцов, ближняя к точке
+    if (uxEV(x, v, rc, tp, cx, cy)) {
+        int a = v, b = v + 1;
+        for (int k = 0; k < UX_RUN; k++) { if (!uxEV(x, a - 1, rc, tp, cx, cy)) break; a--; }
+        for (int k = 0; k < UX_RUN; k++) { if (!uxEV(x, b, rc, tp, cx, cy)) break; b++; }
+        const float h0 = uxEV(x, a - 1, rc, tp, cx, cy) ? 0.0 : uxEndV(x, a, rc, tp, cx, cy);
+        const float h1 = uxEV(x, b, rc, tp, cx, cy) ? 0.0 : uxEndV(x, b, rc, tp, cx, cy);
+        const float xl = float(x) + uxLine(h0, h1, (uv.y - float(a)) / float(b - a));
+        if (u == x) { cV = clamp((xl - uv.x) / w.x + 0.5, 0.0, 1.0); nV = uxP(uxT(x - 1, v, rc, tp, cx, cy)); }
+        else        { cV = clamp((uv.x - xl) / w.x + 0.5, 0.0, 1.0); nV = uxP(uxT(x, v, rc, tp, cx, cy)); }
+    }
+    return cH >= cV ? mix(own, nH, cH) : mix(own, nV, cV);
 }
 
 // ===== РАЗБОР ТЕКСЕЛЯ (09.10.2026: вынесен из main в texelPath) ===================================================
@@ -679,7 +1198,7 @@ bool texelPath(const int flags, const int pass_blend, out vec3 rgb8, out vec3 al
         int iy = v_info.y, iz = v_info.z;
         int pw = int(pc.params.w + 0.5);
         bool true_color = (pw & 1) != 0;
-        bool tex_filter = (pw & 2) != 0;
+        bool tex_filter = texFilt();              // 02.11.2026: только 3D (texFilt)
         vec3 t8;
         bool hifont_done = false;
         if (v_rep >= 0) {                     // 06.10.2026: и в проходах свечения/отражения (меш из mods)
@@ -776,16 +1295,47 @@ bool texelPath(const int flags, const int pass_blend, out vec3 rgb8, out vec3 al
         }
         if (hifont_done || prev_done) {
             // done above
+        } else if ((flags & F_UIEDGE) != 0) {
+            // 05.11.2026: полоса быстрых слотов - края по MLAA (uiMlaa выше); окно квада, переход - в точку экрана
+            const ivec2 o = ivec2(floor(v_uvp + 0.5));
+            const ivec4 rc = ivec4(o.x, o.y, o.x + ((flags >> 14) & 63) + 1, o.y + ((iy >> 15) & 63) + 1);
+            const vec2 w = max(abs(g_dUx) + abs(g_dUy), vec2(1e-3));
+            g_uxMode = (iz >> 20) & 3;                // 05.11 вечер: тёмное - прозрачность (uxT)
+            const vec4 xc = uiMlaa(g_uv, rc, v_info.x, iy & 0x3FF, iz & 0x3FF, w);
+            if (pass_blend == 2) {                    // 05.11 ночь: проход с настоящей альфой (конвейер 11) - доля как есть
+                if (xc.a < 0.004) return false;
+                t8 = xc.rgb / xc.a;
+                g_uxA = min(xc.a, 1.0);
+                texel_blend = true;
+            } else {
+                if (xc.a < 0.25) return false;
+                t8 = xc.rgb / xc.a;
+                texel_blend = xc.a < 0.75;            // край - половина на половину с тем, что под ним
+            }
         } else if (tex_filter) {
             // DuckStation "Bilinear": filter AFTER palette decode, masking
             // fully-transparent texels out of the weight sum.
             float fu = g_uv.x - 0.5, fv = g_uv.y - 0.5;
             int u0 = int(floor(fu)), v0 = int(floor(fv));
             float du = fract(fu), dv = fract(fv);
+            if ((int(pc.params.w + 0.5) & P_TEXSHARP) != 0) {
+                const vec2 tpp = abs(g_dUx) + abs(g_dUy);           // texels per screen pixel (pixel derivatives)
+                if (tpp.x + tpp.y > 1e-6) {
+                    const vec2 k = clamp(tpp, vec2(1e-3), vec2(1.0));
+                    du = clamp((du - 0.5) / k.x + 0.5, 0.0, 1.0);
+                    dv = clamp((dv - 0.5) / k.y + 0.5, 0.0, 1.0);
+                }
+            }
             uint t00 = sampleWin(u0,     v0,     iy, iz, v_info.x);
             uint t10 = sampleWin(u0 + 1, v0,     iy, iz, v_info.x);
             uint t01 = sampleWin(u0,     v0 + 1, iy, iz, v_info.x);
             uint t11 = sampleWin(u0 + 1, v0 + 1, iy, iz, v_info.x);
+            if ((flags & F_OPAQ0) != 0) {             // 13.11.2026: Opaque студии - 0000 как 8000 (чёрный цвет, не дыра)
+                if (t00 == 0u) t00 = 0x8000u;
+                if (t10 == 0u) t10 = 0x8000u;
+                if (t01 == 0u) t01 = 0x8000u;
+                if (t11 == 0u) t11 = 0x8000u;
+            }
             float w00 = (1.0 - du) * (1.0 - dv) * (t00 != 0u ? 1.0 : 0.0);
             float w10 = du * (1.0 - dv)         * (t10 != 0u ? 1.0 : 0.0);
             float w01 = (1.0 - du) * dv         * (t01 != 0u ? 1.0 : 0.0);
@@ -803,6 +1353,7 @@ bool texelPath(const int flags, const int pass_blend, out vec3 rgb8, out vec3 al
         } else {
             vec2 tuv = texelUV();
             uint texel = sampleWin(int(tuv.x), int(tuv.y), iy, iz, v_info.x);
+            if (texel == 0u && (flags & F_OPAQ0) != 0) texel = 0x8000u;   // 13.11.2026: Opaque студии - чёрный цвет, как 8000
             if (texel == 0u) return false;            // fully transparent texel
             texel_blend = (texel & 0x8000u) != 0u;
             t8 = t5to8(texel);
@@ -842,17 +1393,53 @@ bool texelPath(const int flags, const int pass_blend, out vec3 rgb8, out vec3 al
 // 27.09 вечер: ШЕРОХОВАТЫЙ МЕТАЛЛ - рельеф из текстуры, блеск и шероховатость текселя (см. main). 25.10.2026: текст блока main
 // без изменений, main зовёт его там, где рельеф нужен.
 void metalRelief(const vec3 alb8, const vec3 v_vpt, const vec3 v_nrm, const vec3 dVx, const vec3 dVy, const vec2 dUx,
-                 const vec2 dUy, inout vec3 mN, inout float mShine, inout float mRough) {
+                 const vec2 dUy, const vec2 dRx, const vec2 dRy, inout vec3 mN, inout float mShine, inout float mRough) {
         const vec2 tuv = texelUV();
         const int tu = int(floor(tuv.x)), tv = int(floor(tuv.y));
         const int iy = v_info.y, iz = v_info.z;
         const vec3 LW = vec3(0.299, 0.587, 0.114) / 255.0;
+        // 08.12.2026 (игрок: «Спекулер, там, это вот все, что есть, когда материалы включаешь» - из HD): у текстуры из паков (v_rep)
+        // высоты рельефа - яркость самой HD-картинки: соседи на шаг её текселя (у дали - на точку экрана) вдоль осей u и v игры.
+        // Место в картинке линейно по UV игры: A = J_R * inv(J_U) по производным, au и av - UV картинки на тексель игры вдоль u и v.
+        // Перепад яркости между соседями - та же мера наклона, что у текселей игры; прозрачный сосед - как сама точка (как у игры).
+        // Зерно - по текселям картинки (у дали - клетками в точку экрана). DC_MAT_HD = false - по текселям игры, как было
+        bool useHd = false;
+        vec2 hu = vec2(0.0), hv = vec2(0.0);
+        ivec2 hcell = ivec2(0);
+        // +4096 у номера - сверка с маской живых лиц (gpu_vk_raster.cpp trep_tri: при HD-лицах - у всех картинок паков), сама картинка -
+        // младшие 12 бит; тексель живого лица - родной, как у цвета (выше, ветка v_rep >= 0)
+        const int ri = v_rep & 4095;
+        if (DC_MAT_HD && v_rep >= 0 && (v_rep < 4096 || !faceLive(tu, tv, iy, iz, v_info.x))) {
+            const float det = dUx.x * dUy.y - dUy.x * dUx.y;
+            if (abs(det) > 1e-12) {
+                const vec2 hts = vec2(textureSize(repTex[DC_REPI(ri)], 0));
+                const vec2 au = (dRx * dUy.y - dRy * dUx.y) / det, av = (dRy * dUx.x - dRx * dUy.x) / det;
+                const float lu = length(au * hts), lv = length(av * hts);                 // текселей картинки на тексель игры
+                const float fp = max(1.0, max(length(dRx * hts), length(dRy * hts)));     // и на точку экрана (не меньше одного)
+                if (lu > 1e-3 && lv > 1e-3) {
+                    hu = au * (fp / lu); hv = av * (fp / lv);
+                    hcell = ivec2(floor(g_ruv * hts / exp2(ceil(log2(fp)))));
+                    useHd = true;
+                }
+            }
+        }
         if (sh.mrg.y > 0.0) {
             const float hC = dot(alb8, LW);
-            const uint n0 = sampleWin(tu - 1, tv, iy, iz, v_info.x), n1 = sampleWin(tu + 1, tv, iy, iz, v_info.x);
-            const uint n2 = sampleWin(tu, tv - 1, iy, iz, v_info.x), n3 = sampleWin(tu, tv + 1, iy, iz, v_info.x);
-            const float hL = (n0 != 0u) ? dot(t5to8(n0), LW) : hC, hR = (n1 != 0u) ? dot(t5to8(n1), LW) : hC;
-            const float hU = (n2 != 0u) ? dot(t5to8(n2), LW) : hC, hD = (n3 != 0u) ? dot(t5to8(n3), LW) : hC;
+            float hL, hR, hU, hD;
+            if (useHd) {
+                const vec3 LH = vec3(0.299, 0.587, 0.114);
+                const vec4 q0 = textureGrad(repTex[DC_REPI(ri)], g_ruv - hu, dRx, dRy);
+                const vec4 q1 = textureGrad(repTex[DC_REPI(ri)], g_ruv + hu, dRx, dRy);
+                const vec4 q2 = textureGrad(repTex[DC_REPI(ri)], g_ruv - hv, dRx, dRy);
+                const vec4 q3 = textureGrad(repTex[DC_REPI(ri)], g_ruv + hv, dRx, dRy);
+                hL = (q0.a >= 0.5) ? dot(q0.rgb, LH) : hC; hR = (q1.a >= 0.5) ? dot(q1.rgb, LH) : hC;
+                hU = (q2.a >= 0.5) ? dot(q2.rgb, LH) : hC; hD = (q3.a >= 0.5) ? dot(q3.rgb, LH) : hC;
+            } else {
+                const uint n0 = sampleWin(tu - 1, tv, iy, iz, v_info.x), n1 = sampleWin(tu + 1, tv, iy, iz, v_info.x);
+                const uint n2 = sampleWin(tu, tv - 1, iy, iz, v_info.x), n3 = sampleWin(tu, tv + 1, iy, iz, v_info.x);
+                hL = (n0 != 0u) ? dot(t5to8(n0), LW) : hC; hR = (n1 != 0u) ? dot(t5to8(n1), LW) : hC;
+                hU = (n2 != 0u) ? dot(t5to8(n2), LW) : hC; hD = (n3 != 0u) ? dot(t5to8(n3), LW) : hC;
+            }
             // базис текстуры без касательных вершин (производные точки и UV): T — куда растёт u, B — куда растёт v
             const vec3 c2 = cross(dVy, v_nrm), c1 = cross(v_nrm, dVx);
             vec3 T = c2 * dUx.x + c1 * dUy.x, B = c2 * dUx.y + c1 * dUy.y;
@@ -869,12 +1456,40 @@ void metalRelief(const vec3 alb8, const vec3 v_vpt, const vec3 v_nrm, const vec3
         const float sat = (amx - amn) / max(amx, 1e-3);
         const float rust = clamp((a.r - max(a.g, a.b)) * 5.0, 0.0, 1.0) * smoothstep(0.12, 0.35, sat);   // рыжее — ржавчина
         const float grime = 1.0 - smoothstep(0.05, 0.28, dot(a, vec3(0.299, 0.587, 0.114)));             // тёмное — грязь
-        const uint hh = (uint(tu & 255) * 73856093u) ^ (uint(tv & 255) * 19349663u) ^ (uint(v_info.x & 0x1FF) * 83492791u);
+        const uint hh = useHd ? ((uint(hcell.x & 4095) * 73856093u) ^ (uint(hcell.y & 4095) * 19349663u) ^ (uint(ri & 0x1FF) * 83492791u))
+                              : ((uint(tu & 255) * 73856093u) ^ (uint(tv & 255) * 19349663u) ^ (uint(v_info.x & 0x1FF) * 83492791u));
         const float grain = float((hh >> 7) & 1023u) / 1023.0;
         mShine = max((1.0 - clamp(sh.mrg.z, 0.0, 1.0) * max(rust, 0.7 * grime)) * (1.0 + sh.mrg.w * (grain - 0.5)), 0.0);
         mRough = clamp(sh.mrg.x, 0.0, 1.0);
 }
 #endif
+
+// ===== БЛИКИ ПОД ПЕЛЕНОЙ ИГРЫ (08.12.2026 ночь, DC_SPEC_VEIL; gpu_vk_raster.cpp spec_veil_on, veil_collect) =====
+// Игрок (слот 33, шахта большого лифта ST60F): «пока они едут, спускаются на этом лифте, там есть движок, когда свет
+// включается, движок текстур или полигонов, стен». Свет в шахте игра включает затемнением: полноэкранный квад «вычитание»
+// (B - F), серость 224 -> 8 за 36 кадров. Основа пола под ним чёрная, а пиксель с бликом (до 255) - нет: блики проступали на
+// чёрном раньше пола. Полосы пелены на строке пикселя (vspare.x - сколько, veilV[i] = строка от, строка до (точки цели),
+// множитель, вычитание в долях 255) применяются к основе пикселя (base - без добавок материала); добавка (full - base)
+// гаснет в той же доле, что основа: где у консоли основа чёрная - чёрный и блик, где основа видна наполовину - блик тоже.
+// Вне полос и под одним «средним» (B/2 + F/2: добавка и так гаснет вдвое вместе с кадром) - без изменений.
+vec3 specUnderVeil(vec3 base, vec3 full) {
+    const int nv = int(sh.vspare.x + 0.5);
+    if (nv <= 0) return full;
+    vec3 b = base;
+    float m = 1.0, s = 0.0;
+    bool hit = false;
+    for (int i = 0; i < 4; i++) {
+        if (i >= nv) break;
+        const vec4 V = sh.veilV[i];
+        if (gl_FragCoord.y < V.x || gl_FragCoord.y >= V.y) continue;
+        b = max(b * V.z - vec3(V.w * 255.0), vec3(0.0));
+        m *= V.z; s += V.w; hit = true;
+    }
+    if (!hit || (s <= 0.0 && m > 0.0)) return full;
+    if (m <= 0.0) return base;                  // почти чёрная полоса (вычитание >= 0.9) - добавки нет совсем
+    const vec3 kf = clamp(b / max(base * m, vec3(1e-3)), vec3(0.0), vec3(1.0));
+    return base + (full - base) * kf;
+}
 
 void main() {
     int flags = v_info.w;
@@ -884,28 +1499,42 @@ void main() {
     g_dRx = dFdx(v_repuv); g_dRy = dFdy(v_repuv);   // производные — здесь, в однородном потоке (в цикле выборок их нет)
     gl_SampleMask[0] = gl_SampleMaskIn[0];          // пути с ранним выходом пишут кадр всем покрытым выборкам
 #endif
+#if !defined(DC_SAMPLE_SHADING) && !defined(DC_SAMPLE_LOOP) && !defined(DC_FX_PASS)
+    if (DC_MS_EDGE > 1) { g_dRx = dFdx(v_repuv); g_dRy = dFdy(v_repuv); }   // 17.11.2026: край MSAA (DC_MS_EDGE), однородный поток
+#endif
 
 #ifdef DC_FX_PASS
     // 25.09 вечер: проход отражения — только то, что выше пола (пол и всё под ним не отражается и не заслоняет)
     const int fxMode = int(pc.prevMap.w + 0.5);
-    if (fxMode == 2 && v_rfd < 3.0) discard;
+    if (fxMode == 2 && v_rfd < (sh.rfx.x > 0.0 ? sh.rfx.x : 3.0)) discard;   // 04.11.2026: порог - gpu_vk_raster.cpp s_rfCull (слот 23)
     vec3 v_vpt = vec3(0.0);              /* ниже в этом варианте не читаются: выход — сразу после разбора текселя */
+    const vec3 eyeV = vec3(0.0);
     vec3 v_nrm = vec3(0.0, 0.0, -1.0);
     vec3 dVx = vec3(0.0), dVy = vec3(0.0);
     vec2 dUx = vec2(0.0), dUy = vec2(0.0);
 #else
     // нормаль поверхности из производных видовой точки (18.09: по ней тень
     // не ложится на грани, отвёрнутые от лампы, и берётся смещение по наклону)
-    vec3 v_vpt = shadowViewPoint();      /* кадр B возвращает её в своё пространство */
+    vec3 v_vpt = ((v_info.w & F_HUDW) != 0) ? vec3(0.0) : shadowViewPoint();   /* кадр B возвращает её в своё пространство; 06.12: шкала здоровья (F_HUDW) - без света мира */
+    const vec3 eyeV = viewEye();         /* 10.11.2026: и глаз кадра B - туда же (взгляд = eyeV - v_vpt) */
     vec3 v_nrm = vec3(0.0, 0.0, -1.0);
     // 27.09 вечер: производные точки и UV — здесь, в однородном потоке (рельеф металла ниже; после discard и в ветвлениях
     // по текселю производные не определены)
     const vec3 dVx = dFdx(v_vpt), dVy = dFdy(v_vpt);
     const vec2 dUx = dFdx(v_uv), dUy = dFdy(v_uv);
+    const vec2 dRx = dFdx(v_repuv), dRy = dFdy(v_repuv);   // 08.12.2026: и места в HD-картинке паков (рельеф металла по ней)
     {
         vec3 nrm = cross(dVx, dVy);
         float nl = length(nrm);
-        if (nl > 1e-9) { nrm /= nl; v_nrm = (dot(nrm, v_vpt) > 0.0) ? -nrm : nrm; }
+        if (nl > 1e-9) { nrm /= nl; v_nrm = (dot(nrm, v_vpt - eyeV) > 0.0) ? -nrm : nrm; }
+    }
+    // 13.11.2026 ночь (игрок, слот 5, ST113: «сгладь нормальный ... трупа лежачего ... hard edges ... А надо smooth edges»): вещь из
+    // списка DC_SMOOTH_EDGES - вместо нормали грани гладкая нормаль вершины (gpu_vk_raster.cpp sm_nrm_frame, вид кадра A, как
+    // v_vpt): блики, отражение, свет светящихся текстур, тени и луна идут по ней плавно, без граней. Сторону она держит наружу;
+    // если смотрим на изнанку (нормаль грани к глазу с ней врозь) - разворот, как у нормали грани. DC_SMOOTH_NORMALS=0 - как было
+    if ((flags & F_SMOOTHN) != 0 && (flags & (F_DLATT | F_SUBST | F_UIEDGE)) == 0 && dot(v_cn, v_cn) > 0.25) {
+        const vec3 sn = normalize(v_cn);
+        v_nrm = (dot(sn, v_nrm) < 0.0) ? -sn : sn;
     }
 
     // Wireframe overlay (DC_WIREFRAME): flat green edges over the finished
@@ -996,7 +1625,8 @@ void main() {
         if (DC_MS_FULL != 0 && cov == DC_MS_FULL && (flags & F_DITHER) == 0 && v_rep < 0) {
             const bool twin = (flags & F_TWIN) != 0;
             if (!twin && (flags & F_TEXTURED) == 0) one = true;            // без текстуры - только цвет вершин
-            else if (twin || ((flags & F_HIFONT) == 0 && (int(pc.params.w + 0.5) & 2) == 0
+            else if ((flags & F_UIEDGE) != 0) one = true;                  // 05.11: полоса слотов - долю края считает uiMlaa
+            else if (twin || ((flags & F_HIFONT) == 0 && !texFilt()
                               && !(pc.prevMap.z > 0.5 && ((v_info.x >> 7) & 3) == 2))) {
                 g_uv = interpolateAtSample(v_uv, 0);
                 const ivec2 t0 = ivec2(twin ? g_uv : texelUV());
@@ -1010,6 +1640,7 @@ void main() {
         }
         // texelPath в шейдере один (два вызова - две копии кода, больше регистров): один тексель - один проход цикла
         vec3 rAcc = vec3(0.0), aAcc = vec3(0.0);
+        float uAcc = 0.0;                                                  // 05.11 ночь: доля полосы слотов (g_uxA)
         int nKeep = 0, keep = 0;
         for (int m = one ? 1 : cov; m != 0; m &= m - 1) {                   // 28.10: только покрытые выборки, по порядку
             const int s = findLSB(m);
@@ -1020,17 +1651,54 @@ void main() {
             }
             vec3 r, a; bool bt;
             if (!texelPath(flags, pass_blend, r, a, bt)) continue;
-            rAcc += r; aAcc += a; nKeep++; keep |= one ? cov : 1 << s;
+            rAcc += r; aAcc += a; uAcc += g_uxA; nKeep++; keep |= one ? cov : 1 << s;
             blend_this = bt;
         }
         if (nKeep == 0) discard;
         const float inv = 1.0 / float(nKeep);
-        rgb8 = rAcc * inv; alb8 = aAcc * inv;
+        rgb8 = rAcc * inv; alb8 = aAcc * inv; g_uxA = uAcc * inv;
         gl_SampleMask[0] = keep;
         g_uv = v_uv; g_col = v_color; g_ruv = v_repuv;   // дальше (рельеф металла) — точка пикселя
     }
 #else
+#if !defined(DC_SAMPLE_SHADING) && !defined(DC_FX_PASS)
+    // 17.11.2026: КРАЙ ПОЛИГОНА ПРИ MSAA (DC_MS_EDGE выше): покрыта часть выборок - UV в середине покрытых, тексель свой
+    if (DC_MS_EDGE > 1 && (flags & F_UIEDGE) == 0) {
+        const int msAll = (1 << DC_MS_EDGE) - 1;
+        const int msCov = gl_SampleMaskIn[0] & msAll;
+        if (msCov != 0 && msCov != msAll) {
+            vec2 so = vec2(0.0);
+            float sn = 0.0;
+            for (int m = msCov; m != 0; m &= m - 1) {
+                const int s = findLSB(m);
+                so += (DC_MS_EDGE == 2) ? MS_POS2[s & 1] : (DC_MS_EDGE == 4) ? MS_POS4[s & 3] : MS_POS8[s & 7];
+                sn += 1.0;
+            }
+            so = so / sn - vec2(0.5);
+            g_uv = v_uv + dUx * so.x + dUy * so.y;
+            g_ruv = v_repuv + g_dRx * so.x + g_dRy * so.y;
+        }
+    }
+#endif
     if (!texelPath(flags, pass_blend, rgb8, alb8, blend_this)) discard;
+#endif
+#ifdef DC_ZPRE
+    // 15.11.2026 (gpu_vk_raster.cpp DC_ZFIRST): ПРОХОД «СНАЧАЛА ГЛУБИНА» - dc_raster_zpre / dc_raster_sl_zpre. Всё выше - общий
+    // текст с основным проходом: те же отбрасывания и та же маска выборок; ниже у непрозрачного прохода (params.x = 0)
+    // отбрасываний нет. Цвет не пишется (маска записи цвета у конвейера 0), свет и материалы не считаются.
+    out_color = vec4(0.0);
+    return;
+#endif
+#ifndef DC_FX_PASS
+    // 05.11.2026 ночь: полоса быстрых слотов проходом 2 конвейера 11 (gpu_vk_raster.cpp dcvk_push_tri) - предумноженная альфа:
+    // доля края MLAA и прозрачность тёмных краёв плашек (uxT) - плавно. Свет и прочее интерфейсу не нужны.
+    if (pass_blend == 2 && (flags & F_UIEDGE) != 0) {
+        const vec3 uc = ((int(pc.params.w + 0.5) & 1) != 0) ? clamp(rgb8 / 255.0, 0.0, 1.0)
+                                                             : floor(clamp(rgb8, 0.0, 255.0) / 8.0) / 31.0;
+        const float ua = clamp(g_uxA, 0.0, 1.0);
+        out_color = vec4(uc * ua, ua);
+        return;
+    }
 #endif
 #ifndef DC_FX_PASS
     // 28.09.2026: DC_DBG_PRIM=4 — как 2 (Регина зелёная, прочая геометрия синяя, фон чёрный), но ПОСЛЕ настоящей выборки
@@ -1078,7 +1746,10 @@ void main() {
             // только долю ореола glow_self — лампа не выбеливается, вокруг ореол полной силой
             out_color = vec4(e, (glowTex && pc.prevRect.y > 0.0) ? 1.0 : 0.0);
         } else {
-            out_color = (charP || glowTex) ? vec4(rgb8 / 255.0, 1.0) : vec4(0.0);
+            // 21.11.2026 вечер (слот 33, ST307): вещь комнаты, у которой стоит живое существо (мёртвый раптор, которого едят компи), -
+            // своим цветом, как персонажи: её перевёрнутая копия была заслоном и резала их отражения на обрывки
+            const bool bodyP = (flags & F_REFLBODY) != 0 && (flags & (F_DITHER | F_DLATT | F_SUBST | F_UIEDGE)) == 0;
+            out_color = (charP || glowTex || bodyP) ? vec4(rgb8 / 255.0, 1.0) : vec4(0.0);
         }
         return;
     }
@@ -1097,6 +1768,11 @@ void main() {
     vec3 mN = v_nrm;          // нормаль с рельефом (у металла; прочим — нормаль грани)
     float mShine = 1.0;       // блеск текселя: 1 — чистый металл, меньше — ржавчина, грязь
     float mRough = 0.0;       // шероховатость (0 — как было)
+    // 15.11.2026 (gpu_vk_raster.cpp DC_LM_DARK): источники кадра, до которых полигону комнаты заведомо далеко (так пометила
+    // запечённая карта света) - их пропускает и свет светящихся текстур, и блик от них
+    uint lmDarkSkip = 0u;
+    // 15.11.2026 (DC_F_LMVS): источники света светящихся текстур и лампы бликов, достающие до полигона (dc_raster.vert)
+    uint lmGlMask = 0xFFFFFFFFu, lmSpMask = 0xFFFFFFFFu;
 #ifndef DC_LEAN   // 25.10.2026: the last safe level (s_rasterSafe 2) - only the texel, item glint and glass
 #ifndef DC_FX_PASS
     // 25.10.2026: рельеф считается там, где он нужен: с материалами - здесь, как было; без них (DC_F_MATER = false) его читает
@@ -1104,7 +1780,50 @@ void main() {
     const bool metalHere = !blend_this && v_vpt.z > 1.0 && (flags & (F_ACTOR | F_CHAR)) == 0 && (flags & F_TEXTURED) != 0 &&
         (flags & (F_SUBST | F_DITHER | F_TWIN)) == 0 && texMat(flags, v_info.x) == 2 &&
         (sh.mrg.x > 0.0 || sh.mrg.y > 0.0 || sh.mrg.z > 0.0 || sh.mrg.w > 0.0);
-    if (DC_F_MATER && metalHere) metalRelief(alb8, v_vpt, v_nrm, dVx, dVy, dUx, dUy, mN, mShine, mRough);
+    if (DC_F_MATER && metalHere) metalRelief(alb8, v_vpt - eyeV, v_nrm, dVx, dVy, dUx, dUy, dRx, dRy, mN, mShine, mRough);
+#endif
+
+    // ===== 10.11.2026 RELIGHT: СВОЙ СВЕТ КОМНАТЫ ВМЕСТО НАРИСОВАННОГО (gpu_vk_raster.cpp lm_relight_frame, lmb.y = 1) =====
+    // Игрок: «ты автоматически попробуй свет везде расставить и подменить типы... Как это в игре сделано. Текстурами и фейковым
+    // светом. Так ты сделай реальным светом». Полигон модели комнаты берёт свет из карты: лампы файла комнаты (RoomBake\lights),
+    // ambient и направленные, тени от стен - как вид Lit студии: тексель × свет, до 255/128. Новая карта входит за 0.5 с (lmc.w).
+    // Персонажи, двери и всё, что едет, полупрозрачное, светящиеся текстуры, экраны и полигоны без карты - нарисованный свет.
+    // Тени персонажей ложатся поверх (ниже), вспышка выстрела прибавляется, как была
+    bool relit = false;
+    bool rlOwn = false;                   // 11.11: свет пикселя - лампы relight (персонаж или место комнаты без карты)
+#ifndef DC_FX_PASS
+    if (DC_F_LIGHTS && sh.lmb.y != 0u && sh.lmc.x > 0.5 && v_lmid > 0u && v_vpt.z > 1.0 && !blend_this && (flags & F_TEXTURED) != 0 &&
+        (flags & (F_ACTOR | F_CHAR | F_RAW | F_TWIN | F_DITHER | F_SUBST | F_GLASS | F_FLAT2D | F_HIFONT | F_HIFONT2 | F_UIEDGE)) == 0 &&
+        ((v_info.x >> 23) & 1) == 0 && texMat(flags, v_info.x) != 7) {
+        const ivec2 tb = ivec2(int(v_lmid & 255u) * 4, int(v_lmid >> 8u));
+        const vec4 t0 = v_lmid == 65535u ? vec4(0.0) : texelFetch(lmPoly, tb, 0);   // 65535 - место, которое едет: карты нет
+        if (t0.w <= 0.5 && sh.lmdp[2].y > 0.5) {
+            rgb8 = mix(rgb8, rlObjLit(alb8, v_vpt, v_nrm), sh.lmc.w);       // 11.11 (задача E): те же лампы (rlObjLit выше)
+            rlOwn = true;
+        }
+        if (t0.w > 0.5) {
+            const vec4 t3 = texelFetch(lmPoly, tb + ivec2(3, 0), 0);
+            const vec3 pr = vec3(dot(sh.v2r[0].xyz, v_vpt) + sh.v2r[0].w, dot(sh.v2r[1].xyz, v_vpt) + sh.v2r[1].w,
+                                 dot(sh.v2r[2].xyz, v_vpt) + sh.v2r[2].w);
+            const vec3 eyeR = vec3(dot(sh.v2r[0].xyz, eyeV) + sh.v2r[0].w, dot(sh.v2r[1].xyz, eyeV) + sh.v2r[1].w,
+                                   dot(sh.v2r[2].xyz, eyeV) + sh.v2r[2].w);
+            if (t3.w < 0.0 || dot(t3.xyz, eyeR - pr) > 0.0) {             // t3.w < 0 - двусторонний: свет обеих сторон
+                const vec4 t1 = texelFetch(lmPoly, tb + ivec2(1, 0), 0);
+                const vec4 t2 = texelFetch(lmPoly, tb + ivec2(2, 0), 0);
+                const vec3 rel = pr - t0.xyz;
+                const vec2 st = clamp(vec2(dot(rel, t1.xyz), dot(rel, t2.xyz)), vec2(0.0), vec2(t0.w, abs(t3.w)));
+                const vec3 E = textureLod(lmTex, (vec2(t1.w, t2.w) + st) / vec2(textureSize(lmTex, 0)), 0.0).rgb;
+                rgb8 = mix(rgb8, min(alb8 * clamp(E, vec3(0.0), vec3(255.0 / 128.0)), vec3(255.0)), sh.lmc.w);
+                relit = true;
+            }
+        }
+    }
+    // 10.11.2026 ночь: персонажи - свет тех же ламп по гладкой нормали (rlChrLit выше); нетекстурные и «как есть» - свет игры
+    if (DC_F_LIGHTS && sh.lmb.y != 0u && sh.lmc.x > 0.5 && sh.lmdp[1].x > 0.5 && v_vpt.z > 1.0 && !blend_this && (flags & (F_ACTOR | F_CHAR)) != 0 &&
+        (flags & F_TEXTURED) != 0 && (flags & (F_RAW | F_SUBST | F_FLAT2D)) == 0 && dot(v_cn, v_cn) > 0.25) {
+        rgb8 = mix(rgb8, rlChrLit(alb8, (flags & F_ACTOR) != 0, v_vpt, eyeV, normalize(v_cn)), sh.lmc.w);
+        rlOwn = true;
+    }
 #endif
 
     // ===== ТЕНЬ ОТ ЛАМПЫ ИГРЫ (18.09.2026) =============================
@@ -1116,7 +1835,7 @@ void main() {
     // тени без зерна, лампы складываются по доле света (см. «ДОЛЯ СВЕТА»).
     float litMoon = 1.0;                  // 25.09 вечер: видна ли отсюда луна (её слой карты) — для лунного света ниже
     if (DC_F_SHADOW && sh.cfg.x > 0.5) {
-        int nL = min(int(sh.cfg.x + 0.5), 4);
+        int nL = min(int(sh.cfg.x + 0.5), 8);   // 27.11.2026 (слот 64): до 8 слоёв карты
         int dbg = int(sh.cfg.w + 0.5);
         vec3 vpt = v_vpt;
         if (vpt.z > 1.0) {
@@ -1146,37 +1865,59 @@ void main() {
                         // общий свет комнаты (spf.y) + лампы рядом (со своей тенью и без неё): тень одной лампы из нескольких
                         // светлее, где заслонены все — темнее всего. Прежде тени умножались, и каждая была тёмной, как одна.
                         const float wr = actor ? 0.5 : sh.sps.y;
-                        float Et = sh.spf.y;
-                        float Ei[4] = float[4](0.0, 0.0, 0.0, 0.0);
-                        for (int i = 0; i < nL; i++) {
-                            if (i == mL || sh.par[i].x <= 0.0) continue;
-                            Ei[i] = lampE(sh.lpos[i].xyz, sh.lpos[i].w, sh.spw[i], vpt, v_nrm, wr);
-                            Et += Ei[i];
+                        // 15.11.2026 (DC_F_OCC1, см. у констант): сначала - заслонён ли в этой точке свет хоть одной лампы
+                        float occ4[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                        bool anyOcc = !DC_F_OCC1;
+                        if (DC_F_OCC1) {
+                            for (int i = 0; i < nL; i++) {
+                                if (i == mL || shPar(i).x <= 0.0) continue;   // у такой лампы доля света - ноль (Ei ниже)
+                                occ4[i] = shadowOcc(i, vpt, bk);   // 29.11.2026: кубическая карта или подогнанная
+                                if (occ4[i] > 0.0) anyOcc = true;
+                            }
                         }
-                        const int nlo = int(sh.sps.x + 0.5);
-                        for (int j = 0; j < 8; j++) {
-                            if (j >= nlo) break;
-                            Et += lampE(sh.slp[j].xyz, sh.slp[j].w, sh.slw[j >> 2][j & 3], vpt, v_nrm, wr);
-                        }
+                        // ⭐ 20.11.2026 ночь (игрок: «есть два источника света, они расположены в разных местах, и между ними встает
+                        // персонаж, то эти два источника света, естественно, ослабляют тени, исходящие от персонажа, от каждого из
+                        // них. Они, это мультипликация, но на ослабление тени. Там, где... источники пересекаются и накладываются»):
+                        // каждая тень по-прежнему - лишь доля света своей лампы (свет других ламп её ослабляет), а там, где тени
+                        // разных ламп легли друг на друга, они УМНОЖАЮТСЯ: (1 - доля A) x (1 - доля B), а не 1 - A - B. Тени одной
+                        // лампы от двух тел - одна карта, объединение (20.11 вечер). rfx.y = 0 (DC_SHADOW_MUL=0) - сумма, как было.
+                        const bool shMul = sh.rfx.y > 0.5;
+                        float keep = 1.0;
                         float lost = 0.0;
-                        for (int i = 0; i < nL; i++) {
-                            if (i == mL) continue;
-                            const float share = sh.par[i].x * Ei[i] / max(Et, 1e-4);
-                            if (share < 0.003) continue;
-                            lost += share * shadowOccPF(i, vpt, bk);
+                        if (anyOcc) {
+                            float Et = sh.spf.y;
+                            float Ei[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                            for (int i = 0; i < nL; i++) {
+                                if (i == mL || shPar(i).x <= 0.0) continue;
+                                Ei[i] = lampE(shLpos(i).xyz, shLpos(i).w, shSpw(i), vpt, v_nrm, wr);
+                                Et += Ei[i];
+                            }
+                            const int nlo = int(sh.sps.x + 0.5);
+                            for (int j = 0; j < 8; j++) {
+                                if (j >= nlo) break;
+                                Et += lampE(sh.slp[j].xyz, sh.slp[j].w, sh.slw[j >> 2][j & 3], vpt, v_nrm, wr);
+                            }
+                            for (int i = 0; i < nL; i++) {
+                                if (i == mL) continue;
+                                const float share = shPar(i).x * Ei[i] / max(Et, 1e-4);
+                                if (share < 0.003) continue;
+                                const float oi = share * (DC_F_OCC1 ? occ4[i] : shadowOcc(i, vpt, bk));
+                                lost += oi;
+                                keep *= 1.0 - clamp(oi, 0.0, 1.0);
+                            }
                         }
-                        shade = clamp(1.0 - lost, 0.0, 1.0);
+                        shade = shMul ? keep : clamp(1.0 - lost, 0.0, 1.0);
                         if (mL >= 0 && mL < nL) {          // луна — как была: свой слабый свет и своя гладкая тень
                             const float li = (sh.mpf.x > 0.5) ? moonLitPF(mL, vpt, v_nrm) : shadowLit(mL, vpt, v_nrm, rot, bk);
                             litMoon = li;
-                            shade *= 1.0 - sh.par[mL].x * (1.0 - li);
+                            shade *= 1.0 - shPar(mL).x * (1.0 - li);
                         }
                     } else
                     for (int i = 0; i < nL; i++) {
                         float li = (i == mL && sh.mpf.x > 0.5) ? moonLitPF(i, vpt, v_nrm)   // 25.09 ночь: луна без шума
                                                                : shadowLit(i, vpt, v_nrm, rot, bk);
                         if (i == mL) litMoon = li;
-                        shade *= 1.0 - sh.par[i].x * (1.0 - li);
+                        shade *= 1.0 - shPar(i).x * (1.0 - li);
                     }
                 }
                 if (dbg == 7) {
@@ -1196,6 +1937,26 @@ void main() {
                     rgb8 = vec3(255.0 * clamp(suv.x, 0.0, 1.0),
                                 255.0 * clamp(suv.y, 0.0, 1.0),
                                 (d < 0.9999) ? 255.0 : 0.0);
+                } else if (dbg == 8) {
+                    // 28.11.2026 (слот 64): где кончается поле карты луны - внутри зелёным, за краем красным (поверх множителя тени)
+                    const int mLd = (sh.mdir.w > -0.5) ? int(sh.mdir.w + 0.5) : -1;
+                    bool inM = false;
+                    if (mLd >= 0) {
+                        vec4 lpm = shVP(mLd) * vec4(vpt, 1.0);
+                        if (lpm.w > 0.0) { vec2 mu = lpm.xy / lpm.w * 0.5 + 0.5; inM = mu.x > 0.0 && mu.x < 1.0 && mu.y > 0.0 && mu.y < 1.0; }
+                    }
+                    rgb8 = vec3(255.0 * shade) * (inM ? vec3(0.55, 1.0, 0.55) : vec3(1.0, 0.45, 0.45));
+                } else if (dbg == 9) {
+                    // 29.11.2026 (слот 64): кубические карты - слой 0 целиком в левом квадрате экрана (четверти - грани), светлое - ближе
+                    const vec2 mq = gl_FragCoord.xy / 1080.0;
+                    if (mq.x < 1.0 && mq.y < 1.0) {
+                        const float dd = texture(shadowMap, vec3(mq, 0.0)).r;
+                        const float zz = (dd >= 1.0) ? 1e9 : sh.ccfg.w / max(sh.ccfg.z - dd, 1e-6);
+                        rgb8 = vec3(255.0 * clamp(1.0 - zz / 24000.0, 0.0, 1.0), (dd < 1.0) ? 60.0 : 0.0, 0.0);
+                    }
+                } else if (dbg == 10) {
+                    // 29.11.2026 (слот 64): доля заслонённого по кубической карте - лампа слота 0 красным, 1 зелёным, 2 синим
+                    rgb8 = rgb8 * 0.35 + 255.0 * vec3(shadowOcc(0, vpt, 1.0), shadowOcc(1, vpt, 1.0), shadowOcc(2, vpt, 1.0));
                 } else if (dbg == 4) {
                     rgb8 = vec3(255.0 * shade);     // чистый множитель тени
                 } else if (dbg == 3) {
@@ -1232,29 +1993,30 @@ void main() {
         // (обтекание = −1 − mcol.w).
         const bool chrL = (flags & (F_ACTOR | F_CHAR)) != 0;
         const bool mSm = sh.mcol.w >= 0.0;
-        float mndl = (chrL && mSm) ? 0.5 * dot(-normalize(v_vpt), sh.mdir.xyz) : dot(v_nrm, sh.mdir.xyz);
+        float mndl = (chrL && mSm) ? 0.5 * dot(normalize(eyeV - v_vpt), sh.mdir.xyz) : dot(v_nrm, sh.mdir.xyz);
         float mwr = mSm ? sh.mcol.w : (-1.0 - sh.mcol.w);
         if (chrL) mwr = max(mwr, 0.5);   // персонажи: грани грубые, свет их обтекает
         float mlam = clamp((mndl + mwr) / (1.0 + mwr), 0.0, 1.0);
-        rgb8 = min(rgb8 + alb8 * sh.mcol.rgb * (mlam * litMoon), vec3(255.0));
+        const float mRl = ((relit || rlOwn) && sh.lmb.w == 0u) ? 1.0 - sh.lmc.w : 1.0;   // 10.11 (relight): направленный свет уже в карте
+        rgb8 = min(rgb8 + alb8 * sh.mcol.rgb * (mlam * litMoon * mRl), vec3(255.0));
     }
 
     // ===== ВСПЫШКА ВЫСТРЕЛА / ВЗРЫВА КАК СВЕТ (25.09.2026) =====
     // Точечный источник на кадр-два (pt_renderer.c dc_flash_frame): поверхность получает свой цвет × свет со спадом
     // (1 - d/R)^2 и по нормали из производных — грань, отвёрнутая от вспышки, почти не светится. Складывается ПОСЛЕ тени
     // лампы (это другой источник). Только то, у чего есть глубина (не интерфейс и не текст), и не смешиваемые тексели.
-    if (sh.flp.w > 0.0 && v_vpt.z > 1.0 && !blend_this) {
+    if (DC_F_LIGHTS && sh.flp.w > 0.0 && v_vpt.z > 1.0 && !blend_this) {
         vec3 toF = sh.flp.xyz - v_vpt;
         float fd = length(toF);
         if (fd < sh.flp.w) {
 #ifndef DC_FX_PASS
-            if (!DC_F_MATER && DC_F_FLASH_RELIEF && metalHere) metalRelief(alb8, v_vpt, v_nrm, dVx, dVy, dUx, dUy, mN, mShine, mRough);
+            if (!DC_F_MATER && DC_F_FLASH_RELIEF && metalHere) metalRelief(alb8, v_vpt - eyeV, v_nrm, dVx, dVy, dUx, dUy, dRx, dRy, mN, mShine, mRough);
 #endif
             float fa = 1.0 - fd / sh.flp.w;
             fa *= fa;
             // 28.09: персонаж (flc.w ≥ 0) — средняя нормаль видимой стороны, как у луны: без граней полигонов
             const bool fChr = (flags & (F_ACTOR | F_CHAR)) != 0, fSm = sh.flc.w >= 0.0;
-            float ndl = (fd <= 1e-3) ? 1.0 : (fChr && fSm) ? 0.5 * dot(-normalize(v_vpt), toF / fd)
+            float ndl = (fd <= 1e-3) ? 1.0 : (fChr && fSm) ? 0.5 * dot(normalize(eyeV - v_vpt), toF / fd)
                                                           : dot(mN, toF / fd);   /* 27.09 вечер: у металла — с рельефом */
             float wr = fSm ? sh.flc.w : (-1.0 - sh.flc.w);
             if (fChr) wr = max(wr, 0.5);   // персонажи: грани грубые, свет их обтекает
@@ -1270,10 +2032,108 @@ void main() {
     {
         const int ngl = int(sh.spare.x + 0.5) + int(sh.spare.w + 0.5);   /* 19.10: и источники 9..16 (glp2/glc2); 28.10: до 32 */
         const bool glowSelf = (flags & F_TEXTURED) != 0 && (flags & F_SUBST) == 0 && ((v_info.x >> 23) & 1) != 0;
-        if (DC_F_MATER && ngl > 0 && v_vpt.z > 1.0 && !blend_this && !glowSelf) {
+        if (DC_F_MATER && (ngl > 0 || sh.lmc.x > 0.5) && v_vpt.z > 1.0 && !blend_this && !glowSelf) {
             const bool chr = (flags & (F_ACTOR | F_CHAR)) != 0;
-            for (int i = 0; i < 32; i++) {
-                if (i >= ngl) break;
+            uint lmSkip = 0u;              // источники, чей свет этот пиксель уже взял из карты
+            float lmKeep = 1.0;            // их доля живого света, пока новая карта входит
+#ifndef DC_FX_PASS
+            // 09.11.2026 (пункт 3 игрока): полигон модели комнаты - свет светильников и тени от стен из карты, посчитанной один
+            // раз при запекании (gpu_vk_raster.cpp lm_bake); только лицевая сторона (запекалась она), лампы, чей свет сейчас не
+            // такой, как при запекании, - поправкой по маске видимости
+            if (DC_F_LMVS && sh.lmc.x > 0.5 && sh.lmb.y == 0u && !chr && v_lmid > 0u && v_lmid < 65535u) {
+                // 15.11.2026 (DC_LM_VERTEX): место в карте пришло из вершины - одно чтение карты
+                if (v_lmst.x == 1u) {
+                    const vec2 ac = clamp(v_lmuv, v_lmrc.xy, v_lmrc.zw);
+                    vec3 add = textureLod(lmTex, ac / vec2(textureSize(lmTex, 0)), 0.0).rgb * sh.lmc.y;
+                    const int nd = int(sh.lmc.z + 0.5);
+                    if (nd > 0) {                              // поправки ламп, чей свет сейчас не такой, как при запекании
+                        const uvec2 mk = texelFetch(lmMask, ivec2(ac), 0).rg;
+                        for (int k = 0; k < 8; k++) {
+                            if (k >= nd) break;
+                            const vec4 dc = sh.lmdc[k];
+                            const int b = int(dc.w + 0.5);
+                            const uint seen = b < 32 ? ((mk.x >> uint(b)) & 1u) : ((mk.y >> uint(b - 32)) & 1u);
+                            if (seen == 0u) continue;
+                            const vec4 dp = sh.lmdp[k];
+                            const vec3 toL = dp.xyz - v_vpt;
+                            const float d2 = dot(toL, toL);
+                            if (d2 >= dp.w * dp.w) continue;
+                            const float d = sqrt(d2);
+                            float fa = 1.0 - d / dp.w;
+                            fa *= fa;
+                            const float ndl = (d <= 1e-3) ? 1.0 : dot(mN, toL / d);
+                            add += dc.rgb * (fa * clamp((ndl + 0.25) / 1.25, 0.0, 1.0));
+                        }
+                    }
+                    rgb8 = min(rgb8 + alb8 * max(add, vec3(0.0)) * sh.lmc.w, vec3(255.0));
+                    lmSkip = sh.lmb.x;
+                    lmKeep = 1.0 - sh.lmc.w;
+                } else if (v_lmst.x == 3u && sh.lmc.x > 1.5) {  // лампы карты не достают (DC_LM_DARK, см. ниже)
+                    lmSkip = sh.lmb.x;
+                    lmKeep = 0.0;
+                    lmDarkSkip = sh.lmb.x;
+                }
+                if (v_lmst.x == 1u || v_lmst.x == 2u) { lmGlMask = v_lmst.y; lmSpMask = v_lmst.z; }
+            }
+            if (!DC_F_LMVS && sh.lmc.x > 0.5 && sh.lmb.y == 0u && !chr && v_lmid > 0u && v_lmid < 65535u) {   // 10.11: lmb.y = 1 - карта relight (выше); 11.11: 65535 - карты нет
+                const ivec2 tb = ivec2(int(v_lmid & 255u) * 4, int(v_lmid >> 8u));
+                const vec4 t0 = texelFetch(lmPoly, tb, 0);
+                if (t0.w > 0.5) {
+                    const vec4 t3 = texelFetch(lmPoly, tb + ivec2(3, 0), 0);
+                    const vec3 pr = vec3(dot(sh.v2r[0].xyz, v_vpt) + sh.v2r[0].w, dot(sh.v2r[1].xyz, v_vpt) + sh.v2r[1].w,
+                                         dot(sh.v2r[2].xyz, v_vpt) + sh.v2r[2].w);
+                    const vec3 eyeR = vec3(dot(sh.v2r[0].xyz, eyeV) + sh.v2r[0].w, dot(sh.v2r[1].xyz, eyeV) + sh.v2r[1].w,
+                                           dot(sh.v2r[2].xyz, eyeV) + sh.v2r[2].w);
+                    if (dot(t3.xyz, eyeR - pr) > 0.0) {
+                        const vec4 t1 = texelFetch(lmPoly, tb + ivec2(1, 0), 0);
+                        const vec4 t2 = texelFetch(lmPoly, tb + ivec2(2, 0), 0);
+                        const vec3 rel = pr - t0.xyz;
+                        const vec2 st = clamp(vec2(dot(rel, t1.xyz), dot(rel, t2.xyz)), vec2(0.0), vec2(floor(t0.w), t3.w));   // 15.11: дробная часть t0.w - признак плоского полигона
+                        const vec2 ac = vec2(t1.w, t2.w) + st;
+                        vec3 add = textureLod(lmTex, ac / vec2(textureSize(lmTex, 0)), 0.0).rgb * sh.lmc.y;
+                        const uvec2 mk = texelFetch(lmMask, ivec2(ac), 0).rg;
+                        const int nd = int(sh.lmc.z + 0.5);
+                        for (int k = 0; k < 8; k++) {
+                            if (k >= nd) break;
+                            const vec4 dc = sh.lmdc[k];
+                            const int b = int(dc.w + 0.5);
+                            const uint seen = b < 32 ? ((mk.x >> uint(b)) & 1u) : ((mk.y >> uint(b - 32)) & 1u);
+                            if (seen == 0u) continue;
+                            const vec4 dp = sh.lmdp[k];
+                            const vec3 toL = dp.xyz - v_vpt;
+                            const float d2 = dot(toL, toL);
+                            if (d2 >= dp.w * dp.w) continue;
+                            const float d = sqrt(d2);
+                            float fa = 1.0 - d / dp.w;
+                            fa *= fa;
+                            const float ndl = (d <= 1e-3) ? 1.0 : dot(mN, toL / d);
+                            add += dc.rgb * (fa * clamp((ndl + 0.25) / 1.25, 0.0, 1.0));
+                        }
+                        rgb8 = min(rgb8 + alb8 * max(add, vec3(0.0)) * sh.lmc.w, vec3(255.0));
+                        lmSkip = sh.lmb.x;
+                        lmKeep = 1.0 - sh.lmc.w;
+                    }
+                } else if (t0.w < -0.5 && sh.lmc.x > 1.5) {
+                    // 15.11.2026 (игрок: «весь свет, материалы нужно запечь. Пусть они будут запеченными и не будут считаться»;
+                    // gpu_vk_raster.cpp DC_LM_DARK): ПОЛИГОН, ДО КОТОРОГО НЕ ДОСТАЁТ НИ ОДИН ЗАПЕЧЁННЫЙ СВЕТИЛЬНИК (в таблице карты
+                    // t0.w = -1; запас - допуски карты по месту и радиусу лампы, кадр это проверяет: lmc.x = 2). Свет этих
+                    // источников на нём - ноль в любой точке, и перебирать их незачем; прежде такой полигон (их большинство)
+                    // обходил все источники кадра, и каждый оказывался мимо
+                    lmSkip = sh.lmb.x;
+                    lmKeep = 0.0;
+                    lmDarkSkip = sh.lmb.x;
+                }
+            }
+#endif
+            // 10.11 (relight): свет светильников на таком полигоне - в лампах комнаты; пока карта входит - уходит вместе с нарисованным
+            if ((relit || rlOwn) && sh.lmb.z == 0u) { lmSkip = 0xFFFFFFFFu; lmKeep = 1.0 - sh.lmc.w; }
+            // 15.11.2026 (DC_LM_DARK, DC_LM_VERTEX): обходятся только источники, которым есть что дать этой точке - не взятые из
+            // карты и достающие до полигона (маска вершинной ступени). Порядок обхода и результат те же
+            const uint glAll = (ngl >= 32) ? 0xFFFFFFFFu : ((1u << uint(max(ngl, 0))) - 1u);
+            for (uint gm = glAll & lmGlMask & ((lmKeep < 0.001) ? ~lmSkip : 0xFFFFFFFFu); gm != 0u; gm &= gm - 1u) {
+                const int i = findLSB(gm);
+                float lk = 1.0;
+                if (((lmSkip >> uint(i)) & 1u) != 0u) lk = lmKeep;
                 const vec4 gP = glP(i);
                 vec3 toL = gP.xyz - v_vpt;
                 const float d2 = dot(toL, toL);
@@ -1291,7 +2151,7 @@ void main() {
                 float gw = gSm ? gC.w : (-1.0 - gC.w);
                 float wr = chr ? max(gw, 0.5) : gw;
                 float lam = clamp((ndl + wr) / (1.0 + wr), 0.0, 1.0);
-                rgb8 = min(rgb8 + alb8 * gC.rgb * (fa * lam), vec3(255.0));
+                rgb8 = min(rgb8 + alb8 * gC.rgb * (fa * lam * lk), vec3(255.0));
             }
         }
     }
@@ -1338,7 +2198,7 @@ void main() {
                 float mx = max(max(alb8.r, alb8.g), max(alb8.b, 1.0));
                 r.rgb *= mix(vec3(1.0), alb8 / mx, clamp(sh.rfm1.z, 0.0, 1.0));
             }
-            float cv = clamp(dot(normalize(-v_vpt), sh.rfp.xyz), 0.0, 1.0);
+            float cv = clamp(dot(normalize(eyeV - v_vpt), sh.rfp.xyz), 0.0, 1.0);
             float k = clamp(mstr * mix(1.0, 0.55, cv) * (1.0 - hgt / sh.rfc.z), 0.0, 1.0);
             rgb8 = min(rgb8 * (1.0 - k * clamp(r.a, 0.0, 1.0)) + r.rgb * 255.0 * k, vec3(255.0));
         }
@@ -1367,25 +2227,57 @@ void main() {
                 float mx = max(max(alb8.r, alb8.g), max(alb8.b, 1.0));
                 tint = mix(vec3(1.0), alb8 / mx, clamp(sh.msp2.z, 0.0, 1.0));
             }
-            const vec3 V = normalize(-v_vpt);
+            const vec3 V = normalize(eyeV - v_vpt);
             vec3 acc = vec3(0.0);
             const int nsp = int(sh.spare.z + 0.5);
-            for (int i = 0; i < 4; i++) {
-                if (i >= nsp) break;
-                vec3 toL = sh.spp[i].xyz - v_vpt;
-                float d = length(toL);
-                if (d >= sh.spp[i].w || d < 1e-3) continue;
-                vec3 L = toL / d;
-                float ndl = dot(N, L);
+            const float sal = sqrt(2.0 / (max(shin, 0.0) + 2.0));   // 09.11.2026: ширина лепестка как шероховатость (лампы с формой)
+            /* 09.11.2026: все лампы комнаты сразу (до 16), было 4 выбранных; 15.11.2026 (DC_LM_VERTEX): из них - достающие до полигона */
+            for (uint sm = ((1u << uint(clamp(nsp, 0, 16))) - 1u) & lmSpMask; sm != 0u; sm &= sm - 1u) {
+                const int i = findLSB(sm);
+                const vec4 sP = spP(i);
+                const vec4 sC = spC(i);
+                vec3 toL = sP.xyz - v_vpt;          // к точке источника, по которой лепесток
+                vec3 toN = toL;                     // к ближней к пикселю точке источника: досягаемость и горизонт
+                float en = 1.0;                     // большой источник - лепесток шире, пик ниже (яркость та же)
+                // 09.11.2026 (студия, lights.json): форма лампы в w цвета - остаток от 65536 - радиус сферы источника, частное - номер
+                // оси капсулы + 1 (spa); точка лепестка - ближняя к отражённому лучу точка отрезка, потом сферы (Karis 2013); w = 0 -
+                // точка, как было
+                if (sC.w > 0.5) {
+                    const vec3 Rv = reflect(-V, N);
+                    const float cs = floor(sC.w / 65536.0 + 1e-4);
+                    const float sr = sC.w - cs * 65536.0;
+                    if (cs > 0.5) {
+                        const vec3 ax = sh.spa[clamp(int(cs + 0.5) - 1, 0, 6)].xyz;
+                        const vec3 L0 = toL - ax, Ld = 2.0 * ax;
+                        const float ll = max(dot(Ld, Ld), 1e-6);
+                        toN = L0 + clamp(-dot(L0, Ld) / ll, 0.0, 1.0) * Ld;
+                        const float rl = dot(Rv, Ld);
+                        toL = L0 + clamp((dot(Rv, L0) * rl - dot(L0, Ld)) / max(ll - rl * rl, 1e-6), 0.0, 1.0) * Ld;
+                        en *= sal / min(sal + length(ax) / (2.0 * max(length(toL), 1.0)), 1.0);
+                    }
+                    if (sr > 0.5) {
+                        const vec3 cr = dot(toL, Rv) * Rv - toL;
+                        toL += cr * clamp(sr / max(length(cr), 1e-3), 0.0, 1.0);
+                        const float sa = sal / min(sal + sr / (2.0 * max(length(toL), 1.0)), 1.0);
+                        en *= sa * sa;
+                    }
+                }
+                const float d2 = dot(toN, toN);
+                if (d2 >= sP.w * sP.w || d2 < 1e-6) continue;
+                float d = sqrt(d2);
+                float ndl = dot(N, toN / d);
                 if (ndl <= 0.0) continue;
+                const float tl = length(toL);
+                vec3 L = (sC.w > 0.5 && tl > 1.0) ? toL / tl : toN / d;
                 float s = pow(max(dot(N, normalize(L + V)), 0.0), shin);
-                float fa = 1.0 - d / sh.spp[i].w;
-                acc += sh.spc[i].rgb * (s * fa * min(1.0, ndl * 4.0));
+                float fa = 1.0 - d / sP.w;
+                acc += sC.rgb * (s * fa * en * min(1.0, ndl * 4.0));
             }
             const int ngs = int(sh.spare.x + 0.5) + int(sh.spare.w + 0.5);   /* 19.10: и источники 9..16; 28.10: до 32 */
             if (sh.msp2.w > 0.0) {
-                for (int i = 0; i < 32; i++) {
-                    if (i >= ngs) break;
+                // 15.11.2026 (DC_LM_DARK, DC_LM_VERTEX): только источники, достающие до полигона; порядок тот же
+                for (uint gm = ((ngs >= 32) ? 0xFFFFFFFFu : ((1u << uint(max(ngs, 0))) - 1u)) & lmGlMask & ~lmDarkSkip; gm != 0u; gm &= gm - 1u) {
+                    const int i = findLSB(gm);
                     const vec4 gP = glP(i);
                     vec3 toL = gP.xyz - v_vpt;
                     const float d2 = dot(toL, toL);
@@ -1437,6 +2329,7 @@ void main() {
                 }
             }
             const vec3 add = tint * (acc * (kstr * 255.0) + vec3(env));
+            const vec3 c0 = min(rgb8, vec3(255.0));   // 08.12.2026: основа пикселя до добавок материала (specUnderVeil)
             if (oldSpec) {
                 rgb8 = min(rgb8 + add, vec3(255.0));
             } else {
@@ -1444,6 +2337,8 @@ void main() {
                 c = (envMul >= 1.0) ? c + c * (envMul - 1.0) * (1.0 - c / 255.0) : c * envMul;
                 rgb8 = clamp(c + min(add, vec3(255.0)) * (1.0 - c / 255.0), vec3(0.0), vec3(255.0));
             }
+            // 08.12.2026 ночь (DC_SPEC_VEIL): под затемнением и полосами игры добавка гаснет в доле основы пикселя
+            if (sh.rfx.z > 0.5) rgb8 = specUnderVeil(c0, rgb8);
         }
     }
 
@@ -1482,7 +2377,7 @@ void main() {
     if (pass_blend == 2 && (flags & F_GLASS) != 0) {
         const vec3 tint = clamp(rgb8 / 255.0, 0.0, 1.0);
         const vec3 gN = v_nrm;
-        const vec3 gV = (length(v_vpt) > 1e-3) ? normalize(-v_vpt) : vec3(0.0, 0.0, -1.0);
+        const vec3 gV = (length(v_vpt - eyeV) > 1e-3) ? normalize(eyeV - v_vpt) : vec3(0.0, 0.0, -1.0);
         const float ndv = clamp(abs(dot(gN, gV)), 0.0, 1.0);
         const float fres = pow(1.0 - ndv, 3.0);
         const vec3 al = clamp(alb8 / 255.0, 0.0, 1.0);           // метка — по цвету самой текстуры (материал листа его не трогает)
@@ -1498,6 +2393,34 @@ void main() {
         const vec3 body = tint * (0.70 + 0.55 * fres);
         const vec3 gc = body * ga + env * 0.45 * (1.0 - label) + vec3(spec) * (1.0 - 0.6 * label);
         out_color = vec4(clamp(gc, 0.0, 1.0), clamp(ga, 0.0, 1.0));
+        return;
+    }
+
+    // ===== КРОВЬ (13.11.2026, игрок, слот 5, ST113: «Найди в текстурах игры декали крови и у них ... переход с белого в черный
+    // это прозрачность, а не просто маска. То есть ты должен градиентом прозрачности это сделать ... А то сейчас она просто,
+    // супер обрезанный выглядит») ===== Полупрозрачная «средняя» текстура материала 6 (жидкость) приходит своим проходом
+    // (конвейер 11, params.x = 2, gpu_vk_raster.cpp dcvk_push_tri; DC_BLOOD_ALPHA=0 - как было). У PS1 каждый её тексель -
+    // половина на половину с полом, палитра - лесенка от почти чёрного к красному, край пятна - тёмный тексель и сразу дыра:
+    // тёмная обводка и срез ступеньками. Теперь прозрачность - доля яркости текселя от светлейшего цвета палитры (bloodAlpha,
+    // плавно между текселями): светлое - плотная кровь, тёмное тает в пол. Цвет - один тон крови на всё пятно: светлейший цвет
+    // палитры × цвет вершины (свет комнаты); с цветом самого текселя тёмные тексели ложились на пол серой грязью, а не тающей
+    // кровью (сверено макетом mock_alpha2 и кадром слота 5). Палитра не красная (вода, слизь) - половина на половину и цвет
+    // текселя, как было; непрозрачный тексель (бит 15 = 0) - целиком, своим цветом.
+    // Выход - предумноженная альфа (S + D·(1 − α)), альфа цели (маска SSAO) не трогается.
+    if (pass_blend == 2 && (flags & (F_GLASS | F_UIEDGE)) == 0) {
+        vec3 c8b = rgb8;
+        float ba = 1.0;
+        if (blend_this) {
+            vec3 pcol;
+            ba = bloodAlpha(pcol);
+            if (ba < 0.0) ba = 0.5;
+            else c8b = ((flags & F_BLOODDEC) != 0) ? min(g_col, vec3(255.0))      // 14.11: пятна ST204 - тон крови вершины
+                     : ((flags & F_RAW) != 0) ? pcol : min(pcol * g_col / 128.0, vec3(255.0));
+        }
+        if (ba < 0.002) discard;
+        const vec3 bc = ((int(pc.params.w + 0.5) & 1) != 0) ? clamp(c8b / 255.0, 0.0, 1.0)
+                                                             : floor(clamp(c8b, 0.0, 255.0) / 8.0) / 31.0;
+        out_color = vec4(bc * ba, ba);
         return;
     }
 #endif

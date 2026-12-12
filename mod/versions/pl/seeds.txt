@@ -1,0 +1,5 @@
+
+# pl: entries of the version's own code (tools/make_version.py, spec.SEEDS)
+80090BF4
+80042A54
+8007D5AC

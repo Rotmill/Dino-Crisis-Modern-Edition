@@ -98,13 +98,18 @@ static int s_ss_slot = -1;
  * 01.10.2026 вечер (игрок): «расширь количество квик сейвов до 50 (в сборке мода будет лимит в 10, пока что для себя
  * столько)» — дев: слоты 0..49 (quicksave20..49.dcss — новые файлы); DC_SS_SLOTS=20 — как было до сегодня. Релиз мода
  * (DCME_RELEASE) — ровно 10 слотов (0..9), переменная там не читается.
- * 13.10.2026 вечер (игрок): «количество квиксейвов сделай 50 штук, в релизной версии тоже» — релиз: 50 (0..49). */
+ * 13.10.2026 вечер (игрок): «количество квиксейвов сделай 50 штук, в релизной версии тоже» — релиз: 50 (0..49).
+ * 14.11.2026 (игрок): «расширь слоты квиксейвов до 100 штук вместо 50» - 100 (0..99), дев и релиз; DC_SS_SLOTS=50 - как было.
+ * 01.12.2026 вечер (игрок): «Расширь до 150 слоты быстрого сохранения. Это для билда игры. А то мне не хватает сейчас на полное
+ * прохождение» - 150 (0..149, quicksave100..149.dcss - новые файлы), дев и релиз; DC_SS_SLOTS=100 - как было.
+ * 02.12.2026 ночь (игрок: «Слотов нужно 100. То есть в Дэве 150 пусть остается, в релизе пусть будет 100 слотов») -
+ * релиз 100 (0..99), дев 150 как был. */
 static int ss_slots(void) {
 #ifdef DCME_RELEASE
-    return 50;
+    return 100;
 #else
     static int n = 0;
-    if (n <= 0) { const char* e = getenv("DC_SS_SLOTS"); n = e ? atoi(e) : 50; if (n < 1) n = 50; if (n > 100) n = 100; }
+    if (n <= 0) { const char* e = getenv("DC_SS_SLOTS"); n = e ? atoi(e) : 150; if (n < 1) n = 150; if (n > 150) n = 150; }
     return n;
 #endif
 }
@@ -190,6 +195,132 @@ static void all_modules_savestate(PsxSaveCtx* c, CPUState* cpu) {
     memcard_savestate(c);
 }
 
+/* ⭐ 15.11.2026 (проверка кода, находка E2; игрок: «пункт 3 добавь») - ОБРЕЗАННЫЙ КВИКСЕЙВ НЕ ГРУЗИТСЯ, ИГРА ИДЁТ ДАЛЬШЕ.
+ * Проверка до загрузки смотрела только заголовок (16 байт), а модули читают файл прямо в живую машину: файл кончился
+ * посреди чтения - машина уже наполовину заменена, вернуться некуда, окно «Quicksave N is damaged» и выход из игры
+ * (main.cpp, якорь загрузки). Запись с 18.10 атомарная, так что обрезанный файл приходит извне: копия между ПК, облако,
+ * сбой диска. Теперь до загрузки сверяется длина. Первое: файл не короче постоянной части - заголовка и всех модулей;
+ * она 5 351 842 байта у всех сейвов дева с 23.08 и у сейвов релиза v1.07 (новое состояние с 06.10 идёт хвостовыми
+ * кусками, иначе прежние сейвы перестали бы грузиться); если у сборки она другая, число поправляется по первой же
+ * записи или загрузке сеанса, со строкой в журнал. Второе: хвостовые куски после неё целы ('DCMP', 'DCMX', 'DCXA',
+ * 'DCNS' - заявленная длина не выходит за конец файла); обрезанный хвост раньше грузился молча - память модов и арена
+ * пакетов наполовину пустые. Кусок, которого эта сборка не знает, не судится. Не сошлось - строка в журнал и на экран,
+ * машина не тронута. DC_SS_SIZE_CHECK=0 - как было. */
+#define SS_FIXED_V1 5351842L
+static long s_ss_fixed = SS_FIXED_V1;
+static void ss_fixed_note(long n, const char* at) {
+    if (n <= 0 || n == s_ss_fixed) return;
+    fprintf(stderr, "savestate: the fixed part of a state is %ld bytes in this build (seen at a %s), the size check "
+                    "expected %ld - it goes by %ld from now on\n", n, at, s_ss_fixed, n);
+    s_ss_fixed = n;
+}
+static int ss_size_check_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_SS_SIZE_CHECK"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int ss_seek(FILE* f, long long pos) {
+#ifdef _WIN32
+    return _fseeki64(f, pos, SEEK_SET) == 0;
+#else
+    return fseek(f, (long)pos, SEEK_SET) == 0;
+#endif
+}
+/* ⭐ 15.11.2026 (проверка кода, находка E3; игрок: «Е3 делай») - КВИКСЕЙВ ДРУГОЙ ВЕРСИИ ДИСКА НЕ ГРУЗИТСЯ. В файле не было
+ * признака образа: сейв одной версии игры (в установщике их 19), положенный в папку другой, проходил проверку заголовка
+ * и заменял память данными чужой программы - дальше сбой или мусор без понятной причины. Теперь запись кладёт самым
+ * последним хвостовым куском метку 'DCVR' (16 байт: хеш программы игры с диска, её размер и адрес - bios_hle.c
+ * hle_game_id), а проверка до загрузки сверяет её со своей: не совпала - строка в журнал и на экран, машина не тронута.
+ * Сейв без метки (все прежние) грузится как раньше. Кусок стоит после 'DCNS': прежние сборки хвост дальше не читают.
+ * DC_SS_VERSION_CHECK=0 - метка не пишется и не сверяется, как было. */
+#define SS_VER_MAGIC 0x52564344u   /* 'DCVR' */
+/* ⭐ 01.12.2026 (слот 91, игрок: «Перезаход в комнату не должен все это сбрасывать, весь этот прогресс.»): метки «событие открыло
+ * предмет, предмет не взят» (pt_renderer.c, DC_PICKUP_KEEP_OPENED) - кусок 'DCPK' после 'DCVR'. Прежние сборки на нём
+ * останавливаются (неизвестный кусок - конец хвоста), так что сейв с ним они грузят как раньше. Загрузка ищет его обходом хвоста
+ * (ss_tail_find); нет куска - меток нет. */
+#define SS_PK_MAGIC 0x4B504344u    /* 'DCPK' */
+static int ss_version_check_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_SS_VERSION_CHECK"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+/* 0 - файл целый (или судить нечем); 1 - короче постоянной части; 2 - обрезан хвостовой кусок.
+ * size_out - сколько байт в файле, need_out - сколько нужно самое меньшее */
+static int ss_file_cut(FILE* f, long long* size_out, long long* need_out, uint32_t ver[4], int* ver_ok) {
+    long long size, pos;
+#ifdef _WIN32
+    size = _filelengthi64(_fileno(f));
+#else
+    if (fseek(f, 0, SEEK_END) != 0) return 0;
+    size = ftell(f);
+#endif
+    *size_out = size; *need_out = s_ss_fixed;
+    if (size < 0) return 0;
+    if (size < (long long)s_ss_fixed) return 1;
+    pos = s_ss_fixed;
+    for (int k = 0; k < 16 && pos < size; k++) {
+        uint32_t hdr[2];
+        if (size - pos < 8) { *need_out = pos + 8; return 2; }
+        if (!ss_seek(f, pos) || fread(hdr, sizeof hdr, 1, f) != 1) return 0;
+        pos += 8;
+        if (hdr[1] == 0) break;                              /* как загрузчик хвостов: пустой кусок - конец */
+        if (hdr[0] == 0x504D4344u) {                         /* 'DCMP': {u32 страница, 4096 байт}..., ~0 */
+            const uint32_t np = (hdr[1] + 4095u) / 4096u;
+            for (;;) {
+                uint32_t pg;
+                if (size - pos < 4) { *need_out = pos + 4; return 2; }
+                if (!ss_seek(f, pos) || fread(&pg, 4, 1, f) != 1) return 0;
+                pos += 4;
+                if (pg == 0xFFFFFFFFu) break;
+                if (pg >= np) return 0;                      /* не тот вид куска, что пишет эта сборка: не судим */
+                if (size - pos < 4096) { *need_out = pos + 4096; return 2; }
+                pos += 4096;
+            }
+        } else if (hdr[0] == 0x584D4344u || hdr[0] == 0x41584344u || hdr[0] == 0x534E4344u || hdr[0] == SS_VER_MAGIC ||
+                   hdr[0] == SS_PK_MAGIC) {
+            /* 'DCMX', 'DCXA', 'DCNS', 'DCVR', 'DCPK' (01.12) */
+            if (size - pos < (long long)hdr[1]) { *need_out = pos + (long long)hdr[1]; return 2; }
+            if (hdr[0] == SS_VER_MAGIC && hdr[1] == 16u && ver && ver_ok) {   /* 15.11 (E3): метка версии диска */
+                if (!ss_seek(f, pos) || fread(ver, 16, 1, f) != 1) return 0;
+                *ver_ok = 1;
+            }
+            pos += (long long)hdr[1];
+        } else break;                                        /* кусок, которого эта сборка не знает */
+    }
+    return 0;
+}
+/* ⭐ 01.12.2026 (слот 91): кусок magic хвоста квиксейва (обход с pos - конца постоянной части - как у ss_file_cut: 'DCMP' постранично,
+ * остальные известные куски - по длине; неизвестный кусок или длина 0 - конец). 1 - нашёлся и прочитан в buf (не длиннее cap). */
+static int ss_tail_find(FILE* f, long long pos, uint32_t magic, uint8_t* buf, uint32_t cap, uint32_t* n) {
+    *n = 0;
+    for (int k = 0; k < 16; k++) {
+        uint32_t hdr[2];
+        if (!ss_seek(f, pos) || fread(hdr, sizeof hdr, 1, f) != 1) return 0;
+        pos += 8;
+        if (hdr[1] == 0) return 0;
+        if (hdr[0] == magic) {
+            if (hdr[1] > cap || fread(buf, 1, hdr[1], f) != hdr[1]) return 0;
+            *n = hdr[1];
+            return 1;
+        }
+        if (hdr[0] == 0x504D4344u) {                         /* 'DCMP': {u32 страница, 4096 байт}..., ~0 */
+            const uint32_t np = (hdr[1] + 4095u) / 4096u;
+            for (;;) {
+                uint32_t pg;
+                if (!ss_seek(f, pos) || fread(&pg, 4, 1, f) != 1) return 0;
+                pos += 4;
+                if (pg == 0xFFFFFFFFu) break;
+                if (pg >= np) return 0;
+                pos += 4096;
+            }
+        } else if (hdr[0] == 0x584D4344u || hdr[0] == 0x41584344u || hdr[0] == 0x534E4344u || hdr[0] == SS_VER_MAGIC ||
+                   hdr[0] == SS_PK_MAGIC) {
+            pos += (long long)hdr[1];
+        } else return 0;
+    }
+    return 0;
+}
+
 /* ---- save ---------------------------------------------------------------- */
 static void savestate_do_save(CPUState* cpu, uint32_t target) {
     /* Deferred prims must land in VRAM before the VRAM snapshot. */
@@ -210,8 +341,16 @@ static void savestate_do_save(CPUState* cpu, uint32_t target) {
     PsxSaveCtx c = { f, 0, 0 };
     ss_bytes(&c, &h, sizeof(h));
     all_modules_savestate(&c, cpu);
+    if (!c.error) ss_fixed_note(ftell(f), "save");   /* 15.11: постоянная часть этой сборки - для проверки длины */
     { extern void memory_modram_save(FILE *f); if (!c.error) memory_modram_save(f); }   /* 06.10.2026: память модов — хвостом */
     { extern void dc_steer_diag_save(FILE *f); if (!c.error) dc_steer_diag_save(f); }   /* 06.10.2026: наше руление — последним ('DCNS') */
+    if (!c.error && ss_version_check_on()) {   /* 15.11.2026 (E3): метка версии диска - самым последним куском ('DCVR') */
+        extern void hle_game_id(uint32_t out[4]);
+        uint32_t v[6] = { SS_VER_MAGIC, 16u, 0, 0, 0, 0 };
+        hle_game_id(v + 2);
+        if (v[4] && fwrite(v, sizeof v, 1, f) != 1) c.error = 1;
+    }
+    { extern void dc_pickup_marks_save(FILE *f); if (!c.error) dc_pickup_marks_save(f); }   /* ⭐ 01.12.2026 (слот 91): 'DCPK' - после 'DCVR' */
     if (!dc_file_finish(f)) c.error = 1;   /* 18.10: ошибки записи хвоста и закрытия (полный диск) - тоже ошибка */
     if (c.error) {
         fprintf(stderr, "savestate: WRITE ERROR, state not saved\n");
@@ -220,7 +359,8 @@ static void savestate_do_save(CPUState* cpu, uint32_t target) {
         return;
     }
     if (!dc_replace_file(tmp, path)) {   /* 18.10: старый слот цел, пока новый не встал на его место */
-        fprintf(stderr, "savestate: could not replace %s, the old state is kept\n", path);
+        /* 15.11 (Q3): со словом failed - иначе фильтр журнала релиза строку не пропускал */
+        fprintf(stderr, "savestate: save failed - could not replace %s, the old state is kept\n", path);
         dc_osd("Quicksave %d: save failed", savestate_slot());
         remove(tmp);
         return;
@@ -244,11 +384,33 @@ static int savestate_validate_file(void) {
     int ok = fread(&h, sizeof(h), 1, f) == 1 &&
              h.magic == SS_MAGIC && h.version == SS_VERSION &&
              h.resume_pc != 0;
+    long long size = 0, need = 0;
+    uint32_t ver[4] = { 0, 0, 0, 0 }, mine[4] = { 0, 0, 0, 0 };
+    int ver_ok = 0;
+    int cut = ok ? ss_file_cut(f, &size, &need, ver, &ver_ok) : 0;   /* 15.11 (E2); заодно метка версии диска (E3) */
+    if (!ss_size_check_on()) cut = 0;
     fclose(f);
+    { extern void hle_game_id(uint32_t out[4]); hle_game_id(mine); }
+    const int alien = ok && !cut && ver_ok && mine[2] && ss_version_check_on() && memcmp(ver, mine, sizeof mine) != 0;
     if (!ok) {
-        fprintf(stderr, "savestate: %s is not a valid v%u state\n",
+        /* 15.11 (Q3): со словом failed - иначе фильтр журнала релиза строку не пропускал */
+        fprintf(stderr, "savestate: load failed - %s is not a valid v%u state\n",
                         savestate_path(), (unsigned)SS_VERSION);
         dc_osd("Quicksave %d can't be loaded", savestate_slot());
+    } else if (cut) {
+        fprintf(stderr, "savestate: load failed - %s is cut short: %lld bytes, %s needs at least %lld; nothing was "
+                        "loaded, the game goes on (DC_SS_SIZE_CHECK=0 - no check, as before)\n",
+                        savestate_path(), size, cut == 1 ? "a whole state" : "its last part", need);
+        dc_osd("Quicksave %d is damaged (the file is cut short) - not loaded", savestate_slot());
+        ok = 0;
+    } else if (alien) {
+        fprintf(stderr, "savestate: load failed - %s is from another version of the game disc (its program %08X%08X, %u "
+                        "bytes; this game's %08X%08X, %u bytes); nothing was loaded, the game goes on "
+                        "(DC_SS_VERSION_CHECK=0 - no check, as before)\n",
+                        savestate_path(), (unsigned)ver[1], (unsigned)ver[0], (unsigned)ver[2],
+                        (unsigned)mine[1], (unsigned)mine[0], (unsigned)mine[2]);
+        dc_osd("Quicksave %d is from another game version - not loaded", savestate_slot());
+        ok = 0;
     }
     return ok;
 }
@@ -258,6 +420,10 @@ static int savestate_validate_file(void) {
  * (dc_game_loaded) иначе не встаёт, и атлас шрифта / MODERN OPTIONS / широкий
  * кадр не включаются после Del во время BIOS. */
 int g_savestate_loads = 0;
+/* 08.12.2026 (слот 17): развёртка (s_frame_count) и комната последней загрузки снимка - окнам «сразу после загрузки», которые
+ * должны мерить игровое время, а не проходы своего цикла (цикл может стоять, пока идёт сцена) */
+uint64_t g_savestate_load_vb = 0;
+int g_savestate_load_room = -1;
 
 uint32_t savestate_do_load(CPUState* cpu) {
     FILE* f = fopen(savestate_path(), "rb");
@@ -269,9 +435,18 @@ uint32_t savestate_do_load(CPUState* cpu) {
         return 0;
     }
     g_savestate_loads++;
+    { extern uint64_t s_frame_count; g_savestate_load_vb = s_frame_count; }
     PsxSaveCtx c = { f, 1, 0 };
     all_modules_savestate(&c, cpu);
+    const long long tail0 = (long long)ftell(f);      /* 01.12: начало хвоста - для поиска 'DCPK' */
+    if (!c.error) ss_fixed_note(ftell(f), "load");   /* 15.11: постоянная часть этой сборки - для проверки длины */
     { extern void memory_modram_load(FILE *f); if (!c.error) memory_modram_load(f); }   /* 06.10.2026: память модов, если есть */
+    if (!c.error) {   /* ⭐ 01.12.2026 (слот 91): метки открытых предметов - из куска 'DCPK' (нет куска - меток нет) */
+        extern void dc_pickup_marks_load(const uint8_t *b, uint32_t n);
+        uint8_t pb[1024]; uint32_t pn = 0;
+        const int got = tail0 > 0 && ss_tail_find(f, tail0, SS_PK_MAGIC, pb, sizeof pb, &pn);
+        dc_pickup_marks_load(got ? pb : NULL, pn);
+    }
     fclose(f);
     if (c.error) {
         fprintf(stderr, "savestate: READ ERROR mid-load - state is torn, aborting\n");
@@ -281,6 +456,7 @@ uint32_t savestate_do_load(CPUState* cpu) {
 
     /* 14.09 вечер: комната из заголовка этого сейва (старые сейвы: 0 → неизвестно) */
     { extern void dc_room_set_id(int id); dc_room_set_id(h.reserved ? (int)h.reserved - 1 : -1); }
+    { extern int dc_room_current(void); g_savestate_load_room = dc_room_current(); }   /* 08.12: комната снимка (-1 - неизвестна) */
     { extern void dc_room_story_load(const char *savepath); dc_room_story_load(savestate_path()); }   /* 20.09: сюжетные подмены комнаты */
     {   /* 05.10: данные программы из mods (сейв мог быть сделан без мода) — снова поверх */
         extern int dc_mods_exe_run(int i, uint32_t *addr, const uint8_t **b, uint32_t *n);
@@ -288,6 +464,9 @@ uint32_t savestate_do_load(CPUState* cpu) {
         for (int i = 0; dc_mods_exe_run(i, &a, &b, &n); i++)
             for (uint32_t k = 0; k < n; k++) cpu->write_byte(a + k, b[k]);
     }
+    /* 28.11.2026: правки студии в блоке комнаты (зоны, скрипт, коллизия), сделанные после этого сейва, - тоже поверх
+     * (игрок: «Я поправил зону» - дверь ST30B из его слота 57; dc_mods.c dc_mods_room_edits_qs, DC_QS_ROOM_EDITS=0 - как было) */
+    { extern uint32_t dc_mods_room_edits_qs(void); dc_mods_room_edits_qs(); }
     /* Host-side teardown/fixups the module loaders can't do themselves. */
     psx_threads_reset();        /* stale BIOS-thread fibers are gone */
     pgxp_addr_reset();          /* float shadows from the pre-load timeline */
@@ -345,6 +524,33 @@ uint32_t savestate_do_load(CPUState* cpu) {
     }
     dc_osd("Quicksave %d loaded", savestate_slot());
     return h.resume_pc;
+}
+
+/* ⭐ 06.11.2026: DC_ROOM_CALC (main.cpp, pt_renderer.c dc_room_calc_run) - сейв для расчёта показа комнаты без экрана:
+ * только процессор, память и видеопамять (то, что читает обход комнаты); звук, привод, карты памяти и прочие модули не
+ * трогаются, файл только читается. 1 - загружен. */
+int savestate_load_calc(const char* path, CPUState* cpu) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "room calc: cannot open the base save %s\n", path); return 0; }
+    SsHeader h;
+    if (fread(&h, sizeof(h), 1, f) != 1 || h.magic != SS_MAGIC || h.version != SS_VERSION) {
+        fclose(f);
+        fprintf(stderr, "room calc: %s is not a quicksave of this version\n", path);
+        return 0;
+    }
+    g_savestate_loads++;
+    PsxSaveCtx c = { f, 1, 0 };
+    PsxSaveCtx* cp = &c;
+    cpu_savestate(cp, cpu);
+    SS_VAR(cp, psx_cycle_count);
+    memory_savestate(cp);
+    gpu_savestate(cp);
+    fclose(f);
+    if (c.error) { fprintf(stderr, "room calc: read error in %s\n", path); return 0; }
+    { extern void dc_room_set_id(int id); dc_room_set_id(h.reserved ? (int)h.reserved - 1 : -1); }
+    { extern void dc_room_story_load(const char *savepath); dc_room_story_load(path); }
+    fprintf(stderr, "room calc: base save %s loaded (room %d)\n", path, h.reserved ? (int)h.reserved - 1 : -1);
+    return 1;
 }
 
 /* ---- frame-boundary save trigger (debug_server_log_call_entry) ----------

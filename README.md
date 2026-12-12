@@ -12,6 +12,8 @@ A fan mod of Dino Crisis (PS1, 1999): the game is rebuilt from your own disc int
 
 Remove the game: `Uninstall.exe` in its folder.
 
+Portable: the game folder can be moved with the disc image in it.
+
 Without the setup window: download `DinoCrisisME_unpacked.zip` from Releases (the same files Setup carries), unpack it and run from that folder:
 
 ```
@@ -28,6 +30,7 @@ mod\tools\python\python.exe -I installer\dcme_install.py -DiscPath "D:\Dino Cris
 - Render resolution up to 4K, 30 to 1000 FPS
 - Many quality-of-life options
 - Keyboard and mouse or a gamepad, every button can be remapped
+- HD texture packs: unpack the pack into a folder in `mods\Third-Party Texture Packs` and start the game
 - Mod support: a mods folder the game picks up while running, and [Dino Crisis ME Studio](../../../Dino-Crisis-Studio) to export and replace characters, rooms, textures, sounds and videos
 
 ## How it works
@@ -50,9 +53,11 @@ Your own Dino Crisis disc image (Track 1 `.bin` or `.cue`), one of:
 | Dino Crisis (Italy) PAL | SLES-02210 | + `.sbi` |
 | Dino Crisis (Spain) PAL | SLES-02211 | + `.sbi` |
 | Dino Crisis (Japan) | SLPS-02180 | |
-| Dino Crisis, Russian translations | SLUS-00922 | the USA disc translated: VIT / Akella (also v2 and ViT v3), Vector, Golden Leon, Enterity, RGR Studio, Paradox |
+| Dino Crisis, Russian translations | SLUS-00922 | the USA disc translated: VIT / Akella (also v2 and ViT v3), Vector, Golden Leon, Enterity, RGR Studio, Paradox, Paradox / Akella |
 | Dino Crisis, Russian voice-over | SLPS-02180 | the Japanese disc, by SRU |
 | Dino Crisis, Arabic translation | SLPS-02180 | by abodora |
+| Dino Crisis, Brazilian Portuguese | SLUS-00922 | the USA disc patched with the fan translation v1.3 by Lion-Man, Master_Luc and ajkmetiuk |
+| Dino Crisis, Polish | SLUS-00922 | the USA disc patched with the fan translation 0.9.0-beta.1 by RetroFajne.pl |
 
 `.sbi` is the LibCrypt file of a PAL disc, next to the image (the same file DuckStation uses).
 
@@ -60,12 +65,14 @@ Windows 10 or 11, 64-bit, a graphics card with Vulkan.
 
 ## Known issues
 
-- Integrated graphics. At the first start the game turns its graphics down once: Shadows off, Ambient Occlusion Low, Anti-Aliasing SMAA. You can change them in Modern Options > Graphics.
+- Integrated graphics. At the first start the game turns its graphics down once: Shadows off, Ambient Occlusion Low, Anti-Aliasing SMAA, and Render Resolution 720p if it is still slow. You can change them in Modern Options > Graphics.
 - Windows 11 Smart App Control. If setup stops at "Recompiling the game to C", this Windows feature is probably on. It only lets through apps it already knows, and the game is built from your disc right on your PC, so to Windows it is a brand-new app. To install and play, set Smart App Control to Off (Windows Security > App & browser control > Smart App Control settings) and run setup again.
 
 ## Reporting a problem
 
 Send the log to the developer: `DinoCrisisME_log.txt` next to `DinoCrisisME.exe`, or `install-log.txt` in the install folder if setup stopped. Attach it to an [issue](../../issues), or use the Discord link in the game's main menu.
+
+The game runs slow: press F1 in the game, play the slow part, press F1 again and send `DinoCrisisME_perf.txt` (next to `DinoCrisisME.exe`) too.
 
 ## What is in this repository
 

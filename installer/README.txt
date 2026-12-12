@@ -1,4 +1,4 @@
-DINO CRISIS - Modern Edition v1.07
+DINO CRISIS - Modern Edition v1.08
 
 Dino Crisis (PS1) for Windows: over-the-shoulder camera, widescreen,
 modern graphics.
@@ -18,9 +18,13 @@ Your own Dino Crisis disc image (not included), one of:
   Dino Crisis (Japan)                  SLPS-02180
   Dino Crisis, Russian translations    SLUS-00922   the USA disc translated:
     VIT / Akella (also v2 and ViT v3), Vector, Golden Leon, Enterity,
-    RGR Studio, Paradox
+    RGR Studio, Paradox, Paradox / Akella
   Dino Crisis, Russian voice-over      SLPS-02180   the Japanese disc, by SRU
   Dino Crisis, Arabic translation      SLPS-02180   by abodora
+  Dino Crisis, Brazilian Portuguese    SLUS-00922   the USA disc patched with
+    the fan translation v1.3 by Lion-Man, Master_Luc and ajkmetiuk
+  Dino Crisis, Polish                  SLUS-00922   the USA disc patched with
+    the fan translation 0.9.0-beta.1 by RetroFajne.pl
 
 .sbi: the LibCrypt file of your PAL disc dump, next to the image (the same
 file DuckStation uses); the game says if it is the file of another disc.
@@ -45,7 +49,8 @@ INSTALL
 KNOWN ISSUES
 
   Integrated graphics. At the first start the game turns its graphics
-  down once: Shadows off, Ambient Occlusion Low, Anti-Aliasing SMAA.
+  down once: Shadows off, Ambient Occlusion Low, Anti-Aliasing SMAA,
+  and Render Resolution 720p if it is still slow.
   You can change them in Modern Options > Graphics.
 
   Windows 11 Smart App Control. If setup stops at "Recompiling the game
@@ -63,12 +68,18 @@ PROBLEMS
   DinoCrisisME_log.txt next to DinoCrisisME.exe, or install-log.txt in
   the install folder if setup stopped.
 
+  The game runs slow: press F1 in the game, play the slow part, press F1
+  again and send DinoCrisisME_perf.txt (next to DinoCrisisME.exe) too.
 
-Quicksave: F10 save, F9 or Del load, PageUp / PageDown slot (50 slots,
+
+Quicksave: F10 save, F7 or Del load, PageUp / PageDown slot (100 slots,
 data\quicksaves). To change the keys: MODERN OPTIONS > CONTROLS.
 Remove the game: Uninstall.exe in its folder (the saves and mods there go too).
+Portable: the game folder can be moved with the disc image in it.
 Mods: the mods folder next to DinoCrisisME.exe, made with Dino Crisis ME
 Studio (separate download). A downloaded mod: its folder into mods.
+HD texture packs: unpack the pack into a folder in
+mods\Third-Party Texture Packs and start the game.
 
 Dino Crisis belongs to Capcom. This is a fan mod, not made or endorsed by
 Capcom. Mod: MIT (LICENSE.txt). Recompiler framework: PolyForm

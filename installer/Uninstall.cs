@@ -88,7 +88,7 @@ static class Uninstall
     }
 
     static readonly string[] FILES = { "DinoCrisisME.exe", "SDL2.dll", "LICENSE.txt", "THIRD-PARTY.txt", "install-log.txt", "Uninstall.exe",
-                                       "DinoCrisisME_log.txt" };
+                                       "DinoCrisisME_log.txt", "DinoCrisisME_perf.txt" };   // 07.12.2026 (1.08): the recording of F1
     static readonly string[] DIRS = { "data", "mods", ".build-src" };
     const string TITLE = "Dino Crisis ME";
     static bool quiet = false;   // --quiet: no windows (tests, scripted removal)

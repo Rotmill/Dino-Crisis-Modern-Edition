@@ -149,11 +149,25 @@ static const LogKeep s_keep[] = {
     { "graphics: *", 4 },              /* 24.10.2026: the first start check - lowered for a weak graphics card or not (main.cpp) */
     { "vram: *", 12 },                 /* 24.10.2026: video memory in use and what the system gives (gpu_vk_raster.cpp, main.cpp) */
     { "mods: textures - all*", 1 },    /* 24.10.2026: the places for mod textures are fewer on Intel (gpu_vk_raster.cpp) */
-    /* the game and its data */
-    { "disc: *", 2 }, { "hle: own kernel*", 2 }, { "room library: * rooms*", 1 }, { "mods: game files *", 1 },
+    /* the game and its data (07.12.2026: disc 2 -> 4 - "disc: the image was not where it was", main.cpp, a moved folder) */
+    { "disc: *", 4 }, { "hle: own kernel*", 2 }, { "room library: * rooms*", 1 }, { "mods: game files *", 2 },
+    /* 15.11.2026 (v1.08, later): a room that grew with the mod's edits - whether its entry in the game's table of files
+     * was found (dc_mods.c big_table_patch); the second "mods: game files" line is of a disc whose directory hides them */
+    { "mods: rooms*the game's file table entry at *", 4 }, { "mods: rooms*its entry in the game's file table not found*", 4 },
     { "dc_settings: dc_user.cfg - *", 1 }, { "psxrecomp: *", 6 },
+    /* 15.11.2026 (v1.08): the rooms - which bake the first rooms took (pt_renderer.c bk_load), that the new room lighting
+     * is off and where the fixtures' light maps go (gpu_vk_raster.cpp) */
+    { "room bake: * pieces, *", 6 }, { "relight: the room's own light*", 1 }, { "lightbake: the maps*", 1 },
+    /* 15.11.2026 (v1.08, later): the rooms with the mod's own edits - the new pieces the room script keeps (pt_renderer.c
+     * sk_load) and the polygons whose black is a colour (po_load); how many rooms came from the program is in
+     * "mods: game files" above (dc_mods.c) */
+    { "room studio keep: *", 4 }, { "poly opaque: read once*", 1 },
     { "cdrom: subchannel*", 4 }, { "game: stopped for good*", 2 },   /* 23.10.2026: LibCrypt discs (cdrom.c, main.cpp) */
     /* 23.10.2026: does the machine keep up - frames per second, frames skipped to stay in real time, the sound running dry */
+    /* 02.11.2026 (v1.08): the performance recording (F1, dc_perfrec.cpp) - before "perf: *", so the lines of the play
+     * do not use up its budget; and where the threads went (dc_threads.c) */
+    { "perf: F1 *", 1 }, { "perf: recording*", 12 }, { "perf: the recording*", 2 }, { "perf: report parts*", 1 },
+    { "threads: *", 4 },
     { "perf: *", 30 }, { "audio: queue*", 12 }, { "preload: *", 1 },
     { "async: *", 34 }, { "[VKR] async*", 2 },   /* 29.10.2026: frames without waiting for the GPU (DC_VK_ASYNC=1) - next to every perf: line */
     { "tick frames: *", 16 },          /* 01.11.2026: at 120+ the tick frames go by the present job when the GPU does not keep up, and back (DC_HZ_JOB, main.cpp) */
@@ -164,6 +178,13 @@ static const LogKeep s_keep[] = {
     { "splash: closed*", 4 }, { "quit: leaving the game*", 1 },
     { "titlequit: *", 4 },             /* 24.10.2026: the exit item of the main menu - which line of which version, or why none */
     { "talk2: speech *", 6 },          /* 24.10.2026: is the speech on the disc the recording the faces were made for */
+    /* 02.11.2026 (v1.08): the cheats - is the exe USA v1.1, what the file and the menu turned on, what a cheat did */
+    { "cheats: the game*", 1 }, { "cheats: off*", 1 }, { "cheats: *", 40 },
+    { "screen filter: *", 4 },         /* 02.11.2026 (v1.08): Screen Filter of the SCREEN tab (main.cpp dc_frame_copy) */
+    /* 07.12.2026 (v1.08): the HD texture packs of mods\Third-Party Texture Packs (until 08.12 mods\Texture Packs),
+     * imported at the start by the import built into the program (dc_mods.c texpacks_run, runtime\texpacks) - its result
+     * and the totals first, so the lines of many packs do not use up their budget */
+    { "texpacks: the import returned *", 1 }, { "texpacks: texture packs: *", 4 }, { "texpacks: *", 60 },
     /* failures, wherever they come from */
     { "*FAILED*", 16 }, { "*failed*", 16 }, { "*VK_ERROR*", 8 }, { "*device lost*", 4 }, { "*not found*", 8 },
     { "*cannot *", 8 }, { "* error*", 8 }, { "*ERROR*", 8 },

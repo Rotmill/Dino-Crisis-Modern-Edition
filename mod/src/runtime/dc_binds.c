@@ -25,6 +25,8 @@ extern int g_dc_orig_mode;        /* memory.c */
 static int      s_layout[2][2];                                   /* [тип игры][устройство] — DCB_TPL_* */
 static int      s_have[2][2];                                     /* своя раскладка [тип игры][устройство] заведена */
 static int      s_cust[2][2][DCB_COUNT][DCB_MAX];                 /* [тип игры][устройство][действие][вход] */
+static unsigned char s_file_act[2][2][DCB_COUNT];                 /* 21.11: строка bind.* действия была в dc_user.cfg */
+static int      s_file_pend[2][2];                                /* 21.11: своя раскладка прочитана - сверить новые действия */
 static unsigned s_serial = 1;
 
 static int kb_1015(void) {
@@ -40,6 +42,45 @@ int dcb_kb_layout_1015(void) { return kb_1015(); }
 static int kb_cancel_q(void) {
     static int v = -1;
     if (v < 0) { const char *e = SDL_getenv("DC_KB_CANCEL_Q"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+/* ⭐ 19.11.2026 вечер (игрок: «В настройках раскладки Switch Ammo должно быть на F. Сейчас F используется для Action Confirm.
+ * Просто убери это из Action Confirm. На F должно быть Switch Ammo»): во всех шаблонах клавиатуры смена патронов - F (было T),
+ * действие - E / Enter (было E / F / Enter). Своя раскладка игрока (bind.* в dc_user.cfg) не меняется. DC_KB_AMMO_F=0 - как было */
+static int kb_ammo_f(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = SDL_getenv("DC_KB_AMMO_F"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+int dcb_kb_ammo_f(void) { return kb_ammo_f(); }
+/* ⭐ 21.11.2026 (игрок: «Сделай, чтобы отдельной кнопкой, допустим, на геймпаде это верхняя кнопка, а, Y или треугольник, если это
+ * PlayStation-овский геймпад, чтобы открывалась карта сразу... одним переходом... Без прокликиваний через меню... Назначь кнопку M
+ * на клавиатуре для карты»): действие Map во всех шаблонах - клавиатура M (снята с инвентаря), геймпад - верхняя кнопка (Y Xbox,
+ * △ PlayStation): у шаблонов Modern она снята с инвентаря (он остаётся на B), у Original (PS1 один в один) △ - и «назад»: в живом
+ * мире игра его не берёт, там он карта, на экранах и в окнах - назад, как был (main.cpp dc_map_button). DC_MAP_BUTTON=0 - как было:
+ * у карты нет кнопок, M и Y снова инвентарь, нажатие ничего не делает */
+static int map_btn(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = SDL_getenv("DC_MAP_BUTTON"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+int dcb_map_button(void) { return map_btn(); }
+/* ⭐ 07.12.2026 (игрок: «на F1 у нас вроде как есть запись... производительности. Так что перенеси кнопку быстрой загрузки
+ * QuickSave с F1 на F7»; до этого в тот же день - «F9 поменяй на F1»; отзыв на YouTube: F9 рядом с F10 - нажал загрузку
+ * вместо сохранения и потерял прогресс): быстрая загрузка - F7 и Del во всех шаблонах клавиатуры. Запись скорости
+ * (dc_perfrec, main.cpp) - F1, как с 02.11 (не назначается), F9 свободна и назначается. Своя раскладка (строки bind.* в dc_user.cfg)
+ * переходит на F7 один раз: Quick Load с F9 (шаблон до 07.12) или F1 (сборка 07.12 днём) читается как F7, пока в файле
+ * нет строки bind.qload_f7 (её пишет dcb_cfg_write перед раскладками): F9, назначенная потом заново, остаётся F9.
+ * DC_QLOAD_F7=0 - как было (загрузка F9 и Del, без перехода). Правка дня 07.12 на F1 - dc_binds.c.bak_1207b. */
+static int qload_f7(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = SDL_getenv("DC_QLOAD_F7"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int s_qload_mark = 0;                    /* 07.12: в dc_user.cfg есть строка bind.qload_f7 - переход уже сделан */
+static int qs_pad_orig(void) {                  /* 20.11 вечер: слоты на крестовине и у шаблона Modern оригинального типа */
+    static int v = -1;
+    if (v < 0) { const char *e = SDL_getenv("DC_QS_PAD_ORIG"); v = (e && *e == '0') ? 0 : 1; }
     return v;
 }
 
@@ -81,17 +122,59 @@ static int shoulder_dup(void) {
 static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
     int n = 0;
 #define ADD(c) do { if (n < DCB_MAX) o[n++] = (c); } while (0)
+    if (act == DCB_MAP) {                       /* 21.11: карта - M / верхняя кнопка геймпада во всех шаблонах (см. map_btn) */
+        if (map_btn()) ADD(dev == DCB_KB ? K(M) : PB(Y));
+        return n;
+    }
     if (DCB_IS_PROG(act)) {
         /* ⭐ 25.10.2026 вечер: быстрые сохранения - одни во всех шаблонах клавиатуры: F10, PgUp / PgDn, как было, загрузка -
          * Del и F9 (отзыв Lemenus: «there's no way to load it»); у геймпада своих кнопок нет - назначает игрок.
-         * 25.10 ночь: смена типа игры - O, как было */
+         * 25.10 ночь: смена типа игры - O, как было. 07.12.2026: загрузка - F7 и Del (qload_f7) */
         if (dev == DCB_KB) switch (act) {
             case DCB_QSAVE: ADD(K(F10)); break;
-            case DCB_QLOAD: ADD(K(F9)); ADD(K(DELETE)); break;
+            case DCB_QLOAD: ADD(qload_f7() ? K(F7) : K(F9)); ADD(K(DELETE)); break;
             case DCB_QSLOT_NEXT: ADD(K(PAGEUP)); break;
             case DCB_QSLOT_PREV: ADD(K(PAGEDOWN)); break;
             case DCB_GAMETYPE: ADD(K(O)); break;
+            /* 04.11.2026 (GitHub #19): быстрые слоты - колесо (в нашем типе; в оригинальном им выбирают цель), 1-4, T патроны,
+             * R перезарядка, H лечение */
+            case DCB_QW_NEXT: if (mode == DCB_MODERN) ADD(DCB_WHEEL_DOWN); break;
+            case DCB_QW_PREV: if (mode == DCB_MODERN) ADD(DCB_WHEEL_UP); break;
+            case DCB_QW_1: ADD(K(1)); break;    case DCB_QW_2: ADD(K(2)); break;
+            case DCB_QW_3: ADD(K(3)); break;    case DCB_QW_4: ADD(K(4)); break;
+            case DCB_QW_AMMO: ADD(kb_ammo_f() ? K(F) : K(T)); break; case DCB_QW_RELOAD: ADD(K(R)); break;
+            /* 04.11.2026 утро (игрок: «лечение... чтобы оно было назначено на Q. В игре, чтобы на Q персонаж лечился»):
+             * в современной раскладке Q - и лечение, и «назад» (△): в живом мире игра △ не берёт, а лечение там только и
+             * работает (dc_quickslots.c qs_can), на экранах и в окнах текста Q - назад, как было. В классической Q -
+             * разворот, там лечение - H. DC_KB_HEAL_Q=0 - H везде, как было */
+            case DCB_QW_HEAL: {
+                static int hq = -1;
+                if (hq < 0) { const char *e = SDL_getenv("DC_KB_HEAL_Q"); hq = (e && *e == '0') ? 0 : 1; }
+                if (hq && tpl == DCB_TPL_MODERN && kb_1015() && kb_cancel_q()) ADD(K(Q)); else ADD(K(H));
+                break; }
             default: break;
+        }
+        /* 04.11.2026: геймпад Modern нашего типа - крестовина у слотов, как в ремейках RE (в живом мире она уже не ходьба -
+         * main.cpp bc_pad; в меню и окнах текста листает, как была), X в прицеле - перезарядка.
+         * 04.11 вечер (игрок: полоса слотов вертикальная, «нажимаешь там вверх-вниз, это переключаешь»): оружие - вверх / вниз
+         * (вверх - слот выше), лечение - влево, патроны - вправо. DC_QS_PAD_UPDOWN=0 - как было (оружие влево / вправо) */
+        /* ⭐ 20.11.2026 вечер (игрок: «С современной раскладкой в оригинальном режиме ты добавь переключение оружия, это тоже на те
+         * же стрелки на депаде, так же, как и в модерн режиме. А в классической, да, пусть игрок сам настраивает»): шаблон Modern
+         * геймпада оригинального типа - та же крестовина у слотов и X в прицеле, что у нашего типа. В живом мире крестовина
+         * уходит слотам (main.cpp bc_pad), Регину ведёт левый стик (merge_controller_pad_b: «левый стик - движение всегда»); в
+         * меню, на экранах игры и в окнах текста крестовина листает, как была. Классический шаблон - без кнопок слотов.
+         * DC_QS_PAD_ORIG=0 - как было (у оригинального типа слотов на геймпаде нет). */
+        else if (tpl == DCB_TPL_MODERN && (mode == DCB_MODERN || qs_pad_orig())) {
+            static int ud = -1;
+            if (ud < 0) { const char *e = SDL_getenv("DC_QS_PAD_UPDOWN"); ud = (e && *e == '0') ? 0 : 1; }
+            switch (act) {
+            case DCB_QW_PREV: ADD(ud ? PB(DPAD_UP) : PB(DPAD_LEFT)); break;
+            case DCB_QW_NEXT: ADD(ud ? PB(DPAD_DOWN) : PB(DPAD_RIGHT)); break;
+            case DCB_QW_AMMO: ADD(ud ? PB(DPAD_RIGHT) : PB(DPAD_DOWN)); break;
+            case DCB_QW_HEAL: ADD(ud ? PB(DPAD_LEFT) : PB(DPAD_UP)); break;
+            case DCB_QW_RELOAD: ADD(PB(X)); break;
+            default: break;
+            }
         }
         return n;
     }
@@ -107,8 +190,8 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
             case DCB_QUICKTURN: ADD(K(Q)); ADD(K(X)); break;
             case DCB_AIM: ADD(MR); break;                         case DCB_FIRE: ADD(ML); break;
             case DCB_TARGET: if (orig) { ADD(DCB_WHEEL_UP); ADD(DCB_WHEEL_DOWN); ADD(DCB_MOUSE(SDL_BUTTON_MIDDLE)); ADD(K(B)); } break;
-            case DCB_ACTION: ADD(K(E)); ADD(K(F)); ADD(K(RETURN)); break;
-            case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); ADD(K(M)); break;
+            case DCB_ACTION: ADD(K(E)); if (!kb_ammo_f()) ADD(K(F)); ADD(K(RETURN)); break;
+            case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); if (!map_btn()) ADD(K(M)); break;
             case DCB_PAUSE: ADD(K(P)); break;                     case DCB_OPTIONS: ADD(K(BACKSPACE)); break;
             default: break;                                       /* отмена (Esc - всегда) */
             }
@@ -120,8 +203,8 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
             case DCB_QUICKTURN: ADD(K(X)); break;
             case DCB_AIM: ADD(MR); break;          case DCB_FIRE: ADD(ML); break;
             case DCB_TARGET: if (orig) { ADD(DCB_WHEEL_UP); ADD(DCB_WHEEL_DOWN); ADD(DCB_MOUSE(SDL_BUTTON_MIDDLE)); ADD(K(B)); } break;
-            case DCB_ACTION: ADD(K(E)); ADD(K(F)); ADD(K(RETURN)); break;
-            case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); ADD(K(M)); if (!kb_cancel_q()) ADD(K(Q)); break;
+            case DCB_ACTION: ADD(K(E)); if (!kb_ammo_f()) ADD(K(F)); ADD(K(RETURN)); break;
+            case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); if (!map_btn()) ADD(K(M)); if (!kb_cancel_q()) ADD(K(Q)); break;
             case DCB_CANCEL: if (kb_cancel_q()) ADD(K(Q)); break;   /* 01.11: Q - назад (и Esc - всегда) */
             case DCB_PAUSE: ADD(K(P)); break;      case DCB_OPTIONS: ADD(K(BACKSPACE)); break;
             default: break;                         /* бег переключением */
@@ -143,8 +226,8 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
         case DCB_QUICKTURN: ADD(K(Q)); ADD(K(X)); break;
         case DCB_AIM: ADD(MR); break;                         case DCB_FIRE: ADD(ML); break;
         case DCB_TARGET: ADD(DCB_WHEEL_UP); ADD(DCB_WHEEL_DOWN); ADD(DCB_MOUSE(SDL_BUTTON_MIDDLE)); ADD(K(B)); break;
-        case DCB_ACTION: ADD(K(E)); ADD(K(F)); ADD(K(RETURN)); break;
-        case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); ADD(K(M)); break;
+        case DCB_ACTION: ADD(K(E)); if (!kb_ammo_f()) ADD(K(F)); ADD(K(RETURN)); break;
+        case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); if (!map_btn()) ADD(K(M)); break;
         case DCB_PAUSE: ADD(K(P)); break;                     case DCB_OPTIONS: ADD(K(BACKSPACE)); break;
         default: break;                                       /* бег переключением, отмена (Esc - всегда) */
         }
@@ -160,7 +243,7 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
         case DCB_FIRE: ADD(DCB_PADT(1)); break;
         case DCB_TARGET: ADD(PB(RIGHTSHOULDER)); break;
         case DCB_ACTION: ADD(PB(A)); break;
-        case DCB_INVENTORY: ADD(PB(Y)); ADD(PB(B)); break;
+        case DCB_INVENTORY: if (!map_btn()) ADD(PB(Y)); ADD(PB(B)); break;
         case DCB_CANCEL: ADD(PB(B)); break;
         case DCB_PAUSE: ADD(PB(START)); break;     case DCB_OPTIONS: ADD(PB(BACK)); break;
         default: break;
@@ -172,8 +255,8 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
         case DCB_RUN: ADD(DCB_SHIFT); ADD(K(SPACE)); break;
         case DCB_QUICKTURN: ADD(K(X)); break;
         case DCB_AIM: ADD(MR); break;          case DCB_FIRE: ADD(ML); break;
-        case DCB_ACTION: ADD(K(E)); ADD(K(F)); ADD(K(RETURN)); break;
-        case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); ADD(K(M)); ADD(K(Q)); break;
+        case DCB_ACTION: ADD(K(E)); if (!kb_ammo_f()) ADD(K(F)); ADD(K(RETURN)); break;
+        case DCB_INVENTORY: ADD(K(TAB)); ADD(K(I)); if (!map_btn()) ADD(K(M)); ADD(K(Q)); break;
         case DCB_PAUSE: ADD(K(P)); break;      case DCB_OPTIONS: ADD(K(BACKSPACE)); break;
         default: break;                         /* бег переключением, смена цели, отмена (Esc — всегда) */
         }
@@ -187,7 +270,7 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
         case DCB_FIRE: ADD(DCB_PADT(1)); if (shoulder_dup()) ADD(PB(RIGHTSHOULDER)); break;
         case DCB_TARGET: if (!shoulder_dup()) ADD(PB(LEFTSHOULDER)); break;
         case DCB_ACTION: ADD(PB(A)); break;
-        case DCB_INVENTORY: ADD(PB(Y)); ADD(PB(B)); break;   /* B: в мире — инвентарь, на экранах игры — назад */
+        case DCB_INVENTORY: if (!map_btn()) ADD(PB(Y)); ADD(PB(B)); break;   /* B: в мире — инвентарь, на экранах игры — назад */
         case DCB_CANCEL: ADD(PB(B)); break;
         case DCB_PAUSE: ADD(PB(START)); break;     case DCB_OPTIONS: ADD(PB(BACK)); break;
         default: break;
@@ -254,11 +337,13 @@ void dcb_set_layout_dev(int mode, int dev, int tpl) {
 }
 void dcb_set_layout(int mode, int tpl) { dcb_set_layout_dev(mode, DCB_KB, tpl); dcb_set_layout_dev(mode, DCB_PAD, tpl); }
 
+static void cust_new_acts(int m, int d);
 int dcb_get(int mode, int dev, int act, int *out) {
     lay_init();
     const int m = (mode == DCB_ORIG) ? 1 : 0;
     if (act < 0 || act >= DCB_COUNT || dev < 0 || dev > 1) return 0;
     if (s_layout[m][dev] == DCB_TPL_CUSTOM && s_have[m][dev]) {
+        cust_new_acts(m, dev);
         int n = 0;
         for (int k = 0; k < DCB_MAX; k++) if (s_cust[m][dev][act][k]) out[n++] = s_cust[m][dev][act][k];
         return n;
@@ -286,13 +371,61 @@ static int kb_pair_pad_only(void) {
 }
 static int shared_pair(int a, int b, int dev) {
     if ((a == DCB_ACTION && b == DCB_FIRE) || (a == DCB_FIRE && b == DCB_ACTION)) return 1;
+    /* 21.11: △ шаблона Original - карта в живом мире и «назад» на экранах (main.cpp dc_map_button), только у геймпада */
+    if (dev == DCB_PAD && ((a == DCB_MAP && b == DCB_CANCEL) || (a == DCB_CANCEL && b == DCB_MAP))) return 1;
     if (dev == DCB_KB && kb_pair_pad_only()) return 0;
     return (a == DCB_INVENTORY && b == DCB_CANCEL) || (a == DCB_CANCEL && b == DCB_INVENTORY);
+}
+
+/* ⭐ 21.11.2026: своя раскладка из dc_user.cfg, записанная до появления действия (карта): у действия без строки в файле - входы
+ * шаблона по умолчанию (dcb_cfg_read), а в файле тот же вход мог остаться у действия, которому его давал шаблон прежде (M и Y -
+ * у инвентаря: у игрока своя раскладка клавиатуры нашего типа - копия шаблона с Tab / I / M). Такой вход переходит новому
+ * действию, как при смене шаблона; вход, который игрок сам отдал другому действию, остаётся у него, а новое действие его не
+ * получает. Раз на прочтение файла. DC_BIND_NEW_TAKE=0 - как было (вход и у прежнего действия, и у нового) */
+static int new_take(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = SDL_getenv("DC_BIND_NEW_TAKE"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int act_prev_owner(int a) { return a == DCB_MAP ? DCB_INVENTORY : -1; }   /* кому шаблон давал вход до появления a */
+static void cust_new_acts(int m, int d) {
+    if (!s_file_pend[m][d]) return;
+    s_file_pend[m][d] = 0;
+    if (!new_take() || !s_have[m][d]) return;
+    for (int a = 0; a < DCB_COUNT; a++) {
+        if (s_file_act[m][d][a]) continue;                      /* строка действия была в файле - его не трогаем */
+        int *na = s_cust[m][d][a];
+        for (int k = 0; k < DCB_MAX; k++) {
+            const int code = na[k];
+            if (!code) continue;
+            int drop_new = 0;
+            for (int b = 0; b < DCB_COUNT; b++) {
+                if (b == a || !s_file_act[m][d][b] || shared_pair(a, b, d)) continue;
+                int *c = s_cust[m][d][b];
+                for (int j = 0; j < DCB_MAX; j++) {
+                    if (c[j] != code) continue;
+                    if (b == act_prev_owner(a)) {               /* вход шаблона прежде - переходит новому действию */
+                        for (int i = j; i < DCB_MAX - 1; i++) c[i] = c[i + 1];
+                        c[DCB_MAX - 1] = 0; j--;
+                        fprintf(stderr, "binds: %s %s your layout predates '%s' - its input 0x%03X moved from '%s'\n",
+                                m ? "original" : "modern", d ? "pad" : "kb", dcb_act_title(a), code, dcb_act_title(b));
+                    } else {                                    /* вход игрока у другого действия - остаётся у него */
+                        drop_new = 1;
+                        fprintf(stderr, "binds: %s %s your layout predates '%s' - input 0x%03X stays on '%s' (your choice)\n",
+                                m ? "original" : "modern", d ? "pad" : "kb", dcb_act_title(a), code, dcb_act_title(b));
+                    }
+                }
+            }
+            if (drop_new) { for (int i = k; i < DCB_MAX - 1; i++) na[i] = na[i + 1]; na[DCB_MAX - 1] = 0; k--; }
+        }
+    }
+    s_serial++;
 }
 
 /* правка: тип игры и устройство уходят в свою раскладку (копия шаблона, с которого начинали) */
 static int cust_begin(int m, int d) {
     lay_init();
+    cust_new_acts(m, d);                                  /* 21.11: своя раскладка до новых действий - сначала сверить */
     if (s_layout[m][d] != DCB_TPL_CUSTOM) {
         s_have[m][d] = 0;
         cust_init(m, d, s_layout[m][d]);
@@ -364,9 +497,9 @@ static const CodeLbl k_lbl[] = {
     { DCB_SHIFT, "Shift" }, { DCB_CTRL, "Ctrl" }, { DCB_ALT, "Alt" }, { K(CAPSLOCK), "Caps Lock" },
     { K(UP), "\xE2\x86\x91" }, { K(DOWN), "\xE2\x86\x93" }, { K(LEFT), "\xE2\x86\x90" }, { K(RIGHT), "\xE2\x86\x92" },
     { K(HOME), "Home" }, { K(END), "End" },
-    /* 25.10.2026 вечер: клавиши быстрых сохранений и F-ряд (кроме F11 - полный экран) */
+    /* 25.10.2026 вечер: клавиши быстрых сохранений и F-ряд (кроме F11 - полный экран; F1 с 02.11 - запись скорости, main.cpp) */
     { K(DELETE), "Delete" }, { K(PAGEUP), "Page Up" }, { K(PAGEDOWN), "Page Down" },
-    { K(F1), "F1" }, { K(F2), "F2" }, { K(F3), "F3" }, { K(F4), "F4" }, { K(F5), "F5" }, { K(F6), "F6" },
+    { K(F2), "F2" }, { K(F3), "F3" }, { K(F4), "F4" }, { K(F5), "F5" }, { K(F6), "F6" },
     { K(F7), "F7" }, { K(F8), "F8" }, { K(F9), "F9" }, { K(F10), "F10" }, { K(F12), "F12" },
     { K(KP_0), "Num 0" }, { K(KP_1), "Num 1" }, { K(KP_2), "Num 2" }, { K(KP_3), "Num 3" }, { K(KP_4), "Num 4" },
     { K(KP_5), "Num 5" }, { K(KP_6), "Num 6" }, { K(KP_7), "Num 7" }, { K(KP_8), "Num 8" }, { K(KP_9), "Num 9" },
@@ -433,12 +566,17 @@ static const char *const k_act_title[DCB_COUNT] = {
     "Action / Confirm", "Inventory", "Cancel", "Pause", "OPTION Menu",   /* = подписи строк подстраниц (атлас меню) */
     "Quick Save", "Quick Load", "Next Slot", "Previous Slot",            /* 25.10 */
     "Switch Game Type",                                                  /* 25.10 ночь */
+    "Next Weapon", "Previous Weapon", "Weapon 1", "Weapon 2", "Weapon 3", "Weapon 4",   /* 04.11: быстрые слоты */
+    "Switch Ammo", "Reload", "Quick Heal",
+    "Map",                                                               /* 21.11 */
 };
 static const char *const k_act_key[DCB_COUNT] = {
     "fwd", "back", "left", "right", "run", "runtoggle", "quickturn",
     "aim", "fire", "target", "action", "inventory", "cancel", "pause", "options",
     "qsave", "qload", "qslotnext", "qslotprev",
     "gametype",
+    "qwnext", "qwprev", "qw1", "qw2", "qw3", "qw4", "qwammo", "qwreload", "qwheal",
+    "map",
 };
 const char *dcb_act_title(int act) { return (act >= 0 && act < DCB_COUNT) ? k_act_title[act] : ""; }
 const char *dcb_act_key(int act)   { return (act >= 0 && act < DCB_COUNT) ? k_act_key[act] : "?"; }
@@ -448,6 +586,7 @@ const char *dcb_act_key(int act)   { return (act >= 0 && act < DCB_COUNT) ? k_ac
 int dcb_cfg_read(const char *key, const char *val) {
     if (strncmp(key, "bind.", 5) != 0) return 0;
     const char *p = key + 5;
+    if (strcmp(p, "qload_f7") == 0) { s_qload_mark = 1; return 1; }   /* 07.12: переход на F7 уже сделан (qload_f7) */
     int m;
     if (p[0] == 'm' && p[1] == '.') m = 0; else if (p[0] == 'o' && p[1] == '.') m = 1; else return 1;
     p += 2;
@@ -468,6 +607,7 @@ int dcb_cfg_read(const char *key, const char *val) {
         }
         s_have[m][dev] = 1;
     }
+    s_file_act[m][dev][act] = 1; s_file_pend[m][dev] = 1;    /* 21.11: строка была - новые действия сверит cust_new_acts */
     int *c = s_cust[m][dev][act], n = 0;
     memset(c, 0, sizeof(int) * DCB_MAX);
     const char *q = val;
@@ -475,7 +615,16 @@ int dcb_cfg_read(const char *key, const char *val) {
         char *e = NULL;
         const long v = strtol(q, &e, 0);
         if (e == q) break;
-        if (v > 0 && dcb_code_ok(dev, (int)v)) c[n++] = (int)v;
+        int cv = (int)v;
+        /* 07.12.2026 (qload_f7): Quick Load своей раскладки с F9 или F1 - один раз F7 (пока в файле нет строки bind.qload_f7) */
+        if (qload_f7() && !s_qload_mark && act == DCB_QLOAD && dev == DCB_KB && (cv == K(F9) || cv == K(F1))) {
+            fprintf(stderr, "binds: bind.%c.kb.qload - %s of the saved layout is F7 now (once; DC_QLOAD_F7=0 - as before)\n",
+                    m ? 'o' : 'm', cv == K(F1) ? "F1" : "F9");
+            cv = K(F7);
+        }
+        int dup = 0;
+        for (int k = 0; k < n; k++) if (c[k] == cv) dup = 1;      /* 07.12: один код - один раз (F9 и F7 рядом) */
+        if (!dup && cv > 0 && dcb_code_ok(dev, cv)) c[n++] = cv;
         q = e;
         while (*q == ',' || *q == ' ') q++;
     }
@@ -484,9 +633,12 @@ int dcb_cfg_read(const char *key, const char *val) {
 }
 
 void dcb_cfg_write(FILE *f) {
+    /* 07.12.2026 (qload_f7): метка первой - раскладки ниже уже с F7, при чтении перехода больше нет */
+    if (qload_f7() || s_qload_mark) fprintf(f, "bind.qload_f7=1\n");
     for (int m = 0; m < 2; m++) {
         for (int d = 0; d < 2; d++) {
             if (!s_have[m][d]) continue;
+            cust_new_acts(m, d);                          /* 21.11: в файл - уже сверенная */
             for (int a = 0; a < DCB_COUNT; a++) {
                 fprintf(f, "bind.%c.%s.%s=", m ? 'o' : 'm', d ? "pad" : "kb", k_act_key[a]);
                 int first = 1;

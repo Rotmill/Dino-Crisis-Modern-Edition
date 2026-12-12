@@ -1,0 +1,743 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "6DA9AA38"
+  },
+  "109A3C": {
+   "sig": "C2AFC889"
+  },
+  "109C1C": {
+   "sig": "CAEC4655"
+  },
+  "109DFC": {
+   "sig": "8A29FDFB"
+  },
+  "10A24C": {
+   "sig": "075771EF"
+  },
+  "10A42C": {
+   "sig": "DDB16771"
+  },
+  "10A4A0": {
+   "sig": "AD76E049"
+  },
+  "10A4E0": {
+   "sig": "3FDEEF75"
+  },
+  "10A520": {
+   "sig": "D4578CA5"
+  },
+  "10A560": {
+   "sig": "2DDFB835"
+  },
+  "10A5A0": {
+   "sig": "5960D253"
+  },
+  "10B03C": {
+   "sig": "11AFB311"
+  },
+  "10BD14": {
+   "sig": "11AFB311"
+  },
+  "10C9EC": {
+   "sig": "11AFB311"
+  },
+  "10D6C4": {
+   "sig": "11AFB311"
+  },
+  "10E39C": {
+   "sig": "8333D885"
+  },
+  "10F860": {
+   "sig": "F43DBE20"
+  },
+  "110F60": {
+   "sig": "31964DE9"
+  },
+  "114268": {
+   "sig": "9EFDEC81"
+  },
+  "115148": {
+   "sig": "26FBA8B5"
+  },
+  "115224": {
+   "sig": "75E6FD42"
+  },
+  "116548": {
+   "sig": "42ACA7E4"
+  }
+ },
+ "made": "2026-12-04 15:49:15",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [
+  {
+   "gp": "115148",
+   "i": 0,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "115148",
+   "i": 1,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "115148",
+   "i": 2,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "115148",
+   "i": 3,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "10001C",
+   "i": 617,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "10001C",
+   "i": 616,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "10001C",
+   "i": 327,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 689,
+   "mark": "pull",
+   "move": [
+    0.0,
+    -8.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 8.0
+  },
+  {
+   "gp": "10001C",
+   "i": 600,
+   "mark": "home",
+   "move": [
+    0,
+    0,
+    0
+   ],
+   "t": "q"
+  },
+  {
+   "gp": "10001C",
+   "i": 571,
+   "mark": "home",
+   "move": [
+    0,
+    0,
+    0
+   ],
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 0,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 1,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 2,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 3,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 4,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 5,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 6,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 7,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 8,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 9,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 10,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 11,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 12,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 13,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 14,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 15,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 16,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 17,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 18,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 19,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 20,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 21,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 22,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 23,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 24,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 25,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 26,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 27,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 28,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 29,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 30,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 31,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 32,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 33,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 34,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 35,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 36,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 37,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 38,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 39,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 40,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 41,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 42,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 43,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 44,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 45,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 46,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 47,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 48,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 49,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 50,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 51,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 52,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 53,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "gp": "116548",
+   "i": 54,
+   "mark": "two_sided",
+   "t": "q"
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10001C",
+   "i": 575,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 644,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 647,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 648,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 649,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 650,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 651,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "109A3C",
+   "i": 5,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    5.4
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 5.4
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "109A3C",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "109A3C",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "110F60",
+   "i": 250,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    2.9
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.9
+  }
+ ],
+ "orig_cut": [
+  {
+   "cut": [
+    {
+     "gp": "10001C",
+     "i": 522,
+     "t": "q"
+    },
+    {
+     "gp": "114268",
+     "i": 72,
+     "t": "q"
+    }
+   ],
+   "off": "18DB0",
+   "one": [
+    {
+     "gp": "10001C",
+     "i": 522,
+     "t": "q"
+    },
+    {
+     "gp": "114268",
+     "i": 72,
+     "t": "q"
+    }
+   ],
+   "shape": {
+    "depth": 1300,
+    "height": 1200,
+    "kind": "cylinder",
+    "on": true,
+    "width": 1500
+   },
+   "shot": 0
+  },
+  {
+   "off": "18EC0",
+   "shape": {
+    "depth": 1450,
+    "height": 1200,
+    "kind": "cylinder",
+    "on": true,
+    "width": 1500
+   },
+   "shot": 4
+  }
+ ],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "109DFC",
+   "show": "always"
+  },
+  {
+   "gp": "10A24C",
+   "show": "always"
+  },
+  {
+   "gp": "10A42C",
+   "show": "always"
+  },
+  {
+   "gp": "10A4A0",
+   "show": "always"
+  },
+  {
+   "gp": "10A4E0",
+   "show": "always"
+  },
+  {
+   "gp": "10A520",
+   "show": "always"
+  },
+  {
+   "gp": "10A560",
+   "show": "always"
+  },
+  {
+   "gp": "10A5A0",
+   "show": "always"
+  },
+  {
+   "gp": "10BD14",
+   "show": "always"
+  },
+  {
+   "gp": "10C9EC",
+   "show": "always"
+  },
+  {
+   "gp": "10D6C4",
+   "show": "always"
+  },
+  {
+   "gp": "10E39C",
+   "show": "always"
+  },
+  {
+   "gp": "10F860",
+   "show": "always"
+  },
+  {
+   "gp": "114268",
+   "show": "always"
+  },
+  {
+   "gp": "115148",
+   "show": "always"
+  },
+  {
+   "gp": "115224",
+   "show": "always"
+  }
+ ],
+ "room": "30B",
+ "scenes": [],
+ "version": 1
+}

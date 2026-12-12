@@ -71,6 +71,7 @@ void dc_menu_load(void);
 extern int g_dc_menu_loading;   /* 13.10.2026: 1 - пока dc_menu_load применяет dc_user.cfg */
 void dc_menu_save(void);
 void dc_menu_save_quiet(void);   /* без строки «Настройки сохранены» в меню */
+int  dc_settings_dump(char *out, int cap);   /* 02.11.2026: scr.*, gfx.*, game.* одной строкой - запись скорости (главный поток) */
 
 /* Состояние меню. */
 int  dc_menu_is_open(void);
@@ -101,6 +102,17 @@ void dc_menu_capture_input(int code);
 void dc_menu_set_cfg_ext(int (*read)(const char *key, const char *val), void (*write)(FILE *f));
 /* строка DC_OPT_DEVICE: число подключённых устройств и подпись устройства slot (0 — Auto) — ключ атласа */
 void dc_menu_set_dev_hooks(int (*count)(void), const char *(*label)(int slot));
+/* 01.11.2026: видна ли строка opt (индекс в таблице) сейчас; NULL - все. Вкладка CHEATS - только ключи, которые игра умеет */
+void dc_menu_set_row_filter(int (*visible)(int opt));
+/* 03.11.2026: складные разделы (вкладка CHEATS): page_folds(page) - складная ли страница, row_free(opt) - строка вне разделов
+ * (видна всегда), all_set - set строки «Expand All» (все раскрыты - «Collapse All»); DC_MENU_FOLD=0 - как было */
+void dc_menu_set_fold(int (*page_folds)(int page), int (*row_free)(int opt), void (*all_set)(float v));
+void dc_menu_fold_all(void);      /* раскрыть все разделы вкладки; все раскрыты - свернуть */
+int  dc_menu_fold_on(void);
+int  dc_menu_fold_focus(void);    /* раздел, раскрытый щелчком или OK (строка заголовка), один раз; иначе -1 */
+/* 04.11.2026: OK (и щелчок по названию) на строке-перечислении, чей set - row_set, зовёт act(1) вместо следующего значения;
+ * стрелки меняют значение как прежде (CHEATS: Give Item сразу выдаёт выбранное). DC_MENU_ENUM_OK=0 - как было */
+void dc_menu_set_enum_ok(void (*row_set)(float v), void (*act)(float v));
 
 /* Рисует меню в наш слой. Вызывать раз в кадр перед выводом слоя. */
 void dc_menu_draw(void);
@@ -133,9 +145,11 @@ typedef struct {
     const char  *bind_lbl[6];   /* BIND: подписи входов — ключи атласа */
     int          capturing;     /* BIND: эта строка ждёт новую клавишу/кнопку */
     float        num_v, num_lo, num_hi;   /* 11.10: INT/FLOAT - значение и пределы для ползунка */
+    int          fold;          /* 03.11: заголовок складного раздела - 1 свёрнут, 2 раскрыт; 0 - не складной */
 } DcMenuRow;
 int  dc_menu_page(void);
 int  dc_menu_page_count(void);
+void dc_menu_set_page_count(int n);   /* 02.11.2026: убрать последние вкладки (читы на чужом образе) */
 const char *dc_menu_page_key(int page);
 int  dc_menu_rows(DcMenuRow *out, int max);   /* строки текущей вкладки по порядку */
 const char *dc_bind_title(int mode, int act);  /* 01.11: подпись действия; Move Left/Right -> Turn Left/Right у танкового движения */

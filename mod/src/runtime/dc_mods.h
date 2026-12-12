@@ -11,6 +11,9 @@ extern "C" {
 
 /* Образ диска открыт (cdrom.c): разобрать ISO9660, найти в mods\<папка>\ файлы с именами файлов игры. */
 void dc_mods_init(void *iso_handle);
+/* 07.12.2026 (1.08): the path of the disc image, before dc_mods_init - the HD texture packs are imported with it (the studio's
+ * CLI "texpacks", once at the start) */
+void dc_mods_image(const char *path);
 /* Сектор прочитан из образа: если он принадлежит подменённому файлу — переписать его данные из мода.
  * raw — сырой сектор 2352 байта (заголовок с адресом остаётся родным), cooked — 2048 байт данных. */
 void dc_mods_raw(uint32_t lba, uint8_t *raw2352);

@@ -1,0 +1,136 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "0C3D164F"
+  },
+  "10B838": {
+   "sig": "D7A43FD5"
+  },
+  "10C134": {
+   "sig": "9073298C"
+  },
+  "10D3F0": {
+   "sig": "3658D3A5"
+  },
+  "10DA14": {
+   "sig": "F6B865E5"
+  },
+  "10E0D4": {
+   "sig": "9FD23475"
+  },
+  "10E7C8": {
+   "sig": "62ACF175"
+  },
+  "10EDEC": {
+   "sig": "71CE6EBA"
+  },
+  "10F958": {
+   "sig": "1FF9A312"
+  },
+  "11045C": {
+   "sig": "214E8815"
+  },
+  "111134": {
+   "sig": "4DB60632"
+  },
+  "1123BC": {
+   "sig": "3897B46A"
+  },
+  "112BB4": {
+   "sig": "A52461AD"
+  },
+  "113038": {
+   "sig": "25E2D54D"
+  },
+  "113384": {
+   "sig": "25E2D54D"
+  }
+ },
+ "made": "2026-11-15 15:11:54",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [
+  {
+   "gp": "10001C",
+   "i": 705,
+   "mark": "pull",
+   "move": [
+    0.0,
+    0.0,
+    -2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 419,
+   "mark": "pull",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  }
+ ],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "10B838",
+   "show": "always"
+  },
+  {
+   "gp": "10C134",
+   "show": "always"
+  },
+  {
+   "gp": "10D3F0",
+   "show": "always"
+  },
+  {
+   "gp": "10DA14",
+   "show": "always"
+  },
+  {
+   "gp": "10E0D4",
+   "show": "always"
+  },
+  {
+   "gp": "10E7C8",
+   "show": "always"
+  },
+  {
+   "gp": "10EDEC",
+   "show": "always"
+  },
+  {
+   "gp": "10F958",
+   "show": "always"
+  },
+  {
+   "gp": "11045C",
+   "show": "always"
+  },
+  {
+   "gp": "111134",
+   "show": "always"
+  },
+  {
+   "gp": "1123BC",
+   "show": "always"
+  },
+  {
+   "gp": "112BB4",
+   "show": "always"
+  }
+ ],
+ "room": "60E",
+ "scenes": [],
+ "version": 1
+}

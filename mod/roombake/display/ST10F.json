@@ -1,0 +1,415 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "0BBD8293"
+  },
+  "10892C": {
+   "sig": "C2AFC889"
+  },
+  "108B0C": {
+   "sig": "CAEC4655"
+  },
+  "108CEC": {
+   "sig": "8A29FDFB"
+  },
+  "10913C": {
+   "sig": "075771EF"
+  },
+  "10931C": {
+   "sig": "DDB16771"
+  },
+  "109390": {
+   "sig": "AD76E049"
+  },
+  "1093D0": {
+   "sig": "3FDEEF75"
+  },
+  "109410": {
+   "sig": "D4578CA5"
+  },
+  "109450": {
+   "sig": "2DDFB835"
+  },
+  "109490": {
+   "sig": "5960D253"
+  },
+  "109F2C": {
+   "sig": "11AFB311"
+  },
+  "10AC04": {
+   "sig": "11AFB311"
+  },
+  "10B8DC": {
+   "sig": "11AFB311"
+  },
+  "10C5B4": {
+   "sig": "11AFB311"
+  },
+  "10D28C": {
+   "sig": "62235E7D"
+  },
+  "10F1E0": {
+   "sig": "C1CF5600"
+  },
+  "10FE50": {
+   "sig": "31964DE9"
+  },
+  "113158": {
+   "sig": "9EFDEC81"
+  },
+  "114038": {
+   "sig": "26FBA8B5"
+  },
+  "114114": {
+   "sig": "75E6FD42"
+  }
+ },
+ "made": "2026-11-11 18:28:03",
+ "made_by": "DinoCrisisME Studio",
+ "marks": [
+  {
+   "gp": "10FE50",
+   "i": 221,
+   "mark": "keep",
+   "t": "q"
+  },
+  {
+   "gp": "10FE50",
+   "i": 220,
+   "mark": "keep",
+   "t": "q"
+  },
+  {
+   "gp": "114038",
+   "i": 0,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "114038",
+   "i": 1,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "114038",
+   "i": 2,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "114038",
+   "i": 3,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "10FE50",
+   "i": 250,
+   "mark": "home",
+   "move": [
+    0,
+    0,
+    0
+   ],
+   "t": "q"
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10001C",
+   "i": 86,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -2.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 165,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10001C",
+   "i": 178,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    9.1,
+    0.0,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 9.1
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10001C",
+   "i": 495,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -3.7,
+    0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 3.7
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 536,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    2.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 627,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 630,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 631,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 632,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 633,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10001C",
+   "i": 634,
+   "mark": "twin_lose",
+   "modes": "both",
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "10892C",
+   "i": 5,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    0.0,
+    5.1
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 5.1
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10892C",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    -2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "10892C",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -0.0,
+    -0.0,
+    2.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "108B0C",
+   "i": 7,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    -2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "from": "DC_ROOM_DUP_ORDER",
+   "gp": "108B0C",
+   "i": 8,
+   "mark": "twin_lose",
+   "modes": "both",
+   "move": [
+    2.0,
+    -0.0,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 2.0
+  }
+ ],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "10892C",
+   "show": "always"
+  },
+  {
+   "gp": "108B0C",
+   "show": "always"
+  },
+  {
+   "gp": "108CEC",
+   "show": "always"
+  },
+  {
+   "gp": "10913C",
+   "show": "always"
+  },
+  {
+   "gp": "10931C",
+   "show": "always"
+  },
+  {
+   "gp": "109390",
+   "show": "always"
+  },
+  {
+   "gp": "1093D0",
+   "show": "always"
+  },
+  {
+   "gp": "109410",
+   "show": "always"
+  },
+  {
+   "gp": "109450",
+   "show": "always"
+  },
+  {
+   "gp": "109490",
+   "show": "always"
+  },
+  {
+   "gp": "109F2C",
+   "show": "always"
+  },
+  {
+   "gp": "10AC04",
+   "show": "always"
+  },
+  {
+   "gp": "10B8DC",
+   "show": "always"
+  },
+  {
+   "gp": "10C5B4",
+   "show": "always"
+  },
+  {
+   "gp": "10D28C",
+   "show": "always"
+  },
+  {
+   "gp": "10F1E0",
+   "show": "always"
+  },
+  {
+   "gp": "113158",
+   "show": "always"
+  },
+  {
+   "gp": "114038",
+   "show": "always"
+  },
+  {
+   "gp": "114114",
+   "show": "always"
+  }
+ ],
+ "room": "10F",
+ "scenes": [],
+ "version": 1
+}

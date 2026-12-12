@@ -1,0 +1,185 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "028B383F"
+  },
+  "10039C": {
+   "sig": "B8FAF735"
+  },
+  "10098C": {
+   "sig": "C0C85A2E"
+  },
+  "10138C": {
+   "sig": "F6C787B8"
+  },
+  "101D24": {
+   "sig": "AEAE4011"
+  },
+  "10203C": {
+   "sig": "6FC705B9"
+  },
+  "102BDC": {
+   "sig": "3B85E9CD"
+  },
+  "102F5C": {
+   "sig": "470DA09D"
+  },
+  "103448": {
+   "sig": "458C5E55"
+  },
+  "103864": {
+   "sig": "0E161825"
+  },
+  "103AE0": {
+   "sig": "0305F46D"
+  },
+  "103FCC": {
+   "sig": "9FF700BD"
+  },
+  "104074": {
+   "sig": "E54589C3"
+  },
+  "104924": {
+   "sig": "A66E9BE5"
+  },
+  "1049CC": {
+   "sig": "2788D4A5"
+  },
+  "104FBC": {
+   "sig": "42C97B6F"
+  },
+  "108124": {
+   "sig": "AD9325D5"
+  },
+  "1095E8": {
+   "sig": "7CA1C8E5"
+  },
+  "10999C": {
+   "sig": "7CA1C8E5"
+  },
+  "109D50": {
+   "sig": "7CA1C8E5"
+  },
+  "10A104": {
+   "sig": "7CA1C8E5"
+  },
+  "10A4B8": {
+   "sig": "7CA1C8E5"
+  },
+  "10A86C": {
+   "sig": "7CA1C8E5"
+  },
+  "10AC20": {
+   "sig": "7CA1C8E5"
+  },
+  "10AFD4": {
+   "sig": "8D050E9D"
+  }
+ },
+ "made": "2026-11-08 02:55:57",
+ "made_by": "DinoCrisisME auto-bake",
+ "marks": [],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "10039C",
+   "show": "always"
+  },
+  {
+   "gp": "10098C",
+   "show": "always"
+  },
+  {
+   "gp": "10138C",
+   "show": "always"
+  },
+  {
+   "gp": "101D24",
+   "show": "always"
+  },
+  {
+   "gp": "10203C",
+   "show": "always"
+  },
+  {
+   "gp": "102BDC",
+   "show": "always"
+  },
+  {
+   "gp": "102F5C",
+   "show": "always"
+  },
+  {
+   "gp": "103448",
+   "show": "always"
+  },
+  {
+   "gp": "103864",
+   "show": "always"
+  },
+  {
+   "gp": "103AE0",
+   "show": "always"
+  },
+  {
+   "gp": "103FCC",
+   "show": "always"
+  },
+  {
+   "gp": "104074",
+   "show": "always"
+  },
+  {
+   "gp": "104924",
+   "show": "always"
+  },
+  {
+   "gp": "104FBC",
+   "show": "always"
+  },
+  {
+   "gp": "108124",
+   "show": "always"
+  },
+  {
+   "gp": "1095E8",
+   "show": "always"
+  },
+  {
+   "gp": "10999C",
+   "show": "always"
+  },
+  {
+   "gp": "109D50",
+   "show": "always"
+  },
+  {
+   "gp": "10A104",
+   "show": "always"
+  },
+  {
+   "gp": "10A4B8",
+   "show": "always"
+  },
+  {
+   "gp": "10A86C",
+   "show": "always"
+  },
+  {
+   "gp": "10AC20",
+   "show": "always"
+  },
+  {
+   "gp": "10AFD4",
+   "show": "always"
+  }
+ ],
+ "room": "300",
+ "scenes": [],
+ "version": 1
+}

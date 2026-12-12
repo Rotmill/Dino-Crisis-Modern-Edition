@@ -65,6 +65,9 @@ _args = [a for a in sys.argv[1:] if not a.startswith("-")]
 # но игра читает только library/room_*.dcroom — в установке остальное было бы
 # 36 МБ мёртвого груза.
 LIBRARY_ONLY = "--library-only" in sys.argv[1:]
+# --files=<tsv>: 15.11.2026 (the Brazilian Portuguese fan translation): the ISO directory of the disc keeps 3 files, the
+# game reads the rest by its own sectors - the rooms are taken by the version's list (name, sector, bytes; tab-separated)
+FILES = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--files=")), None)
 DISC = os.environ.get("DC_DISC") or (_args.pop(0) if _args else "")
 if not DISC or not os.path.isfile(DISC):
     sys.exit("export_rooms: укажи образ игры: python export_rooms.py <Track 1.bin> [out_dir]")
@@ -303,7 +306,12 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(lib_dir, exist_ok=True)
     d = Disc(DISC)
-    files = [(n, lba, ln) for n, lba, ln, isdir in list_files(d)
+    listed = list_files(d)
+    if FILES:
+        with open(FILES, encoding="utf-8") as f:
+            listed = [("/" + c[0].lstrip("/"), int(c[1]), int(c[2]), False)
+                      for c in (ln.rstrip("\r\n").split("\t") for ln in f) if len(c) >= 3 and c[0]]
+    files = [(n, lba, ln) for n, lba, ln, isdir in listed
              if not isdir and n.upper().startswith('/PSX/DATA/ST')
              and n.upper().endswith('.DAT')]
     files.sort()

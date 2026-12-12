@@ -1,0 +1,42 @@
+{
+ "base": "room",
+ "groups": {
+  "10001C": {
+   "sig": "D84A272B"
+  },
+  "102CAC": {
+   "sig": "B9D6E265"
+  },
+  "104928": {
+   "sig": "A9F1BD33"
+  },
+  "104D44": {
+   "sig": "9E2C1205"
+  }
+ },
+ "made": "2026-11-08 02:55:57",
+ "made_by": "DinoCrisisME auto-bake",
+ "marks": [],
+ "orig_cut": [],
+ "pieces": [
+  {
+   "gp": "10001C",
+   "show": "always"
+  },
+  {
+   "gp": "102CAC",
+   "show": "always"
+  },
+  {
+   "gp": "104928",
+   "show": "always"
+  },
+  {
+   "gp": "104D44",
+   "show": "always"
+  }
+ ],
+ "room": "40C",
+ "scenes": [],
+ "version": 1
+}

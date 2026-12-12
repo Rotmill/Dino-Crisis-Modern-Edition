@@ -1211,7 +1211,14 @@ public class Setup : Form
                         long lba = BitConverter.ToUInt32(dir, off + 2);
                         long len = BitConverter.ToUInt32(dir, off + 10);
                         if (len <= 0 || len > (8 << 20)) return null;
-                        return read(lba, (int)len);
+                        byte[] data = read(lba, (int)len);
+                        // 15.11.2026 (the Brazilian Portuguese fan translation): the record of its exe says 4096 bytes,
+                        // the PS-X EXE header 2048 + 630784 - the console loads by the header (extract_exe.py does the same)
+                        if (data.Length >= 0x20 && data[0] == 'P' && data[1] == 'S' && data[2] == '-' && data[3] == 'X') {
+                            long ts = BitConverter.ToUInt32(data, 0x1C);
+                            if (len < 0x800 + ts && ts <= (2 << 20)) data = read(lba, (int)(0x800 + ts));
+                        }
+                        return data;
                     }
                     off += rlen;
                 }

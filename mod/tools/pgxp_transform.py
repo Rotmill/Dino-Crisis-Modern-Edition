@@ -102,7 +102,11 @@ def main() -> int:
                 if i > 400000:
                     break
     if not backup.exists() or fresh:
-        shutil.copy2(target, backup)
+        # 02.11.2026 (Steam Deck, wine-7.0, step 9 of the setup: "unimplemented function KERNEL32.dll.CopyFile2"):
+        # copy2 of Python 3.12 goes through CopyFile2, and older Wine has only a stub of it that kills the process.
+        # copyfile + copystat is what copy2 did before 3.12: the same bytes and dates, on Windows too.
+        shutil.copyfile(target, backup)
+        shutil.copystat(target, backup)
         print(f"backup refreshed from generator output: {backup}")
     else:
         print(f"re-transforming from existing backup: {backup}")

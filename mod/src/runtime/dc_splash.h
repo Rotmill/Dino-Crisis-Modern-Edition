@@ -26,6 +26,7 @@ enum {
     DCA_RUN_HOLD, DCA_TOGGLE_RUN, DCA_BACK, DCA_SWITCH_TARGET, DCA_PAUSE, DCA_OPTION,
     DCA_QUICK_TURN,                 /* 15.09 ночь: разворот на 180° — R3 (прежде отдельный блок «L3 + B») */
     DCA_ACTION_FIRE,                /* 04.10 (6): ✕ раскладки Original — «Действие / Выстрел» одной короткой подписью */
+    DCA_MAP,                        /* 21.11: кнопка карты (Y / △) */
     DCA_COUNT
 };
 /* Кнопки на схеме — места подписей из дизайна. У Back (Share/Create) места нет. */
@@ -92,6 +93,8 @@ void dc_splash_feedback_again(struct SDL_Renderer *r, int logical_w, int logical
 /* 24.10.2026: счётчик кадров (SCREEN -> FPS Counter): число картинок в секунду в левом верхнем углу окна; fps < 0 - ещё не
  * сосчитано, ничего не рисуется */
 void dc_splash_fps_present(struct SDL_Renderer *r, int fps);
+/* 06.12.2026: правый нижний угол подложки счётчика в пикселях окна высотой oh (при трёх цифрах) - шкале здоровья Регины */
+void dc_splash_fps_box(int oh, float *x1, float *y1);
 
 /* Поля JSON для отладочного порта ({"cmd":"splash_state"}). */
 int  dc_splash_state(char *buf, int n);
@@ -105,6 +108,9 @@ int  dc_splash_state(char *buf, int n);
 int  dc_menu_ui_ready(void);
 void dc_menu_ui_present(struct SDL_Renderer *r, int logical_w, int logical_h);   /* звать каждый кадр */
 void dc_menu_ui_mouse(float lx, float ly, int lclick, int logical_w, int logical_h);
+/* 12.11.2026 вечер (панель Modern Options): кадр игры этого показа и его место (логические координаты) - для окошка справа
+ * сверху. main.cpp зовёт перед копией кадра на экран (nullptr - кадра нет, окошко чёрное); меню берёт его один раз. */
+void dc_menu_frame_note(struct SDL_Texture *t, const struct SDL_Rect *dst);
 
 #ifdef __cplusplus
 }
