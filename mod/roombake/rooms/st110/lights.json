@@ -1,0 +1,129 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    118,
+    115,
+    103
+   ],
+   "game": 1,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -8520,
+    250,
+    -4510
+   ],
+   "radius": 6500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 921,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    110,
+    122,
+    128
+   ],
+   "game": 3,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -10480,
+    200,
+    3390
+   ],
+   "radius": 4000,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 541,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    120,
+    116,
+    104
+   ],
+   "game": 4,
+   "length": 0,
+   "on": true,
+   "pos": [
+    10550,
+    150,
+    3600
+   ],
+   "radius": 6500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 1020,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    77,
+    97,
+    100
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "angle": [
+    30.0,
+    30.0
+   ],
+   "area": [
+    590,
+    10000
+   ],
+   "beam": "rect",
+   "color": [
+    116,
+    86,
+    86
+   ],
+   "on": true,
+   "pos": [
+    5170,
+    -860,
+    -4130
+   ],
+   "radius": 5590,
+   "rot": [
+    90.0,
+    90.0,
+    -90.0
+   ],
+   "soft": 5.0,
+   "strength": 489,
+   "turn": [
+    0.0,
+    -3.5083545633527932e-15,
+    90.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "room": "ST110"
+}

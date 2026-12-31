@@ -198,40 +198,57 @@ static stbtt_fontinfo  s_osd_fi;            /* файл шрифта в памя
 static int             s_osd_font;          /* 0 - не искали, 1 - есть, -1 - нет ни одного */
 static float           s_osd_capu;          /* рост заглавной H в единицах шрифта */
 
+/* 1 - the font file at path is read and set up (s_osd_fi, s_osd_capu) */
+static int osd_font_try(const char *path)
+{
+    SDL_RWops *rw = SDL_RWFromFile(path, "rb");
+    if (!rw) return 0;
+    const Sint64 n = SDL_RWsize(rw);
+    unsigned char *buf = (n > 0 && n < ((Sint64)64 << 20)) ? (unsigned char *)malloc((size_t)n) : NULL;
+    const size_t got = buf ? SDL_RWread(rw, buf, 1, (size_t)n) : 0;
+    SDL_RWclose(rw);
+    const int off = (buf && got == (size_t)n) ? stbtt_GetFontOffsetForIndex(buf, 0) : -1;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    if (off >= 0 && stbtt_InitFont(&s_osd_fi, buf, off) &&
+        stbtt_GetCodepointBox(&s_osd_fi, 'H', &x0, &y0, &x1, &y1) && y1 > 0) {
+        s_osd_capu = (float)y1; s_osd_font = 1;
+        return 1;
+    }
+    free(buf);
+    return 0;
+}
+
+int dc_font_linux_ui(char *out, size_t n);   /* dc_font.c: the system's sans font of Linux (fontconfig, usual places; Wine: drive Z:) */
+
 static int osd_font(void)
 {
-    static const char *const names[] = { "bahnschrift.ttf", "segoeui.ttf", "arial.ttf" };
-    char win[260] = "C:/Windows";
     if (s_osd_font) return s_osd_font > 0;
     s_osd_font = -1;
+#ifdef _WIN32
+    static const char *const names[] = { "bahnschrift.ttf", "segoeui.ttf", "arial.ttf" };
+    char win[260] = "C:/Windows";
     { const char *e = SDL_getenv("WINDIR"); if (e && *e) SDL_strlcpy(win, e, sizeof win); }   /* сразу к себе: буфер SDL общий */
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         char path[512];
         SDL_snprintf(path, sizeof path, "%s/Fonts/%s", win, names[i]);
-        SDL_RWops *rw = SDL_RWFromFile(path, "rb");
-        if (!rw) continue;
-        const Sint64 n = SDL_RWsize(rw);
-        unsigned char *buf = (n > 0 && n < ((Sint64)64 << 20)) ? (unsigned char *)malloc((size_t)n) : NULL;
-        const size_t got = buf ? SDL_RWread(rw, buf, 1, (size_t)n) : 0;
-        SDL_RWclose(rw);
-        const int off = (buf && got == (size_t)n) ? stbtt_GetFontOffsetForIndex(buf, 0) : -1;
-        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        if (off >= 0 && stbtt_InitFont(&s_osd_fi, buf, off) &&
-            stbtt_GetCodepointBox(&s_osd_fi, 'H', &x0, &y0, &x1, &y1) && y1 > 0) {
-            s_osd_capu = (float)y1; s_osd_font = 1;
-            return 1;
-        }
-        free(buf);
+        if (osd_font_try(path)) return 1;
     }
+#endif
+    /* 13.12.2026: Linux - the system's sans font; the Windows build under Wine - the same through drive Z: */
+    { char path[512]; if (dc_font_linux_ui(path, sizeof path) && osd_font_try(path)) return 1; }
     return 0;
 }
 
 typedef struct { int ax, ay, x0, y0, w, h; float adv; } OsdGlyph;   /* x0, y0, w, h - пиксели экрана от пера и базовой линии */
-static OsdGlyph      s_og[OSD_N];
-static SDL_Texture  *s_osd_tex;
-static SDL_Renderer *s_osd_texr;
-static float         s_osd_k;               /* под какой масштаб собран атлас */
-static int           s_osd_aw, s_osd_ah;
+/* 28.12.2026: два атласа - сообщения (заглавная 8 px) и надпись значка удара другого кегля (dc_osd_text_sized) */
+typedef struct {
+    OsdGlyph      g[OSD_N];
+    SDL_Texture  *tex;
+    SDL_Renderer *texr;
+    float         k, cap;                    /* под какой масштаб и рост заглавной собран */
+    int           aw, ah;
+} OsdAtlas;
+static OsdAtlas s_oa[2];
 
 /* Пикселей экрана в логическом пикселе - как SDL раскладывает логический холст по окну. */
 static float osd_scale(SDL_Renderer *r)
@@ -251,15 +268,15 @@ static float osd_scale(SDL_Renderer *r)
 }
 
 /* Атлас знаков 32..126 в пикселях экрана: белый, альфа - покрытие; пересобирается при смене масштаба окна. */
-static int osd_atlas(SDL_Renderer *r, float k)
+static int osd_atlas(OsdAtlas *A, SDL_Renderer *r, float k, float cap)
 {
-    if (s_osd_tex && s_osd_texr == r && fabsf(s_osd_k - k) < 0.001f) return 1;
-    if (s_osd_tex) { SDL_DestroyTexture(s_osd_tex); s_osd_tex = NULL; }
+    if (A->tex && A->texr == r && fabsf(A->k - k) < 0.001f && fabsf(A->cap - cap) < 0.001f) return 1;
+    if (A->tex) { SDL_DestroyTexture(A->tex); A->tex = NULL; }
     if (!osd_font()) return 0;
-    const float sl = OSD_CAP / s_osd_capu, sp = sl * k;     /* единицы шрифта -> логические пиксели, -> пиксели экрана */
+    const float sl = cap / s_osd_capu, sp = sl * k;     /* единицы шрифта -> логические пиксели, -> пиксели экрана */
     int W = 1, cx = 1, cy = 1, rowh = 0;                      /* знаки через пиксель, с пикселем по краям */
     for (int i = 0; i < OSD_N; i++) {
-        OsdGlyph *g = &s_og[i];
+        OsdGlyph *g = &A->g[i];
         int adv = 0, lsb = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         stbtt_GetCodepointHMetrics(&s_osd_fi, 32 + i, &adv, &lsb);
         stbtt_GetCodepointBitmapBox(&s_osd_fi, 32 + i, sp, sp, &x0, &y0, &x1, &y1);
@@ -276,38 +293,38 @@ static int osd_atlas(SDL_Renderer *r, float k)
     Uint32 *px = (Uint32 *)malloc((size_t)W * (size_t)H * sizeof(Uint32));
     if (!cov || !px) { free(cov); free(px); return 0; }
     for (int i = 0; i < OSD_N; i++)
-        if (s_og[i].w > 0)
-            stbtt_MakeCodepointBitmap(&s_osd_fi, cov + (size_t)s_og[i].ay * (size_t)W + (size_t)s_og[i].ax,
-                                      s_og[i].w, s_og[i].h, W, sp, sp, 32 + i);
+        if (A->g[i].w > 0)
+            stbtt_MakeCodepointBitmap(&s_osd_fi, cov + (size_t)A->g[i].ay * (size_t)W + (size_t)A->g[i].ax,
+                                      A->g[i].w, A->g[i].h, W, sp, sp, 32 + i);
     for (size_t j = 0; j < (size_t)W * (size_t)H; j++)
         px[j] = ((Uint32)cov[j] << 24) | 0x00FFFFFFu;          /* ABGR8888: белый, альфа - покрытие знака */
-    s_osd_tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, W, H);
-    if (s_osd_tex) {
-        SDL_UpdateTexture(s_osd_tex, NULL, px, W * (int)sizeof(Uint32));
-        SDL_SetTextureBlendMode(s_osd_tex, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(s_osd_tex, SDL_ScaleModeLinear);
-        s_osd_texr = r; s_osd_k = k; s_osd_aw = W; s_osd_ah = H;
+    A->tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, W, H);
+    if (A->tex) {
+        SDL_UpdateTexture(A->tex, NULL, px, W * (int)sizeof(Uint32));
+        SDL_SetTextureBlendMode(A->tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(A->tex, SDL_ScaleModeLinear);
+        A->texr = r; A->k = k; A->cap = cap; A->aw = W; A->ah = H;
     }
     free(cov); free(px);
-    return s_osd_tex != NULL;
+    return A->tex != NULL;
 }
 
-void dc_osd_text(SDL_Renderer *r, float x, float y, const char *s, int cr, int cg, int cb, int ca)
+static void osd_draw(OsdAtlas *A, SDL_Renderer *r, float x, float y, float base_y, float cap, const char *s, int cr, int cg, int cb, int ca)
 {
     if (!r || !s || !*s || ca <= 0) return;
     const float k = osd_scale(r);
-    if (!osd_atlas(r, k)) return;
+    if (!osd_atlas(A, r, k, cap)) return;
     if (ca > 255) ca = 255;
     SDL_Color c; c.r = (Uint8)cr; c.g = (Uint8)cg; c.b = (Uint8)cb; c.a = (Uint8)ca;
-    const float iw = 1.0f / (float)s_osd_aw, ih = 1.0f / (float)s_osd_ah, ik = 1.0f / k;
-    const float base = floorf((floorf(y) + OSD_BASE) * k + 0.5f);   /* базовая линия - на целом пикселе экрана */
-    float pen = floorf(x);                                           /* перо от целого x, как у ImGui */
+    const float iw = 1.0f / (float)A->aw, ih = 1.0f / (float)A->ah, ik = 1.0f / k;
+    const float base = floorf((y + base_y) * k + 0.5f);              /* базовая линия - на целом пикселе экрана */
+    float pen = x;
     SDL_Vertex v[6 * 64]; int n = 0;
     for (; *s; s++) {
         unsigned ch = (unsigned char)*s;
         if (ch == '\n' || ch == '\r') continue;
         if (ch < 32 || ch > 126) ch = '?';
-        const OsdGlyph *g = &s_og[ch - 32];
+        const OsdGlyph *g = &A->g[ch - 32];
         if (g->w > 0) {
             const float px0 = floorf(pen * k + 0.5f) + (float)g->x0, py0 = base + (float)g->y0;   /* знак - на целых пикселях */
             const float x1 = px0 * ik, y1 = py0 * ik, x2 = (px0 + (float)g->w) * ik, y2 = (py0 + (float)g->h) * ik;
@@ -321,9 +338,34 @@ void dc_osd_text(SDL_Renderer *r, float x, float y, const char *s, int cr, int c
                 v[n].tex_coord.x = qu[q]; v[n].tex_coord.y = qv[q];
                 n++;
             }
-            if (n >= 6 * 64) { SDL_RenderGeometry(r, s_osd_tex, v, n, NULL, 0); n = 0; }
+            if (n >= 6 * 64) { SDL_RenderGeometry(r, A->tex, v, n, NULL, 0); n = 0; }
         }
         pen += g->adv;
     }
-    if (n) SDL_RenderGeometry(r, s_osd_tex, v, n, NULL, 0);
+    if (n) SDL_RenderGeometry(r, A->tex, v, n, NULL, 0);
+}
+
+void dc_osd_text(SDL_Renderer *r, float x, float y, const char *s, int cr, int cg, int cb, int ca)
+{
+    osd_draw(&s_oa[0], r, floorf(x), floorf(y), OSD_BASE, OSD_CAP, s, cr, cg, cb, ca);      /* перо и строка от целых x, y - как у ImGui */
+}
+
+/* 28.12.2026: та же надпись любым кеглем (13 - как у сообщений), место не округляется: значок удара едет плавно (dc_miniui.h) */
+void dc_osd_text_sized(SDL_Renderer *r, float x, float y, float size, const char *s, int cr, int cg, int cb, int ca)
+{
+    osd_draw(&s_oa[1], r, x, y, OSD_BASE * size / 13.0f, OSD_CAP * size / 13.0f, s, cr, cg, cb, ca);
+}
+
+float dc_osd_text_w(float size, const char *s)
+{
+    if (!s || !osd_font()) return 0.0f;
+    float w = 0.0f;
+    for (; *s; s++) {
+        int ch = (unsigned char)*s, adv = 0, lsb = 0;
+        if (ch == '\n' || ch == '\r') continue;
+        if (ch < 32 || ch > 126) ch = '?';
+        stbtt_GetCodepointHMetrics(&s_osd_fi, ch, &adv, &lsb);
+        w += (float)adv;
+    }
+    return w * OSD_CAP * size / 13.0f / s_osd_capu;
 }

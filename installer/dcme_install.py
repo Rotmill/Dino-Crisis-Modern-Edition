@@ -29,7 +29,8 @@ What it does:
   10  the rooms from the disc image into the build tree
   11  the game data (settings, tuning, game.toml, licences, collision, rooms) into dcme_data.pak, inside the program
   12  builds DinoCrisisME.exe
-  13  lays out the game folder
+  13  lays out the game folder; with -Dlss - NVIDIA DLSS into data\\dlss, with -Fsr - AMD FSR into data\\fsr (downloads it
+      from its maker or takes the file, the archive or the folder the user points at; without them the game works as well)
   14  the desktop shortcut
 
 No file of the game comes with the mod: the executable and the room geometry come from the image the user provided.
@@ -80,6 +81,35 @@ SDL2_VERSION = '2.30.3'
 SDL2_URL = ('https://github.com/libsdl-org/SDL/releases/download/release-%s/SDL2-devel-%s-VC.zip'
             % (SDL2_VERSION, SDL2_VERSION))
 
+# 28.12.2026 (the player: "the DLSS download in the setup, the same as with the recompiler: setup downloads it, or the user
+# points at what he downloaded"; "the player chooses what to download: FSR for AMD, DLSS for NVIDIA, or both"): NVIDIA DLSS and
+# AMD FSR are their makers' own files under their makers' licences - they do not come with the mod. The release builds of the
+# versions the game was made with; other ones are taken when their maker signed them.
+DLSS_ROOT = 'https://github.com/NVIDIA/DLSS/raw/v310.9.16/'
+FSR_ROOT = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.4.0/Kits/FidelityFX/'
+
+
+class Upscaler:
+    def __init__(self, name, maker, signer, folder, files, licence):
+        self.name = name
+        self.maker = maker
+        self.signer = signer                                           # the beginning of the name in the signature
+        self.folder = folder                                           # data\\<folder>, where the game looks for it
+        self.files = files                                             # (name, address, size, sha256); the last one is the main one
+        self.licence = licence                                         # (name in the game folder, address)
+
+
+DLSS = Upscaler('NVIDIA DLSS', 'NVIDIA', 'NVIDIA', 'dlss', (
+    ('nvngx_dlss.dll', DLSS_ROOT + 'lib/Windows_x86_64/rel/nvngx_dlss.dll', 58956912,
+     'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'),),
+    ('NVIDIA_DLSS_LICENSE.txt', DLSS_ROOT + 'LICENSE.txt'))
+FSR = Upscaler('AMD FSR', 'AMD', 'ADVANCED MICRO DEVICES', 'fsr', (
+    ('amd_fidelityfx_loader_vk.dll', FSR_ROOT + 'signedbin/amd_fidelityfx_loader_vk.dll', 39184,
+     '38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9'),
+    ('amd_fidelityfx_upscaler_vk.dll', FSR_ROOT + 'signedbin/amd_fidelityfx_upscaler_vk.dll', 36135696,
+     '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7')),
+    ('AMD_FSR_LICENSE.md', FSR_ROOT + 'docs/license.md'))
+
 TOTAL_STEPS = 14
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -103,6 +133,8 @@ class O:
     lang = 'en'                  # the language of the log: English by default
     dry_run = False              # checks only, change nothing
     toolchain = 'auto'           # auto: Clang from the package when it is there, else MSVC
+    dlss = ''                    # NVIDIA DLSS: 'download', or the .dll, .zip or folder the user has; empty - without it
+    fsr = ''                     # AMD FSR: the same
 
 
 class S:
@@ -662,6 +694,8 @@ def _long(path):
     """The \\\\?\\ form of a path: Windows then takes paths of 260 characters and more (the object files of the
     recompiler build under a long install path)."""
     full = os.path.abspath(path)
+    if os.name != 'nt':                               # 13.12.2026: Linux (dcme_install_linux.py) - no such prefix
+        return full
     if full.startswith('\\\\?\\'):
         return full
     if full.startswith('\\\\'):
@@ -1172,6 +1206,25 @@ def step_apply_mod(tools, fw):
                 nt += 1
     write_log(L('texture pack import copied', 'импорт паков текстур скопирован') + ' (%d)' % nt, 'ok')
 
+    # 13.12.2026: rcheevos 12.5.0 (MIT) - the RetroAchievements runtime of runtime/src/dc_ra.cpp; runtime.cmake names its
+    # sources (PSXRECOMP_RCHEEVOS_SOURCES) under runtime/rcheevos of the framework tree
+    rc_src = os.path.join(MOD_DIR, 'rcheevos')
+    rc_dst = os.path.join(fw, 'runtime', 'rcheevos')
+    nr = 0
+    for sub in ('include', 'src'):
+        base = os.path.join(rc_src, sub)
+        if not os.path.isdir(base):
+            raise InstallError(L('The mod package is incomplete: no folder %s' % base,
+                                 'Пакет мода неполный: нет папки %s' % base))
+        for root, dirs, names in os.walk(base):
+            dirs.sort(key=str.casefold)
+            out = os.path.normpath(os.path.join(rc_dst, sub, os.path.relpath(root, base)))
+            os.makedirs(out, exist_ok=True)
+            for name in sorted(names, key=str.casefold):
+                copy_file(os.path.join(root, name), os.path.join(out, name))
+                nr += 1
+    write_log(L('RetroAchievements (rcheevos) copied', 'RetroAchievements (rcheevos) скопирован') + ' (%d)' % nr, 'ok')
+
     # 08.10.2026: another game version - the runtime addresses by its map and its edits (the same positional format,
     # only our bytes; the sha256 of each file is checked against the USA v1.1 tree made above)
     v = S.version
@@ -1424,7 +1477,8 @@ def step_pack_data(tools, proj):
     for name in ('dc_env.cfg', 'dc_items_user.cfg', 'dc_decals_user.cfg', 'dc_zfsel_user.cfg', 'dc_hiprooms_user.cfg',
                  'dc_twosided_user.cfg', 'dc_material_user.cfg', 'dc_glow_user.cfg', 'dc_highlight_user.cfg',
                  'dc_post_user.cfg', 'dc_shadows_user.cfg', 'dc_cam_curves.cfg', 'dc_zfopt_user.cfg',
-                 'dc_strafe_live.cfg'):     # 13.10.2026: walking while aiming (the F7 modes)
+                 'dc_strafe_live.cfg',      # 13.10.2026: walking while aiming (the F7 modes)
+                 'dc_material_rt.cfg'):     # 28.12.2026: the materials for the rays
         src = os.path.join(MOD_DIR, 'config', name)
         if not os.path.isfile(src):
             raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет файла:') + ' config\\' + name)
@@ -1456,43 +1510,6 @@ def step_pack_data(tools, proj):
         src = os.path.join(MOD_DIR, doc)
         if os.path.isfile(src):
             copy_file(src, os.path.join(stage, doc))
-    # 15.11.2026 (v1.08): the room bakes of the mod (mod\roombake\display\STxxx.json - our decisions about the rooms: what
-    # to show, hide or pull out, by the address of a group and the hash of its vertices; no data of the game) - into the
-    # pack under roombake/display. The game reads them from the program (runtime/src/pt_renderer.c bk_read; dc_env.cfg:
-    # DC_ROOM_BAKE_DIR = roombake\display). The folder of an earlier run goes first: a bake dropped from the package must
-    # not stay in the pack.
-    bakes = os.path.join(MOD_DIR, 'roombake', 'display')
-    bakes_dst = os.path.join(stage, 'roombake')
-    if os.path.exists(bakes_dst):
-        _rmtree(_long(bakes_dst), True)
-    nb = count_files(bakes, 'ST*.json') if os.path.isdir(bakes) else 0
-    if nb < 100:
-        raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет:') + ' roombake\\display (%d)' % nb)
-    os.makedirs(os.path.join(bakes_dst, 'display'), exist_ok=True)
-    copy_glob(bakes, os.path.join(bakes_dst, 'display'), 'ST*.json')
-    write_log(L('room bakes:', 'запекания комнат:') + ' %d' % nb, 'ok')
-    # 12.12.2026 (the player: "everything baked is static - only with the install, nothing at run time"): the maps of
-    # the fixtures' light (mod\roombake\light_v107 - the dev's 1.07 light, and order.txt, newest first) - into the
-    # pack under roombake/light_v107. The game reads them from the program (runtime gpu_vk_raster.cpp lm_load_file /
-    # lm_load_any, release_edits.py light_maps_inside) and writes none.
-    lms = os.path.join(MOD_DIR, 'roombake', 'light_v107')
-    nlm = count_files(lms, '*.dclm') if os.path.isdir(lms) else 0
-    if nlm < 100 or not os.path.isfile(os.path.join(lms, 'order.txt')):
-        raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет:') + ' roombake\\light_v107 (%d)' % nlm)
-    os.makedirs(os.path.join(bakes_dst, 'light_v107'), exist_ok=True)
-    copy_glob(lms, os.path.join(bakes_dst, 'light_v107'), '*.dclm')
-    copy_file(os.path.join(lms, 'order.txt'), os.path.join(bakes_dst, 'light_v107', 'order.txt'))
-    write_log(L('light maps of the fixtures:', 'карты света светильников:') + ' %d' % nlm, 'ok')
-    # 12.12.2026 evening (the player: the z-fight / chain-link decisions are the static part of the room, "bake it as
-    # the dev shows it"): mod\roombake\zfight\stxxx.txt - written by the dev - into the pack under roombake/zfight;
-    # the game reads them from the program (runtime pt_renderer.c zb_read) and writes none.
-    zbs = os.path.join(MOD_DIR, 'roombake', 'zfight')
-    nzb = count_files(zbs, 'st*.txt') if os.path.isdir(zbs) else 0
-    if nzb < 3:
-        raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет:') + ' roombake\\zfight (%d)' % nzb)
-    os.makedirs(os.path.join(bakes_dst, 'zfight'), exist_ok=True)
-    copy_glob(zbs, os.path.join(bakes_dst, 'zfight'), 'st*.txt')
-    write_log(L('z-fight decisions of the rooms:', 'решения z-fight комнат:') + ' %d' % nzb, 'ok')
     # 15.11.2026 (v1.08): the rooms the mod's author edited in the Studio (characters in cutscenes, polygons whose black
     # is a colour, the script, zones, UV). The package carries only "what to change" (mod\roomedits\room_edits.json:
     # offsets and lengths of pieces of a room block, the bytes of the mod's own, hashes - no room of the game);
@@ -1517,6 +1534,25 @@ def step_pack_data(tools, proj):
         else:
             write_log(L('rooms with the mod\'s edits:', 'комнаты с правками мода:') +
                       ' %d' % count_files(os.path.join(red, 'rooms'), 'ST*.DAT'), 'ok')
+    # 28.12.2026 (v1.09): the ready data of the rooms - what a room shows and hides (the room bakes, since v1.08), the
+    # light the author baked and the lamps it is of, the shade of the corners, the light of the drawn lamps, the tone, the
+    # z-fight decisions. mod\roombake has them without any geometry of the game: the corners of a light map are told as
+    # differences from the room of the disc. mod\tools\room_static.py puts them onto the rooms of the player's disc (the
+    # ones with the mod's edits - made just above) and writes roombake\ and roomedit\rooms\stxxx\ of the pack folder: the
+    # game reads them from the program (runtime/src/dc_store.cpp), those under roomedit as a layer below the player's mods.
+    # The folder of an earlier run goes first.
+    bakes_dst = os.path.join(stage, 'roombake')
+    if os.path.exists(bakes_dst):
+        _rmtree(_long(bakes_dst), True)
+    bakes = os.path.join(MOD_DIR, 'roombake')
+    if count_files(os.path.join(bakes, 'display'), 'ST*.json') < 100 or not os.path.isfile(os.path.join(bakes, 'static.json')):
+        raise InstallError(L('Missing from the installer package:', 'В пакете установщика нет:') + ' roombake')
+    run_tool(tools['python'], [os.path.join(MOD_DIR, 'tools', 'room_static.py'), 'apply', bakes, O.disc_path, stage] +
+             (['--files=' + os.path.join(v['dir'], v['disc_files'])] if v and v.get('disc_files') else []))
+    nb = count_files(os.path.join(bakes_dst, 'display'), 'st*.json')
+    if nb < 100:
+        raise InstallError(L('The ready data of the rooms was not made.', 'Готовые данные комнат не сделаны.'))
+    write_log(L('ready light and bakes of the rooms:', 'готовый свет и запекания комнат:') + ' %d' % nb, 'ok')
     # 15.11.2026 (v1.08, later): a disc whose ISO9660 directory does not list the game's files (the Brazilian Portuguese
     # translation hides them, the game reads them by its own table of sectors) - the version's list of them goes into
     # the program (disc_files.tsv: path, first sector, bytes). The game takes the files of the disc from it when the
@@ -1545,6 +1581,46 @@ def step_pack_data(tools, proj):
     if not os.path.isfile(pak):
         raise InstallError(L('The game data was not packed.', 'Данные игры не упаковались.'))
     write_log('dcme_data.pak: ' + n0(os.path.getsize(pak)) + ' ' + L('bytes', 'байт'), 'ok')
+
+
+# 15.12.2026: the section folders earlier setups made in mods - V3-V6 (04-06.10.2026) and the old V3 names; children
+# before their parent. Setup makes none of them any more (the player: "it is just extra junk").
+MODS_OLD_SECTIONS = ('rooms', 'doors', 'characters', 'weapons', 'items', 'screens', 'movie', 'sound\\bgm', 'sound\\se',
+                     'sound\\voice', 'sound', 'textures', 'collision', 'other', 'sounds\\effects', 'sounds\\stage',
+                     'sounds\\speech', 'sounds\\music', 'sounds', 'videos')
+
+
+def mods_prune_empty(mods):
+    """Removes each of MODS_OLD_SECTIONS that is an empty folder; a folder with anything in it stays, and so does
+    one that will not go (setup goes on). Returns how many went."""
+    n = 0
+    for sub in MODS_OLD_SECTIONS:
+        p = os.path.join(mods, *sub.split('\\'))      # 13.12.2026: '\\' is no separator on Linux
+        try:
+            if os.path.islink(p) or not os.path.isdir(p) or os.listdir(p):
+                continue
+            try:
+                os.rmdir(p)
+            except PermissionError:
+                os.chmod(p, stat.S_IWRITE)
+                os.rmdir(p)
+            n += 1
+        except OSError:
+            continue
+    return n
+
+
+# 15.12.2026: the first line of the list of model names that rebuild.ps1 (the studio's --names) and the studio write
+NAMES_HEAD = b'# Dino Crisis ME: every mesh of the game by name'
+
+
+def names_written_by_us(path):
+    """True for a names.txt that setup or the studio wrote (its first line), not a file of the player."""
+    try:
+        with open(path, 'rb') as f:
+            return f.read(len(NAMES_HEAD) + 3).lstrip(b'\xef\xbb\xbf').startswith(NAMES_HEAD)
+    except OSError:
+        return False
 
 
 def step_layout(game_dir, runtime_exe, sdl2_dir, proj):
@@ -1614,7 +1690,18 @@ def step_layout(game_dir, runtime_exe, sdl2_dir, proj):
                   + ' (%d), ' % moved + L('old files removed', 'старые файлы удалены') + ' (%d)' % removed, 'ok')
 
     copy_file(runtime_exe, os.path.join(game_dir, os.path.basename(runtime_exe)))
-    copy_file(os.path.join(sdl2_dir, 'lib', 'x64', 'SDL2.dll'), os.path.join(game_dir, 'SDL2.dll'))
+    if sdl2_dir:                                      # 13.12.2026: Linux - SDL2 of the system (dcme_install_linux.py)
+        copy_file(os.path.join(sdl2_dir, 'lib', 'x64', 'SDL2.dll'), os.path.join(game_dir, 'SDL2.dll'))
+    # 28.12.2026: dcme_av.dll reads the videos of mods Windows itself cannot (the HD pack made for Classic REbirth is H.264 High 4:4:4):
+    # FFmpeg (LGPL 2.1 or later), only MP4 / MOV with H.264 and AAC. The game looks for it in data\ (dc_movie.cpp) and works without it.
+    # mod\tools\av has the library, FFmpeg's source and how it is built. Linux: the native build uses the system's FFmpeg.
+    if os.name == 'nt':
+        for name in ('dcme_av.dll', 'FFMPEG_LICENSE.txt'):
+            src = os.path.join(MOD_DIR, 'tools', 'av', name)
+            if os.path.isfile(src):
+                copy_file(src, os.path.join(data, name))
+            else:
+                write_log(L('not in the package:', 'нет в пакете:') + ' ' + name, 'warn')
 
     # V3 (04.10.2026, the player: "a mods folder with subfolders in the folder the game is installed to"): the game looks
     # into mods at start - a file named like a game file replaces it (runtime/src/dc_mods.c; our rooms and collision -
@@ -1625,31 +1712,41 @@ def step_layout(game_dir, runtime_exe, sdl2_dir, proj):
     # itself (dc_mods.c, no other program). 08.12.2026: their folder is 'Third-Party Texture Packs' (the player: "rename
     # texture packs to ... third-party texture packs"); with an old 'Texture Packs' there no new one - the game's first
     # start moves the old one into it whole (the import built into the game).
+    # 15.12.2026 (the player: "all these subfolders are useless ... it is just extra junk" - a mod made in
+    # the studio lies in mods as its own folder): no empty section folders any more. The game reads rooms,
+    # characters, sound\bgm ... only when they hold files (dc_mods.c, dc_meshrep.cpp), and its watcher sees
+    # the whole mods tree, so a folder made later is taken too. The empty ones an earlier setup made go
+    # (mods_prune_empty); those with files of the player stay.
     mods = os.path.join(game_dir, 'mods')
-    for sub in ('rooms', 'doors', 'characters', 'weapons', 'items', 'screens', 'movie', 'sound\\bgm', 'sound\\se',
-                'sound\\voice', 'textures', 'collision', 'other'):
-        os.makedirs(os.path.join(mods, sub), exist_ok=True)
+    os.makedirs(mods, exist_ok=True)
     if not os.path.isdir(os.path.join(mods, 'Texture Packs')):
         os.makedirs(os.path.join(mods, 'Third-Party Texture Packs'), exist_ok=True)
-    for old in ('sounds\\effects', 'sounds\\stage', 'sounds\\speech', 'sounds\\music', 'sounds', 'videos'):
-        p = os.path.join(mods, old)
-        if os.path.isdir(p) and not os.listdir(p):
-            try:
-                os.rmdir(p)
-            except PermissionError:
-                os.chmod(p, stat.S_IWRITE)
-                os.rmdir(p)
+    gone = mods_prune_empty(mods)
+    if gone:
+        write_log(L('empty folders of an earlier setup removed from mods:',
+                    'пустые папки прошлой установки убраны из mods:') + ' %d' % gone, 'ok')
     write_log(L('mods folder:', 'папка mods:') + ' ' + mods, 'ok')
 
     # 06.10.2026: mods\names.txt - every mesh of the game by name; a model under its name in mods the game takes by itself
     # (dc_meshrep.cpp). The modding app is a separate download; the list is made when the package is built (rebuild.ps1,
     # step 2) and the modding app rewrites it at every start.
+    # 15.12.2026 (the player chose "move it into data" - mods holds only the folders of the mods): the list lies in
+    # data\names.txt, the game reads it from its own folder (dc_meshrep.cpp scan_all; mods\names.txt only when data\ has
+    # none). A mods\names.txt that setup or the studio wrote goes (names_written_by_us); one of the player's own stays.
     names = os.path.join(MOD_DIR, 'mods', 'names.txt')
     if os.path.isfile(names):
-        copy_file(names, os.path.join(mods, 'names.txt'))
-        write_log(L('model names for mods:', 'имена моделей для mods:') + ' ' + mods + '\\names.txt', 'ok')
+        copy_file(names, os.path.join(data, 'names.txt'))
+        write_log(L('model names for mods:', 'имена моделей для mods:') + ' ' + os.path.join(data, 'names.txt'), 'ok')
     else:
         write_log(L('not in the package:', 'нет в пакете:') + ' mods\\names.txt', 'warn')
+    old_names = os.path.join(mods, 'names.txt')
+    if os.path.isfile(old_names) and names_written_by_us(old_names):
+        try:
+            remove_file(old_names)
+            write_log(L('the old list of model names removed from mods',
+                        'старый список имён моделей убран из mods'), 'ok')
+        except OSError:
+            pass
 
     # 08.10.2026: another version of the game stood in this folder - its quicksaves do not suit the new one (a snapshot of
     # the whole memory, laid out differently by each version). They move into a subfolder of data\, nothing is deleted;
@@ -1700,15 +1797,205 @@ def step_layout(game_dir, runtime_exe, sdl2_dir, proj):
         else:
             write_log(L('not in the package:', 'нет в пакете:') + ' ' + doc, 'warn')
 
-    # 11.10.2026 (the player: "after the install an uninstall exe is needed in the same folder"): build_setup.ps1 builds
-    # Uninstall.exe (installer\Uninstall.cs) and puts it into the package next to this script
-    uninst = os.path.join(SCRIPT_DIR, 'Uninstall.exe')
-    if os.path.isfile(uninst):
-        copy_file(uninst, os.path.join(game_dir, 'Uninstall.exe'))
-    else:
-        write_log(L('not in the package:', 'нет в пакете:') + ' Uninstall.exe', 'warn')
+    # 29.12.2026: the setups of 1.0-1.08 put Uninstall.exe here; there is none any more (antivirus engines took it for malware,
+    # build_setup.ps1) and an update takes the old one away. Only ours, by the name it gave its copy: the player may have
+    # installed into a folder with another program's Uninstall.exe
+    old = os.path.join(game_dir, 'Uninstall.exe')
+    try:
+        with open(old, 'rb') as f:
+            ours = 'DinoCrisisME_Uninstall_'.encode('utf-16-le') in f.read(1 << 20)
+        if ours:
+            remove_file(old)
+            write_log(L('the Uninstall.exe of the older version removed', 'Uninstall.exe прежней версии удалён'))
+    except FileNotFoundError:
+        pass
+    except OSError as e:                              # in use, or held by an antivirus: not worth stopping setup
+        write_log(L('could not remove the old Uninstall.exe:', 'не удалось удалить старый Uninstall.exe:') + ' %s' % e, 'warn')
 
     write_log(L('game folder ready:', 'папка игры готова:') + ' ' + game_dir, 'ok')
+
+
+# ──────────────────────── NVIDIA DLSS, AMD FSR ───────────────────────────────────
+def signed_by(path, who):
+    """True - Windows trusts the signature of the file and it is of this maker (WinVerifyTrust, no window, no network)"""
+    if os.name != 'nt':
+        return False
+    import ctypes
+    from ctypes import wintypes as W
+
+    class GUID(ctypes.Structure):
+        _fields_ = [('a', W.DWORD), ('b', W.WORD), ('c', W.WORD), ('d', ctypes.c_ubyte * 8)]
+
+    class FileInfo(ctypes.Structure):
+        _fields_ = [('cb', W.DWORD), ('path', W.LPCWSTR), ('file', W.HANDLE), ('subject', ctypes.c_void_p)]
+
+    class Data(ctypes.Structure):
+        _fields_ = [('cb', W.DWORD), ('policy', ctypes.c_void_p), ('sip', ctypes.c_void_p), ('ui', W.DWORD), ('revocation', W.DWORD),
+                    ('choice', W.DWORD), ('file', ctypes.POINTER(FileInfo)), ('action', W.DWORD), ('state', W.HANDLE),
+                    ('url', W.LPCWSTR), ('flags', W.DWORD), ('context', W.DWORD), ('settings', ctypes.c_void_p)]
+
+    class Cert(ctypes.Structure):
+        _fields_ = [('cb', W.DWORD), ('cert', ctypes.c_void_p)]
+    try:
+        wt = ctypes.WinDLL('wintrust')
+        cr = ctypes.WinDLL('crypt32')
+        wt.WinVerifyTrust.argtypes = [W.HWND, ctypes.POINTER(GUID), ctypes.POINTER(Data)]
+        wt.WinVerifyTrust.restype = ctypes.c_long
+        wt.WTHelperProvDataFromStateData.argtypes = [W.HANDLE]
+        wt.WTHelperProvDataFromStateData.restype = ctypes.c_void_p
+        wt.WTHelperGetProvSignerFromChain.argtypes = [ctypes.c_void_p, W.DWORD, W.BOOL, W.DWORD]
+        wt.WTHelperGetProvSignerFromChain.restype = ctypes.c_void_p
+        wt.WTHelperGetProvCertFromChain.argtypes = [ctypes.c_void_p, W.DWORD]
+        wt.WTHelperGetProvCertFromChain.restype = ctypes.POINTER(Cert)
+        cr.CertGetNameStringW.argtypes = [ctypes.c_void_p, W.DWORD, W.DWORD, ctypes.c_void_p, W.LPWSTR, W.DWORD]
+        act = GUID(0x00AAC56B, 0xCD44, 0x11D0, (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE))
+        fi = FileInfo(ctypes.sizeof(FileInfo), path, None, None)
+        d = Data()
+        d.cb = ctypes.sizeof(Data)
+        d.ui = 2                                                       # no window
+        d.choice = 1                                                   # a file
+        d.file = ctypes.pointer(fi)
+        d.action = 1                                                   # check, keep the state
+        d.flags = 0x1000                                               # only what is on this PC
+        nobody = W.HWND(-1)
+        ok = wt.WinVerifyTrust(nobody, ctypes.byref(act), ctypes.byref(d)) == 0
+        name = ''
+        if ok:
+            sg = wt.WTHelperGetProvSignerFromChain(wt.WTHelperProvDataFromStateData(d.state), 0, False, 0)
+            c = wt.WTHelperGetProvCertFromChain(sg, 0) if sg else None
+            if c:
+                buf = ctypes.create_unicode_buffer(256)
+                cr.CertGetNameStringW(c.contents.cert, 4, 0, None, buf, 256)
+                name = buf.value
+        d.action = 2                                                   # done with it
+        wt.WinVerifyTrust(nobody, ctypes.byref(act), ctypes.byref(d))
+        return ok and name.upper().startswith(who)
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def up_fault(up, path, sha):
+    """None - the file is the maker's library for 64-bit Windows; else why it is not"""
+    with open(path, 'rb') as f:
+        head = f.read(4096)
+    at = int.from_bytes(head[60:64], 'little') if head[:2] == b'MZ' else 0
+    if not at or at + 6 > len(head) or head[at:at + 4] != b'PE\0\0' or head[at + 4:at + 6] != b'\x64\x86':
+        return L('%s is not a 64-bit Windows library' % path, '%s - не 64-битная библиотека Windows' % path)
+    if sha256(path) != sha and not signed_by(path, up.signer):
+        return L('%s has no valid signature of %s' % (path, up.maker), 'у %s нет верной подписи %s' % (path, up.maker))
+    return None
+
+
+def up_pick(up, names):
+    """the files of the upscaler among the names of an archive or a folder, all out of one place: the release build, never
+    the development one; None - they are not there"""
+    by = {}
+    for n in names:
+        d, f = n.replace('\\', '/').rpartition('/')[::2]
+        by.setdefault(d, {})[f.lower()] = n
+    hit = []
+    for d, have in by.items():
+        low = '/' + d.lower() + '/'
+        if '/dev/' not in low and all(f[0] in have for f in up.files):
+            hit.append((0 if '/rel/' in low else 1, len(low), [have[f[0]] for f in up.files]))
+    return min(hit)[2] if hit else None
+
+
+def up_unzip(up, path, work):
+    """(the files, the maker's licence or None) out of an archive, into work; (None, None) - it has none"""
+    with zipfile.ZipFile(path) as z:
+        names = [i.filename for i in z.infolist() if not i.is_dir()]
+        got = up_pick(up, names)
+        if not got:
+            return None, None
+        lic = min((n for n in names if re.fullmatch(r'(.*/)?licen[sc]e(\.txt|\.md)?', n, re.I)), key=len, default=None)
+        out = []
+        for n, to in list(zip(got, (f[0] for f in up.files))) + ([(lic, up.licence[0])] if lic else []):
+            out.append(os.path.join(work, to))
+            with z.open(n) as src, open(out[-1], 'wb') as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        return out[:len(up.files)], (out[-1] if lic else None)
+
+
+def up_given(up, path, work):
+    """(the files, the licence or None) from what the user points at: the .dll, an archive, or a folder with either"""
+    what = up.files[-1][0]
+    if os.path.isfile(path):
+        if path.lower().endswith('.dll'):
+            if len(up.files) == 1:
+                return [path], None
+            near = os.path.dirname(path)                               # the other files of it lie next to it
+            got = up_pick(up, os.listdir(near))
+            if not got:
+                raise InstallError(L('%s must lie next to each other in %s' % (' + '.join(f[0] for f in up.files), near),
+                                     '%s должны лежать рядом в %s' % (' + '.join(f[0] for f in up.files), near)))
+            return [os.path.join(near, n) for n in got], None
+        if not zipfile.is_zipfile(path):
+            raise InstallError(L('%s is neither %s nor a .zip with it' % (path, what), '%s - не %s и не .zip с ним' % (path, what)))
+        got, lic = up_unzip(up, path, work)
+        if not got:
+            raise InstallError(L('no %s in %s' % (what, path), 'в %s нет %s' % (path, what)))
+        return got, lic
+    if not os.path.isdir(path):
+        raise InstallError(L('not found: ' + path, 'не найдено: ' + path))
+    found = []
+    seen = 0
+    want = [f[0] for f in up.files]
+    for d, _, files in os.walk(path):
+        seen += len(files)
+        found += [os.path.relpath(os.path.join(d, n), path) for n in files if n.lower() in want]
+        if seen > 50000:
+            break
+    got = up_pick(up, found)
+    if got:
+        return [os.path.join(path, n) for n in got], None
+    for n in sorted(os.listdir(path)):
+        q = os.path.join(path, n)
+        if n.lower().endswith('.zip') and os.path.isfile(q) and zipfile.is_zipfile(q):
+            got, lic = up_unzip(up, q, work)
+            if got:
+                return got, lic
+    raise InstallError(L('no %s and no .zip with it in %s' % (what, path), 'в %s нет ни %s, ни .zip с ним' % (path, what)))
+
+
+def put_upscaler(up, want, game_dir, work):
+    """NVIDIA DLSS into data\\dlss, AMD FSR into data\\fsr, where the game looks for them (runtime/src/dc_dlss.cpp, dc_fsr.cpp);
+    want - O.dlss, O.fsr. Whatever goes wrong here is a line of the log: the game works without it, its menu then keeps the
+    upscaler off. One already there stays."""
+    dst = os.path.join(game_dir, 'data', up.folder)
+    to = [os.path.join(dst, f[0]) for f in up.files]
+    where = 'data\\%s\\%s' % (up.folder, up.files[-1][0])
+    try:
+        here = all(os.path.isfile(t) and up_fault(up, t, f[3]) is None for t, f in zip(to, up.files))
+        if not want or (here and want == 'download' and all(sha256(t) == f[3] for t, f in zip(to, up.files))):
+            if here:
+                write_log(up.name + ': ' + L('already there,', 'уже на месте,') + ' ' + where, 'ok')
+            return
+        if os.name != 'nt':
+            raise InstallError(L('it is for Windows only', 'он только для Windows'))
+        os.makedirs(work, exist_ok=True)
+        if want == 'download':
+            src, lic = [os.path.join(work, f[0]) for f in up.files], os.path.join(work, up.licence[0])
+            for s, f in zip(src, up.files):
+                get_file(f[1], s, f[2])
+            get_file(up.licence[1], lic)
+        else:
+            src, lic = up_given(up, want, work)
+        for s, f in zip(src, up.files):
+            why = up_fault(up, s, f[3])
+            if why:
+                raise InstallError(why)
+        os.makedirs(dst, exist_ok=True)
+        for s, t in zip(src, to):
+            if os.path.abspath(s).lower() != os.path.abspath(t).lower():
+                copy_file(s, t)
+        if lic and os.path.isfile(lic):
+            copy_file(lic, os.path.join(dst, up.licence[0]))
+        write_log(up.name + ': ' + where, 'ok')
+    except Exception as e:                                             # a download, an archive, a folder without rights - never the whole setup
+        e = str(e).rstrip('.')
+        write_log(L('%s was not added: %s. The game works without it.' % (up.name, e),
+                    '%s не добавлен: %s. Игра работает и без него.' % (up.name, e)), 'warn')
 
 
 # ─────────────────────────── the shortcut ──────────────────────────────────────
@@ -1835,7 +2122,8 @@ def step_shortcut(game_dir):
 
 # ─────────────────────────── the command line ──────────────────────────────────
 _PARAMS = (('DiscPath', str), ('InstallPath', str), ('RecompZip', str), ('SkipPrereq', bool), ('KeepBuildTree', bool),
-           ('NoShortcut', bool), ('RemoveTools', bool), ('Lang', str), ('DryRun', bool), ('Toolchain', str))
+           ('NoShortcut', bool), ('RemoveTools', bool), ('Lang', str), ('DryRun', bool), ('Toolchain', str), ('Dlss', str),
+           ('Fsr', str))
 _POSITIONAL = ('DiscPath', 'InstallPath', 'RecompZip', 'Lang', 'Toolchain')
 
 
@@ -1893,9 +2181,26 @@ def parse_args(argv):
     O.lang = got.get('Lang', 'en').lower()
     O.dry_run = got.get('DryRun', False)
     O.toolchain = got.get('Toolchain', 'auto').lower()
+    O.dlss, O.fsr = ('download' if v.lower() == 'download' else os.path.abspath(v) if v else ''
+                     for v in (got.get(k, '').strip().strip('"') for k in ('Dlss', 'Fsr')))
 
 
 # ──────────────────────────────── the run ──────────────────────────────────────
+def check_free_space(folder, need_mb=2800):
+    """28.12.2026 (v1.09: the ready light of the rooms goes into the program): the build tree takes 2 GB, the game 0.6 GB. Too
+    little space is said at once, not as "No space left on device" ten minutes later"""
+    d = os.path.abspath(folder)
+    while not os.path.isdir(d) and os.path.dirname(d) != d:
+        d = os.path.dirname(d)
+    try:
+        free = shutil.disk_usage(d).free / 1048576
+    except OSError:
+        return                                                   # not known - as before
+    if free < need_mb:
+        raise InstallError(L('Not enough free space in %s: %.1f GB. Setup needs about 3 GB while it works, the game then takes 0.6 GB.' % (d, free / 1024),
+                             'Мало свободного места в %s: %.1f ГБ. На время установки нужно около 3 ГБ, сама игра займёт 0,6 ГБ.' % (d, free / 1024)))
+
+
 def main(argv=None):
     _setup_output()
     try:
@@ -1927,6 +2232,7 @@ def main(argv=None):
             write_log(L('-DryRun: checks passed, nothing was installed.', 'Ключ -DryRun: проверки пройдены, установка не выполнялась.'), 'ok')
             return 0
 
+        check_free_space(O.install_path)
         # the game goes right into the chosen folder; the build tree next to it is removed at the end
         src_root = os.path.join(O.install_path, '.build-src')
         game_dir = O.install_path
@@ -1943,6 +2249,8 @@ def main(argv=None):
         step_pack_data(tools, proj)                      # the game data - into dcme_data.pak, before the build
         exe = step_build_runtime(tools, fw, proj)
         step_layout(game_dir, exe, sdl, proj)
+        put_upscaler(DLSS, O.dlss, game_dir, os.path.join(src_root, 'dlss'))
+        put_upscaler(FSR, O.fsr, game_dir, os.path.join(src_root, 'fsr'))
         step_shortcut(game_dir)
 
         if not O.keep_build_tree:

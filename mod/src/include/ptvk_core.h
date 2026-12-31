@@ -47,6 +47,16 @@ int  ptvk_wait_fence(VkFence f);
 int  ptvk_lost(void);
 void ptvk_mark_lost(int vkresult);
 
+/* 28.12.2026 (dev only): what the card was lost on (pt_vulkan.cpp, DC_VK_FAULT): the name a picture or a buffer has in the
+ * journal, the pass a command buffer has come to */
+#ifndef DCME_RELEASE
+VkResult ptvk_named_image(VkResult r, const VkImageCreateInfo* ci, const VkImage* o, int line);
+VkResult ptvk_named_buffer(VkResult r, const VkBufferCreateInfo* ci, const VkBuffer* o, int line);
+void     ptvk_mark(VkCommandBuffer cb, const char* what);
+#else
+#define ptvk_mark(cb, what) ((void)0)
+#endif
+
 #ifdef __cplusplus
 }
 #endif

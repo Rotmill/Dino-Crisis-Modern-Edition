@@ -20,6 +20,8 @@
 #include <SDL.h>
 #include "cpu_state.h"
 #include "dc_cheats.h"
+#include "dc_modes.h"
+#include "dc_store.h"
 
 extern uint8_t *memory_get_ram_ptr(void);
 extern uint8_t *memory_get_scratchpad_ptr(void);
@@ -28,6 +30,11 @@ extern int dc_file_finish(FILE *f);
 extern int dc_replace_file(const char *tmp, const char *dst);
 extern int dc_menu_is_open(void);
 extern int dc_qslot_pool_sync(uint8_t *r);      /* dc_quickslots.c, 04.11: счёт патронов игры (CH_POOL) - заново из сумки */
+extern const uint8_t *memory_mod_ptr(uint32_t phys, uint32_t len);   /* memory.c, 14.12 (погоня): память для модов - чтение */
+extern uint8_t *memory_mod_wptr(uint32_t phys, uint32_t len);        /* ... и запись нашим кодом (тело врага) */
+extern const uint16_t *gpu_get_vram(void);                           /* gpu.c: VRAM 1024 x 512 */
+extern void gpu_vram_put_rect(int x, int y, int w, int h, const uint16_t *src);
+extern uint8_t *dc_mods_game_file(const char *stem, const char *ext, uint32_t *n);   /* dc_mods.c: файл игры с его модом */
 
 #define CH_FILE "dc_cheats.cfg"
 #define CH_CAPS "dc_cheats_caps.cfg"
@@ -127,6 +134,9 @@ static const ChKey s_keys[CH_COUNT] = {
      * удара), 2 Always - прежнее «вкл» */
     { "cheat.hpbar_regina",    0.f, 0.f, 2.f, 1 },
     { "cheat.hpbar_enemy",     0.f, 0.f, 2.f, 1 },
+    /* 14.12.2026 вечер (игрок: «Трупы в выпуске. Выключить, сделать пунктом в читс»): трупы на месте убийства (cp_* ниже),
+     * по умолчанию выкл.; DC_CHEAT_CORPSES=0 - откат (key_sup): ключа нет, трупов нет */
+    { "cheat.corpses",         0.f, 0.f, 1.f, 1 },
 };
 
 static float s_val[CH_COUNT];
@@ -134,6 +144,7 @@ static char  s_last[4096];                      /* содержимое файл
 static int   s_last_n = -1;                     /* -1 - ещё не читали, -2 - файла нет */
 static char  s_extra[2048];                     /* незнакомые строки файла - при записи из игры остаются */
 static unsigned s_poll_ms = 0;
+static int s_mode = 0, s_mode_locked = 0;      /* 13.12.2026: a game mode is on (its own cheats, below) */
 
 /* ⭐ 02.11.2026: адреса читов - USA v1.1 (шестизначные make_version.py не переносит). Пока читы не перенесены на другие версии,
  * на чужом образе их нет: на первом такте с exe в RAM - сверка кода и данных игры по адресам USA v1.1 (начала функций, которые
@@ -206,11 +217,13 @@ static int hpbars_on(void) {                    /* 06.12.2026: DC_CHEAT_HPBARS=0
     if (v < 0) { const char *e = getenv("DC_CHEAT_HPBARS"); v = (e && *e == '0') ? 0 : 1; }
     return v;
 }
+static int cp_env_on(void);                   /* 14.12 вечер: откат трупов DC_CHEAT_CORPSES - ниже, у fw_env */
 /* игра умеет ключ: sup таблицы и откат ключа */
 static int key_sup(int k) {
     if (!s_keys[k].sup) return 0;
     if (k == CH_ENEMY_HP_THERI || k == CH_ENEMY_HP_COMPY || k == CH_DMG_TAKEN_THERI || k == CH_DMG_TAKEN_COMPY) return kinds5_on();
     if (k == CH_HPBAR_REGINA || k == CH_HPBAR_ENEMY) return hpbars_on();                /* 06.12: DC_CHEAT_HPBARS=0 - ключей нет */
+    if (k == CH_CORPSES) return cp_env_on();                                            /* 14.12 вечер: DC_CHEAT_CORPSES=0 - ключа нет */
     return 1;
 }
 
@@ -282,6 +295,7 @@ volatile int g_dc_cheat_hooks = 0;              /* не 0 - debug_server.c зо�
                                                  * динозавров скрипта; 2 - на каждом входе в функцию (стоит временная правка) */
 static int s_cl_busy = 0;                       /* копию ставит код игры: урон по существам не трогать */
 static int s_cl_want = 0, s_sp_want = 0, s_fo_want = 0, s_ri_want = 0, s_ii_want = 0, s_pk_want = 0, s_fb_want = 0, s_hooks_want = 0;
+static int s_gb_want = 0;                       /* 25.12: Give with a full bag - a box waits to be laid, or lies in this room */
 static int s_gh_want = 0;                       /* «Идут за дверь: всегда» - вожаки входят и туда, куда игра их не ведёт */
 static int s_co_want = 0;                       /* «Костюм» выбран (не «как выбран») */
 static int s_co_mis = 0;                        /* в RAM не свой костюм игрока (чит или быстрое сохранение с ним): хуки нужны, пока
@@ -294,6 +308,10 @@ static float s_mv_acc = 0.f;                    /* её доля кадра ан
 static int s_es_want = 0;                       /* «Скорость динозавров» не 100 % и «Динозавры стоят» выключено */
 static float s_es_acc[10];                      /* то же по слотам существ */
 static int s_un_want = 0;                       /* «Невидимость для динозавров» */
+static int s_zn_want = 0;                       /* 14.12: погоня «всегда» - путь в комнате без зон ИИ (zn_pre) */
+static int s_cp_want = 0;                       /* 14.12: трупы остаются на месте убийства (cp_* ниже) */
+static int s_aq_want = 0;                       /* 14.12: очередь существ сверх 10 (aq_* ниже) */
+static int s_aq_guard = 0;                      /* 14.12 вечер: очереди нет - сторож слота 10+ (aq_guard) */
 static volatile float s_gs_k = 1.f;             /* «Скорость игры»: k / 100 (1 - как в игре); main.cpp - dc_cheats_game_speed */
 volatile uint32_t g_dc_call_wrap_ra = 0;        /* hle_dispatch.c: вызов с этим адресом возврата (ход существа из цикла
                                                  * func_8004A41C) - между dc_cheats_call_pre и _post; 0 - не нужно */
@@ -314,6 +332,36 @@ static int cl_follow_on(void) {                 /* DC_CHEAT_CL_FOLLOW=0 - отк
     if (v < 0) { const char *e = getenv("DC_CHEAT_CL_FOLLOW"); v = (e && *e == '0') ? 0 : 1; }
     return v;
 }
+/* 14.12.2026, погоня «всегда» за всеми врагами (fw_* ниже, у «Идут за дверь»): откаты по частям */
+static int fw_env(const char *name, int *v) {
+    if (*v < 0) { const char *e = getenv(name); *v = (e && *e == '0') ? 0 : 1; }
+    return *v;
+}
+static int fw_all_on(void)   { static int v = -1; return fw_env("DC_CHEAT_FOLLOW_ALL", &v); }    /* все враги, не только раптор и компсогнат */
+static int fw_keep_on(void)  { static int v = -1; return fw_env("DC_CHEAT_FOLLOW_KEEP", &v); }   /* враг остаётся там, куда пришёл */
+static int fw_bring_on(void) { static int v = -1; return fw_env("DC_CHEAT_FOLLOW_BRING", &v); }  /* тело врага - в комнату без его модели */
+static int fw_path_on(void)  { static int v = -1; return fw_env("DC_CHEAT_FOLLOW_PATH", &v); }   /* путь к Регине в комнате без зон ИИ */
+/* 14.12 вечер: вентиляция - ST110 и ST111 (1F), ST501 (B2) и её двойник этапа 8 ST801 (то же место позже по игре): туда за Региной не
+ * входит никто - ни сами, ни 0x5B игры, оставшиеся там не встают. Игрок: «В вентиляцию динозавры попасть не могут. Это исключение
+ * должно быть.» Откат - DC_CHEAT_FOLLOW_VENTS=0 */
+/* 14.12 вечер: вошедшие сами (без вожака игры и его сцены входа) дают Регине отбежать от двери - входят через 3 с после неё, где бы
+ * она ни была. Игрок: «игроку нужно дать время, чтобы он успел отбежать немного от двери, чтобы динозавры заспавнились именно
+ * немножечко погодя, немножечко позади него»; поправка того же вечера: «чтобы они не ждали, пока Регина отбежит на 3 метра. Пусть они
+ * входят через 3 секунды как раз. Просто, да, не ожидая.» Откат - DC_CHEAT_FOLLOW_GAP=0 (через 1.5 с) */
+static int fw_gap_on(void)   { static int v = -1; return fw_env("DC_CHEAT_FOLLOW_GAP", &v); }
+#define FW_GAP_T    90                          /* 3 с (такты по 1/30 с) */
+/* 14.12 ночь: пока игра держит Регину (сцена, скрипт), стая и гнавшиеся не входят - ждут и входят сразу после (cf_scene_hold).
+ * Откат - DC_CHEAT_FOLLOW_SCENE_WAIT=0 */
+static int fw_scene_wait_on(void) { static int v = -1; return fw_env("DC_CHEAT_FOLLOW_SCENE_WAIT", &v); }
+static int fw_vent(int rid) {
+    static int v = -1;
+    return fw_env("DC_CHEAT_FOLLOW_VENTS", &v) && (rid == 0x110 || rid == 0x111 || rid == 0x501 || rid == 0x801);
+}
+static int cp_env_on(void)   { static int v = -1; return fw_env("DC_CHEAT_CORPSES", &v); }      /* 14.12: трупы на месте убийства (cp_*) */
+static int aq_env_on(void)   { static int v = -1; return fw_env("DC_ACTOR_QUEUE", &v); }        /* 14.12: очередь существ сверх 10 (aq_*) */
+static int aq_guard_on(void) { static int v = -1; return fw_env("DC_ACTOR_QUEUE_GUARD", &v); }  /* 14.12 вечер: очереди нет - слот 10+ пропускается */
+static int aq_next_on(void)  { static int v = -1; return fw_env("DC_ACTOR_QUEUE_NEXT", &v); }   /* 14.12 вечер: первый ждущий не встаёт - выходит следующий */
+static int cp_respawn_on(void) { static int v = -1; return fw_env("DC_CHEAT_CORPSES_RESPAWN", &v); }   /* 14.12 вечер: трупы и без флага смерти */
 static int ri_env_on(void) {                    /* DC_CHEAT_RAND_ITEMS=0 - откат «Случайных предметов» */
     static int v = -1;
     if (v < 0) { const char *e = getenv("DC_CHEAT_RAND_ITEMS"); v = (e && *e == '0') ? 0 : 1; }
@@ -423,6 +471,9 @@ static void recalc(void) {
     const int mv = (base && mv_env_on() && ev_k(CH_SPEED)) ? 1 : 0;
     const int es = (base && es_env_on() && ev_k(CH_ENEMY_SPEED) && !ev_on(CH_FREEZE)) ? 1 : 0;
     const int un = (base && un_env_on() && ev_on(CH_UNSEEN)) ? 1 : 0;
+    const int cp = (base && cp_env_on() && ev_on(CH_CORPSES)) ? 1 : 0;   /* 14.12 вечер: трупы - пункт Bodies Stay */
+    const int aq = (dc_cheats_enabled() && aq_env_on()) ? 1 : 0;   /* 14.12: очередь сверх 10 - тоже */
+    const int ag = (dc_cheats_enabled() && !aq && aq_guard_on()) ? 1 : 0;   /* 14.12 вечер: очереди нет - сторож слота 10+ */
     if ((cl || gh) && !s_cl_want && !s_gh_want) cl_arm();
     if (sp && !s_sp_want) sp_arm();
     if (ri && !s_ri_want) ri_arm();
@@ -444,9 +495,13 @@ static void recalc(void) {
     s_es_want = es;
     if (!es) memset(s_es_acc, 0, sizeof s_es_acc);
     s_un_want = un;
-    g_dc_call_wrap_ra = un ? 0x8004A488u : 0u;
+    s_cp_want = cp;
+    s_aq_want = aq;
+    s_aq_guard = ag;
+    s_zn_want = (gh && fw_path_on()) ? 1 : 0;
+    g_dc_call_wrap_ra = (un || s_zn_want) ? 0x8004A488u : 0u;
     s_gs_k = (base && gs_env_on() && ev_k(CH_GAME_SPEED)) ? clampf(ev(CH_GAME_SPEED), 50.f, 300.f) / 100.f : 1.f;
-    s_hooks_want = (cl || sp || fo || ri || ii || pk || s_pk_n || fb || co || s_co_mis || ul || ic || rf || de || mv || es) ? 1 : 0;
+    s_hooks_want = (cl || sp || fo || ri || ii || pk || s_pk_n || fb || co || s_co_mis || ul || ic || rf || de || mv || es || cp || aq || ag || s_gb_want) ? 1 : 0;
     g_dc_cheat_hooks = s_rs_n ? 2 : s_hooks_want;
 }
 
@@ -572,11 +627,71 @@ static void ch_file_tick(unsigned now) {
     if (!ch_on_change()) { if (now - s_poll_ms >= 1000u) why = 1; }
     else if (s_menu_closed) why = 2;                              /* закрыли наше меню */
     else if (active && !was_active) why = 3;                      /* вернулись в окно игры */
-    else if (!active && now - s_poll_ms >= 1000u) why = 4;        /* окно не активно: файл может править студия */
+    else if (!active) {                                          /* окно не активно: файл может править студия. 25.12.2026: игра узнаёт о правке от системы (dc_store.h), а не смотрит раз в секунду */
+        static unsigned gen0 = 0; const unsigned gen = dc_store_gen();
+        if (dc_store_watches() ? gen != gen0 : now - s_poll_ms >= 1000u) why = 4;
+        gen0 = gen;
+    }
     s_menu_closed = 0;
     was_active = active;
-    if (why) { s_poll_ms = now; poll(0); }
+    if (why && !s_mode) { s_poll_ms = now; poll(0); }   /* 13.12: in a mode the file is not read (dc_cheats_mode_begin) */
 }
+
+/* ---- game modes (13.12.2026, dc_modes.c) ---------------------------------- */
+/* The player: "under each mode its own preset of settings and cheats... Any settings: you change them, and for this mode
+ * it is all kept". While a mode is on, dc_cheats.cfg is neither read nor written: the cheats are the defaults, then the
+ * cheat.* keys of its author's mode.cfg, then the player's changes in this mode (saves\<id>\mode_user.cfg). The author's
+ * "player_cheats": false - the player's changes are not taken and the menu changes nothing. Restore Defaults in a mode -
+ * its author's values. The mode off - dc_cheats.cfg is read again: the player's own cheats are back. The player's global
+ * cheats do not go into a mode. DC_MODES=0 - no modes. */
+static int ch_key_index(const char *key) {
+    for (int k = 0; k < CH_COUNT; k++) if (strcmp(key, s_keys[k].key) == 0) return k;
+    return -1;
+}
+typedef struct { float *v; int n; } ChModeAcc;
+static void mode_kv(const char *key, const char *val, void *ud) {
+    const int k = ch_key_index(key);
+    if (k < 0) return;
+    ChModeAcc *a = (ChModeAcc *)ud;
+    a->v[k] = clampf((float)atof(val), s_keys[k].lo, s_keys[k].hi);
+    a->n++;
+}
+static int mode_base(float *b) {                       /* the defaults, then the author's keys; their number */
+    for (int k = 0; k < CH_COUNT; k++) b[k] = s_keys[k].def;
+    ChModeAcc a = { b, 0 };
+    dc_modes_cfg_each(mode_kv, &a);
+    return a.n;
+}
+static void mode_rebuild(const char *why) {
+    const int na = mode_base(s_val);
+    ChModeAcc u = { s_val, 0 };
+    if (!s_mode_locked) dc_modes_user_each(mode_kv, &u);
+    recalc();
+    fprintf(stderr, "cheats: mode %s - %s: on=%d, %d keys from its mode.cfg, %d of the player's%s, %d changed from the "
+            "defaults; dc_cheats.cfg is not read or written in the mode%c", dc_modes_active_id(), why, s_val[CH_ON] > .5f, na,
+            u.n, s_mode_locked ? " (locked by its author)" : "", active_count(), 10);
+}
+static void mode_store(int k, const float *b) {        /* one key into the player's file of the mode */
+    if (s_val[k] < b[k] - 1e-4f || s_val[k] > b[k] + 1e-4f) {
+        char v[32];
+        snprintf(v, sizeof v, "%.4f", (double)s_val[k]);
+        dc_modes_user_set(s_keys[k].key, v);
+    } else dc_modes_user_del(s_keys[k].key);
+}
+void dc_cheats_mode_begin(int locked) {
+    if (!dc_cheats_enabled() || !dc_modes_active()) return;
+    s_mode = 1;
+    s_mode_locked = locked ? 1 : 0;
+    mode_rebuild("on");
+}
+void dc_cheats_mode_end(void) {
+    if (!s_mode) return;
+    s_mode = 0;
+    s_mode_locked = 0;
+    poll(1);                                           /* the player's own dc_cheats.cfg again */
+    s_poll_ms = SDL_GetTicks();
+}
+int dc_cheats_mode_locked(void) { return s_mode && s_mode_locked; }
 
 void dc_cheats_init(void) {
     for (int k = 0; k < CH_COUNT; k++) s_val[k] = s_keys[k].def;
@@ -597,6 +712,17 @@ void dc_cheat_set(int k, float v) {
     if (k < 0 || k >= CH_COUNT || !dc_cheats_enabled()) return;
     v = clampf(v, s_keys[k].lo, s_keys[k].hi);
     if (v == s_val[k]) return;
+    if (s_mode) {                                      /* 13.12: the mode's profile */
+        if (s_mode_locked) return;
+        float b[CH_COUNT];
+        mode_base(b);
+        s_val[k] = v;
+        recalc();
+        mode_store(k, b);
+        dc_modes_user_flush();
+        fprintf(stderr, "cheats: %s=%.4f (mode menu, %s)%c", s_keys[k].key, (double)v, dc_modes_active_id(), 10);
+        return;
+    }
     s_val[k] = v;
     recalc();
     write_file();
@@ -605,6 +731,13 @@ void dc_cheat_set(int k, float v) {
 
 void dc_cheats_reset(void) {
     if (!dc_cheats_enabled()) return;
+    if (s_mode) {                                      /* 13.12: the author's values of the mode */
+        if (s_mode_locked) return;
+        for (int k = 0; k < CH_COUNT; k++) dc_modes_user_del(s_keys[k].key);
+        dc_modes_user_flush();
+        mode_rebuild("Restore Defaults (menu)");
+        return;
+    }
     for (int k = 0; k < CH_COUNT; k++) s_val[k] = s_keys[k].def;
     recalc();
     write_file();
@@ -638,6 +771,7 @@ int dc_cheats_preset_save(int slot) {
 }
 int dc_cheats_preset_load(int slot) {
     if (!dc_cheats_enabled() || slot < 1 || slot > CH_PRESET_N) return -1;
+    if (s_mode && s_mode_locked) return -1;            /* 13.12: the author locked the cheats of the mode */
     char name[48], buf[sizeof s_last];
     preset_name(slot, name, sizeof name);
     FILE *f = fopen(name, "rb");
@@ -648,6 +782,12 @@ int dc_cheats_preset_load(int slot) {
     memcpy(extra, s_extra, sizeof extra);            /* чужие строки - из dc_cheats.cfg, не из пресета */
     parse(buf, n > 0 ? n : 0);
     memcpy(s_extra, extra, sizeof s_extra);
+    if (s_mode) {                                      /* 13.12: into the player's file of the mode, not dc_cheats.cfg */
+        float b[CH_COUNT];
+        mode_base(b);
+        for (int k = 0; k < CH_COUNT; k++) mode_store(k, b);
+        dc_modes_user_flush();
+    } else
     write_file();
     fprintf(stderr, "cheats: preset %d loaded from %s - on=%d, %d changed from the defaults%c", slot, name,
             s_val[CH_ON] > .5f, active_count(), 10);
@@ -926,6 +1066,7 @@ uint32_t dc_cheat_filter(uint32_t phys, uint32_t val, int w) {
 extern uint32_t dc_rng_seed_get(void);
 extern void dc_rng_seed_set(uint32_t s);
 extern void func_80056F0C(CPUState *cpu);
+extern void func_800599EC(CPUState *cpu);                   /* 14.12: 0x59 игры - запись состава на её место (погоня) */
 
 static int s_cl_mult = 1;                       /* существ на оригинал в этой комнате (1 - как в игре) */
 static int s_cl_pending = 0, s_cl_loads = -1;   /* вход в комнату / загрузка сейва - число берётся заново */
@@ -1172,7 +1313,8 @@ static int cl_orig_ok(const uint8_t *r, uint32_t s) {
  *    входить... это превратится в какое-то мучение... одну сцену... и после нее сразу всех запускать»): по одной за такт, на точке
  *    входа, если она свободна (Регина дальше 1.2 м, существа - 0.8 м), иначе рядом с ней. В первые 2.5 с - со входом вожака
  *    (+61 = 0x25), позже (не было слота или места) - сразу в бой; 10 с без места - остаток не идёт. Свежих копий рядом с ним не
- *    ставится, убитые копии не возвращаются.
+ *    ставится, убитые копии не возвращаются. 14.12 ночь: пока игра держит Регину (сцена, скрипт), стая не входит - ждёт и входит
+ *    сразу после, со входом в дверь (cf_scene_hold; копия в долгой сцене успевала схватить её до конца сцены).
  *  - «Идут за дверь: всегда»: вожаки, что гнались (до Регины не дальше 10 м), входят и туда, куда игра их не ведёт, - через дверь
  *    Регины (0xB789C), все разом, каждый со своей стаей: с вожаком, которого завела игра, а без него через 1.5 с (если в скрипте
  *    комнаты есть 0x5B из той комнаты - ждём игру 5 с, по сценарию - пока он идёт). Модель и движения - того же вида и той же раскладки движений из этой комнаты (живые существа, 0x5B, 0x59, 0x20),
@@ -1180,12 +1322,14 @@ static int cl_orig_ok(const uint8_t *r, uint32_t s) {
  *    0x5B игры в этот визит держатся. «Динозавры стоят» и «Невидимость» - никто не гнался.
  * Откат - DC_CHEAT_CL_FOLLOW=0. */
 #define CF_NEAR     10000                       /* «гнались»: до Регины не дальше 10 м, когда она ушла */
-typedef struct { uint8_t on, kind, bones, ai, n, made, stale; int8_t k, own; int16_t hp, chp[9]; int dist; uint32_t msig; } ClLead;
+typedef struct { uint8_t on, kind, bones, ai, n, made, stale, var, df; int8_t k, own; int16_t hp, chp[9]; int dist; uint32_t msig, mp;
+                 uint16_t room; } ClLead;                   /* 14.12: k 10..19 - ушедший из своей комнаты (fw_*), -3 - существо скрипта */
 typedef struct { ClTpl t; int8_t lead, fail; int16_t hp, x, y, z; uint8_t rot[2]; int t0; } CfCopy;   /* t0 - такт входа вожака */
 static int s_cl_rearm = 0;                      /* включили: сброс - на такте игры (recalc идёт и из потока чтения файла) */
 static ClLead s_cf_now[10], s_cf_go[10];        /* вожаки по слотам: этой комнаты / ушедшей - за Региной */
 static int s_cf_room = -1, s_cf_from = -1, s_cf_door = 0, s_cf_look = 0, s_cf_nlog = 0;
 static uint32_t s_cf_sig[10];                   /* кто в слоте: новая подпись во входе - вожак, которого завела игра */
+static unsigned s_cf_mine = 0;                  /* 14.12: слоты, где существо поставили мы (вошёл сам, на своё место) - не вожак игры */
 static CfCopy s_cf_q[9];                        /* стаи у двери: входят по одной за такт */
 static int s_cf_qn = 0, s_cf_block = 0;
 static int s_cf_clock = 0, s_cf_scene = 0;      /* такты; такт, когда игра завела вожака (его сцена входа) */
@@ -1197,7 +1341,31 @@ static uint8_t s_gh_rot[2];
 static uint32_t s_gh_5b[8][2];                  /* 0x5B из той комнаты: начало подпрограммы, команда */
 static uint8_t s_gh_5bs[8];                     /* ... по сценарию (+25) */
 static int s_gh_n5b = 0;
+static int s_fw_vent_from = -1, s_fw_vent_n = 0;   /* 14.12 вечер: Регина вошла в вентиляцию - из какой комнаты, сколько гнавшихся там */
 static int sp_room_id(const uint8_t *r);
+/* 14.12 (погоня «всегда», ниже у fw_*): существо скрипта, ушедшее за Региной из своей комнаты, - +0x198 = -(22 + запись) */
+#define FW_AW0      22
+/* указатель игры -> байты: RAM (0x80...) или память для модов (0x81 / 0x82: тело врага, перенесённое погоней); NULL - нет */
+static const uint8_t *gp_at(const uint8_t *r, uint32_t p, uint32_t len) {
+    const uint32_t top = p >> 24;
+    if (top == 0x80u) { const uint32_t a = ram_at(p, len); return a ? r + a : NULL; }
+    if ((top == 0x81u || top == 0x82u) && s_gh_want && fw_bring_on()) return memory_mod_ptr(p & 0x1FFFFFFFu, len);
+    return NULL;
+}
+static int fw_aw_ident(const uint8_t *r, uint32_t a, int j);
+static int fw20_find(const uint8_t *r, uint32_t s);
+static int fw_lead_here(uint8_t *r, const ClLead *L);
+static int fw_bring(uint8_t *r, const ClLead *L, ClTpl *t);
+static void fw_mark(const uint8_t *r, int k, uint32_t a);
+static void fw_keep_roster(uint8_t *r, int k, int cs);
+static int fw_aw_new(const uint8_t *r);
+static void fw_aw_set(uint8_t *r, int j, int slot, const ClLead *L, int cs);
+static void fw_visit_reset(int load);
+static void fw_room_ready(uint8_t *r);
+static void fw_track(uint8_t *r);
+static void fw_capture(uint8_t *r);
+static int fw_respawn(CPUState *cpu, uint8_t *r);
+static void fw_watch(uint8_t *r);
 
 /* запись состава существа слота s: оригинал состава в своей комнате или вошедший сам; -1 - нет */
 static int cf_ident(const uint8_t *r, uint32_t s) {
@@ -1209,19 +1377,24 @@ static int cf_ident(const uint8_t *r, uint32_t s) {
     }
     if (ro <= -CL_GHOST0 && ro > -CL_GHOST0 - 10)
         return r[CH_ROSTER + 24u * (uint32_t)(-CL_GHOST0 - ro) + 2] == r[a + 355] ? -CL_GHOST0 - ro : -1;
+    if (ro <= -FW_AW0 && ro > -FW_AW0 - 10) return fw_aw_ident(r, a, -FW_AW0 - ro);   /* 14.12: ушедший из своей комнаты - 10 + запись */
     return -1;
 }
 static void cf_reset(void) {                                 /* новая комната, загрузка сейва, включение - с нуля */
-    memset(s_cf_now, 0, sizeof s_cf_now); memset(s_cf_go, 0, sizeof s_cf_go); memset(s_cf_sig, 0, sizeof s_cf_sig);
+    memset(s_cf_now, 0, sizeof s_cf_now); memset(s_cf_go, 0, sizeof s_cf_go); memset(s_cf_sig, 0, sizeof s_cf_sig); s_cf_mine = 0;
     s_cf_from = -1; s_cf_door = 0; s_cf_look = 0; s_cf_nlog = 0;
     s_cf_qn = 0; s_cf_block = 0; s_cf_scene = 0;
     s_gh_on = 0; s_gh_t = 0; s_gh_n = 0; s_gh_block = 0; s_gh_from = -1; s_gh_done = 0; s_gh_n5b = 0; s_gh_now = 0;
+    s_fw_vent_from = -1;
 }
-/* слот для нового существа: не живой и не из скрипта комнаты (сценарий и вошедшие за Региной - игре), с 9 вниз; -1 - нет */
+#define CP_RO       (-40)                       /* 14.12: +0x198 трупа на месте убийства (cp_* ниже) */
+static int cp_evict(const uint8_t *r);
+/* слот для нового существа: не живой и не из скрипта комнаты (сценарий и вошедшие за Региной - игре), с 9 вниз; нет такого -
+ * слот трупа на месте убийства (14.12: копиям и вошедшим он уступает, cp_evict); -1 - нет */
 static int cl_free_slot(const uint8_t *r) {
     for (int s = 9; s >= 0; s--)
         if (!(r[CH_ACT + 608u * (uint32_t)s + 48] & 1) && !((s_cl_mask >> s) & 1u)) return s;
-    return -1;
+    return cp_evict(r);
 }
 static void cf_door_entry(uint8_t *r, int cs) {             /* стадия входа в дверь, как ставит 0x5B (+60 u32 = 0x2501) */
     const uint32_t c = CH_ACT + 608u * (uint32_t)cs;
@@ -1229,26 +1402,32 @@ static void cf_door_entry(uint8_t *r, int cs) {             /* стадия вх
 }
 /* раскладка набора движений: смещения 8 указателей его заголовка (у раптора и компсогната одна во всех комнатах, у урезанного
  * набора сцены ST10D - своя); 0 - не набор */
-static uint32_t cf_motion_sig(const uint8_t *r, uint32_t mp) {
-    const uint32_t m = (mp >> 24) == 0x80u ? ram_at(mp, 32u) : 0u;
+static uint32_t cf_motion_sig(const uint8_t *r, uint32_t mp) {     /* 14.12: и тело в памяти для модов (gp_at) */
+    const uint8_t *m = gp_at(r, mp, 32u);
     if (!m) return 0;
     uint32_t h = 2166136261u;
     for (uint32_t i = 0; i < 8u; i++) {
-        const uint32_t p = u32p(r + m + 4u * i);
-        if ((p >> 24) != 0x80u || p < mp || p - mp > 0x40000u) return 0;
+        const uint32_t p = u32p(m + 4u * i);
+        if ((p >> 24) != (mp >> 24) || p < mp || p - mp > 0x40000u) return 0;
         h = (h ^ (p - mp)) * 16777619u;
     }
     return h ? h : 1u;
 }
 static int cf_model_bones(const uint8_t *r, uint32_t mp) {  /* как dc_actor_model_bones, по указателю модели */
-    const uint32_t m = (mp >> 24) == 0x80u ? ram_at(mp, 24u) : 0u;
-    return (m && !u16p(r + m + 22)) ? u16p(r + m + 20) : -1;
+    const uint8_t *m = gp_at(r, mp, 24u);
+    return (m && !u16p(m + 22)) ? u16p(m + 20) : -1;
+}
+/* 14.12: вид, который ведёт стаю: с «всегда» (DC_CHEAT_FOLLOW_ALL) - все враги, которых множит «Больше врагов» (как cl_orig_ok:
+ * кости модели 21 раптор, 22 теризинозавр, 18 птеранодон, 7 компсогнат; не «не цель»), тиранозавр и люди - нет; иначе, как было,
+ * раптор и компсогнат */
+static int cf_kind_ok(const uint8_t *r, uint32_t a) {
+    const int nb = dc_actor_model_bones(r, a);
+    if (s_gh_want && fw_all_on()) return (nb == 21 || nb == 22 || nb == 18 || nb == 7) && !(r[a + 373] & 0x80);
+    return (r[a + 39] == 2 || r[a + 39] == 8) && (nb == 21 || nb == 7);
 }
 static int cf_lead_ok(const uint8_t *r, uint32_t a) {        /* может вести стаю (см. выше) */
-    if ((r[a + 48] & 3) != 3 || (r[a + 39] != 2 && r[a + 39] != 8) || (r[a + 398] & 0x80) || rd16(r, a + 280) <= 0 ||
-        r[a + 60] == 5) return 0;
-    const int nb = dc_actor_model_bones(r, a);
-    return nb == 21 || nb == 7;
+    if ((r[a + 48] & 3) != 3 || (r[a + 398] & 0x80) || rd16(r, a + 280) <= 0 || r[a + 60] == 5) return 0;
+    return cf_kind_ok(r, a);
 }
 /* снимок вожака слота s: k - запись состава (-2 - копия-вожак), own - чья стая: у её копий +0x198 = -(2 + own) */
 static void cf_fill(const uint8_t *r, uint32_t s, int k, int own) {
@@ -1272,6 +1451,7 @@ static void cf_fill(const uint8_t *r, uint32_t s, int k, int own) {
     const float dx = (float)(rd16(r, a + 32) - rd16(r, g + 32)), dz = (float)(rd16(r, a + 36) - rd16(r, g + 36));
     L->dist = (int)sqrtf(dx * dx + dz * dz);
     L->kind = r[a + 39]; L->ai = r[a + 398]; L->hp = rd16(r, a + 280);
+    L->var = r[a + 47]; L->df = r[a + 355]; L->mp = u32p(r + a + 156); L->room = (uint16_t)sp_room_id(r);   /* 14.12: погоня */
     L->bones = (uint8_t)dc_actor_model_bones(r, a);
     L->msig = cf_motion_sig(r, u32p(r + a + 152));
     L->k = (int8_t)k; L->own = (int8_t)own;
@@ -1285,6 +1465,7 @@ static void cf_snap(const uint8_t *r) {
         const int ok = cf_lead_ok(r, a);
         int k = ok ? cf_ident(r, s) : -1;
         if (ok && k < 0 && (int8_t)r[a + 0x198] == -(2 + (int)s)) k = -2;
+        else if (ok && k < 0 && s_gh_want && fw_all_on() && cl_clone_of(r + a) < 0 && fw20_find(r, s)) k = -3;   /* 14.12: существо скрипта */
         if (k == -1) continue;
         cf_fill(r, s, k, (int)s);
         if (s_cf_now[s].on) led |= 1u << s;
@@ -1344,13 +1525,16 @@ static void cf_watch(const uint8_t *r) {
         const uint32_t sig = (r[a + 48] & 1) ? 0x10000u | ((uint32_t)r[a + 0x198] << 8) | r[a + 39] : 0u;
         if (sig == s_cf_sig[s]) continue;
         s_cf_sig[s] = sig;
-        if (!sig || !s_cf_look || ro < 0 || cf_ident(r, s) != ro || (r[a + 398] & 0x80) || (r[a + 39] != 2 && r[a + 39] != 8)) continue;
+        if ((s_cf_mine >> s) & 1u) { if (!sig) s_cf_mine &= ~(1u << s); continue; }   /* 14.12: наш - его стая уже в очереди */
+        if (!sig || !s_cf_look || ro < 0 || cf_ident(r, s) != ro || (r[a + 398] & 0x80) ||
+            (s_gh_want && fw_all_on() ? !cf_kind_ok(r, a) : (r[a + 39] != 2 && r[a + 39] != 8))) continue;
         if (r[a + 60] != 4 && !(r[a + 60] == 1 && r[a + 61] == 0x25)) continue;
         const ClLead *L = NULL;
         for (int i = 0; i < 10 && !L; i++)
             if (s_cf_go[i].on && s_cf_go[i].k == ro) L = &s_cf_go[i];
         if (!s_cl_ready) s_cl_mask = cl_script_slots(r);     /* сцена входа до первого обычного такта: слоты скрипта - сейчас */
         cf_pack_start(r, (int)s, L);
+        if (s_gh_want && fw_keep_on()) fw_mark(r, ro, a);     /* 14.12: игра завела запись сюда - вернётся сюда же (погоня) */
         s_cf_scene = s_cf_clock;
         s_gh_now = 1;
         if (s_cf_nlog++ < 40)
@@ -1473,8 +1657,20 @@ static int cf_k_here(uint8_t *r, int k) {                    /* запись с�
     }
     return 0;
 }
+static void fw_5b_n_cb(const uint8_t *r, uint32_t sub, uint32_t start, uint32_t p, void *u) {   /* 14.12 вечер: все 0x5B комнаты */
+    (void)sub; (void)start;
+    if (r[p] == 0x5Bu) ++*(int *)u;
+}
 /* первый обычный такт комнаты, «всегда»: кто гнался, тот войдёт сам - через дверь Регины */
 static void cf_room_start(const uint8_t *r, int gh) {
+    if (s_fw_vent_from >= 0) {                               /* 14.12 вечер: вентиляция - за Региной никто */
+        int n5b = 0;
+        script_walk(r, fw_5b_n_cb, &n5b);
+        fprintf(stderr, "cheats: follow - room %02X stage %d is a vent: no dinosaur comes in after Regina, %d that chased her stay in "
+                "room %02X (the room script has %d 0x5B, they are held; DC_CHEAT_FOLLOW_VENTS=0 - as before)%c", r[CH_ROOM],
+                r[CH_ROOM + 1u], s_fw_vent_n, s_fw_vent_from, n5b, 10);
+        s_fw_vent_from = -1;
+    }
     if (!gh || s_cf_from < 0) return;
     int n = 0, near = 0;
     for (int i = 0; i < 10; i++)
@@ -1496,19 +1692,26 @@ static void cf_room_start(const uint8_t *r, int gh) {
 }
 /* «всегда»: гнавшиеся, кого здесь нет, - через дверь Регины, все разом (по одному за такт, ближний первым, каждый со своей стаей):
  * сразу с вожаком, которого завела игра, а без него - через 1.5 с; 0x5B из той комнаты в ходу - ждём игру 5 с, по сценарию - пока
- * идёт */
+ * идёт. 14.12 вечер: без вожака игры - через 3 с, не дожидаясь, где Регина (fw_gap_on выше) */
 static int cf_ghost(CPUState *cpu, uint8_t *r) {
     if (!s_gh_now) {
         if (s_gh_t < 45) return 0;
         const int live = cf_game_follow_live(r);
         if (live == 2 || (live == 1 && s_gh_t < 150)) return 0; /* игра ещё может завести его сама */
+        if (fw_gap_on() && s_gh_t < FW_GAP_T) return 0;   /* 14.12 вечер: ей - 3 с отбежать */
         s_gh_now = 1;
+        if (fw_gap_on()) {
+            const uint32_t g = CH_ACT + 10u * 608u;
+            const long long dx = rd16(r, g + 32) - s_gh_x, dz = rd16(r, g + 36) - s_gh_z;
+            fprintf(stderr, "cheats: follow - the dinosaurs of room %02X come in now, %.1f s after Regina (she is %d mm from her door) "
+                    "(DC_CHEAT_FOLLOW_GAP=0 - after 1.5 s)%c", s_cf_from, s_gh_t / 30.f, (int)sqrt((double)(dx * dx + dz * dz)), 10);
+        }
     }
     int best = -1;
     for (int i = 0; i < 10; i++) {
         const ClLead *L = &s_cf_go[i];
         if (!L->on || ((s_gh_done >> i) & 1u) || L->dist > CF_NEAR) continue;
-        if (L->k >= 0 && cf_k_here(r, L->k)) { s_gh_done |= 1u << i; continue; }
+        if (fw_lead_here(r, L)) { s_gh_done |= 1u << i; continue; }   /* уже здесь или убит (14.12: и ушедшие из своей комнаты) */
         if (best < 0 || L->dist < s_cf_go[best].dist) best = i;
     }
     if (best < 0) { s_gh_on = 2; return 0; }
@@ -1531,30 +1734,65 @@ static int cf_ghost(CPUState *cpu, uint8_t *r) {
     s_gh_block = 0;
     s_gh_done |= 1u << best;
     ClTpl t;
-    const int rank = cf_find_model(r, L, &t);
+    int rank = cf_find_model(r, L, &t);
+    if (!rank && fw_bring(r, L, &t)) rank = 5;                /* 14.12: модели его вида здесь нет - тело, снятое с него */
     if (!rank) {
-        fprintf(stderr, "cheats: follow - no model of kind %02X (%d bones) in this room, a dinosaur of room %02X stays there%c", L->kind,
-                L->bones, s_cf_from, 10);
+        fprintf(stderr, "cheats: follow - no model of kind %02X (%d bones) in this room%s, a dinosaur of room %02X stays there%c", L->kind,
+                L->bones, s_gh_want && fw_bring_on() ? " and no body of it to carry" : "", s_cf_from, 10);
         return 0;
     }
-    const int death = L->k >= 0 ? r[CH_ROSTER + 24u * (uint32_t)L->k + 2] : CL_FLAG0 + cs;
-    if (!cl_make_at(cpu, r, &t, cs, x, s_gh_y, z, s_gh_rot, death, L->hp, L->k >= 0 ? -CL_GHOST0 - L->k : -(2 + cs))) {
+    /* 14.12: остаётся здесь - запись состава снова запись (+0x198 = k: при уходе игра запишет её место сама), существо скрипта -
+     * запись ушедшего (+0x198 = -(22 + запись)) */
+    const int keep = s_gh_want && fw_keep_on();
+    int death, ro, aw = -1;
+    if (L->k >= 0 && L->k < 10) { death = r[CH_ROSTER + 24u * (uint32_t)L->k + 2]; ro = keep ? L->k : -CL_GHOST0 - L->k; }
+    else if (L->k >= 10) { aw = L->k - 10; death = L->df; ro = -(FW_AW0 + aw); }
+    else if (L->k == -3) { aw = keep ? fw_aw_new(r) : -1; death = L->df; ro = aw >= 0 ? -(FW_AW0 + aw) : -(2 + cs); }
+    else { death = CL_FLAG0 + cs; ro = -(2 + cs); }
+    if (!cl_make_at(cpu, r, &t, cs, x, s_gh_y, z, s_gh_rot, death, L->hp, ro)) {
         fprintf(stderr, "cheats: follow - the game did not make a dinosaur of room %02X in slot %d%c", s_cf_from, cs, 10);
         return 1;
     }
     cf_door_entry(r, cs);
+    s_cf_mine |= 1u << cs;
+    if (keep && L->k >= 0 && L->k < 10) fw_keep_roster(r, L->k, cs);
+    if (aw >= 0) fw_aw_set(r, aw, best, L, cs);
     s_gh_n++;
     s_gh_from = s_cf_from;
     cf_pack_start(r, cs, L);
-    static const char *const src[5] = { "", "a 0x20 command", "a 0x59 command", "a 0x5B command", "an actor" };
+    static const char *const src[6] = { "", "a 0x20 command", "a 0x59 command", "a 0x5B command", "an actor", "the body it carried" };
     const int hp = rd16(r, CH_ACT + 608u * (uint32_t)cs + 280);
-    if (L->k >= 0)
+    if (L->k >= 0 && L->k < 10)
         fprintf(stderr, "cheats: follow - roster dinosaur %d of room %02X came in by itself into slot %d at %d,%d (kind %02X, hp %d, model "
-                "%08X from %s), %d copies behind it%c", L->k, s_cf_from, cs, x, z, t.kind, hp, t.model, src[rank], cf_queued(cs), 10);
+                "%08X from %s)%s, %d copies behind it%c", L->k, s_cf_from, cs, x, z, t.kind, hp, t.model, src[rank],
+                keep ? ", it stays here" : "", cf_queued(cs), 10);
+    else if (L->k >= 10 || L->k == -3)
+        fprintf(stderr, "cheats: follow - a creature of a room script (death flag %d) came in from room %02X by itself into slot %d at "
+                "%d,%d (kind %02X, hp %d, model %08X from %s)%s, %d copies behind it%c", L->df, s_cf_from, cs, x, z, t.kind, hp, t.model,
+                src[rank], aw >= 0 ? ", it stays here" : "", cf_queued(cs), 10);
     else
         fprintf(stderr, "cheats: follow - a copy of room %02X that leads its pack came in by itself into slot %d at %d,%d (kind %02X, hp %d, "
                 "model %08X from %s), %d copies behind it%c", s_cf_from, cs, x, z, t.kind, hp, t.model, src[rank], cf_queued(cs), 10);
     return 1;
+}
+/* ⭐ 14.12.2026 ночь (игрок: «После скипа кат-сцены вместе с динозаврами камера сбилась из первого лица и, ну, в общем,
+ * забаговалась, и непонятно, что показывает»). ST114, сцена S0388: посреди сцены скрипт комнаты ставит своего раптора (слот 0, сцена
+ * входа +60 = 4); cf_watch берёт его как вожака, которого завела игра, и его стая входила в той же сцене (02.11, ветка в cl_tick).
+ * Сцена держит Регину, а копия - свободный ИИ: добежала и схватила её до конца сцены (повтор на копии qs5: x2 и «Идут за дверь:
+ * всегда», указатель захвата 0xB93E0 - на слот копии). Конец сцены ставит режим 1, а флаги захвата игры (0xB93DE = 1, 0xB93AA = 0x88)
+ * остаются: камера захвата и первое лицо ждали их конца без конца. Теперь, пока игра держит Регину, стая и гнавшиеся ждут и входят
+ * сразу после неё, со входом в дверь, как с вожаком (игрок 02.11: «одну сцену... и после нее сразу всех запускать»): вход в дверь
+ * отсчитывается от конца сцены. Откат - DC_CHEAT_FOLLOW_SCENE_WAIT=0 (входят в сцене входа вожака, как было) */
+static void cf_scene_hold(const uint8_t *r) {
+    static int last = -100, said = 0;
+    if (last != s_cf_clock - 1) said = 0;                   /* новая задержка */
+    last = s_cf_clock;
+    for (int i = 0; i < s_cf_qn; i++) s_cf_q[i].t0 = s_cf_clock;
+    if (!s_cf_qn || said) return;
+    said = 1;
+    if (s_cf_nlog++ < 40)
+        fprintf(stderr, "cheats: follow - the game holds Regina (screen %d, mode %d): %d copies wait and come in right after it "
+                "(DC_CHEAT_FOLLOW_SCENE_WAIT=0 - in the leader's scene, as before)%c", r[CH_SCREEN], r[CH_MODE], s_cf_qn, 10);
 }
 static int cf_tick(CPUState *cpu, uint8_t *r, int gh) {     /* 1 - звали игру: в этот такт копий больше не ставить */
     if (s_gh_on == 1) s_gh_t++;
@@ -1572,6 +1810,7 @@ static void cl_visit(const uint8_t *r) {
     const int cur = sp_room_id(r), load = s_cl_loads != g_savestate_loads, from = s_cf_room & 0xFF;
     const int go = cl_follow_on() && !load && (s_cf_door || r[CH_SCREEN] == 6) && s_cf_room >= 0 && s_cf_room != cur &&
                    (s_cf_room >> 8) == (cur >> 8);                  /* дверь в другую комнату того же этапа */
+    const int vent = go && fw_vent(cur);                     /* 14.12 вечер: в вентиляцию за Региной никто */
     ClLead keep[10];
     memcpy(keep, s_cf_now, sizeof keep);
     s_cl_pending = 0;
@@ -1581,7 +1820,13 @@ static void cl_visit(const uint8_t *r) {
     s_cl_ready = 0;
     memset(s_cl_made, 0, sizeof s_cl_made); memset(s_cl_ok, 0, sizeof s_cl_ok); memset(s_cl_wait, 0, sizeof s_cl_wait);
     cf_reset();
-    if (go) { memcpy(s_cf_go, keep, sizeof s_cf_go); s_cf_from = from; }
+    fw_visit_reset(load);
+    if (go && !vent) { memcpy(s_cf_go, keep, sizeof s_cf_go); s_cf_from = from; }
+    if (vent) {
+        s_fw_vent_n = 0;
+        for (int i = 0; i < 10; i++) s_fw_vent_n += keep[i].on;
+        s_fw_vent_from = from;
+    }
     s_cf_look = !load;
     s_cf_room = cur;
 }
@@ -1592,6 +1837,7 @@ static void cl_tick(CPUState *cpu, uint8_t *r) {
         s_cl_ready = 0;
         memset(s_cl_made, 0, sizeof s_cl_made); memset(s_cl_ok, 0, sizeof s_cl_ok); memset(s_cl_wait, 0, sizeof s_cl_wait);
         cf_reset();
+        fw_visit_reset(1);
         s_cf_room = sp_room_id(r);
     }
     if (s_cl_mult <= 1 && !gh) return;
@@ -1600,6 +1846,7 @@ static void cl_tick(CPUState *cpu, uint8_t *r) {
     if (r[CH_SCREEN] != 3 || r[CH_MODE] != 1 || scripted(r) || rd16(r, CH_HP) <= 0 || flag_get(r, 1, 2) || flag_get(r, 1, 5)) {
         memset(s_cl_ok, 0, sizeof s_cl_ok);
         if (rd16(r, CH_HP) <= 0) for (int i = 0; i < 10; i++) s_cf_now[i].on = 0;   /* Регина погибла: за ней никто */
+        else if (fl && fw_scene_wait_on()) cf_scene_hold(r);   /* 14.12 ночь: её держит игра - стая ждёт конца (cf_scene_hold) */
         else if (fl && s_cf_scene && s_cf_clock - s_cf_scene < 150 && r[CH_SCREEN] == 3 && (r[CH_MODE] == 1 || r[CH_MODE] == 4))
             cf_tick(cpu, r, gh);                             /* сцена входа вожака: стая и остальные гнавшиеся входят в ней же */
         return;
@@ -1608,6 +1855,7 @@ static void cl_tick(CPUState *cpu, uint8_t *r) {
     if (!s_cl_ready) {                                       /* комната пошла: слоты скрипта; копии из сейва - на счёт оригиналов */
         s_cl_ready = 1;
         s_cl_mask = cl_script_slots(r);
+        if (gh) fw_room_ready(r);                            /* 14.12: погоня - существа скрипта, тела, файл комнаты */
         int had = 0;
         for (uint32_t s = 0; s < 10u; s++) {
             const int of = cl_clone_of(r + CH_ACT + 608u * s);
@@ -1618,8 +1866,12 @@ static void cl_tick(CPUState *cpu, uint8_t *r) {
         if (fl) cf_room_start(r, gh);
     }
     if (fl) {
+        if (gh) fw_track(r);                                 /* 14.12: где ушедшие из своей комнаты */
         cf_snap(r);
+        if (gh) fw_capture(r);                               /* тела вожаков - с собой */
         if (cf_tick(cpu, r, gh)) return;
+        if (gh && fw_respawn(cpu, r)) return;                /* оставшиеся здесь - на свои места */
+        if (gh) fw_watch(r);                                 /* картинки тел в VRAM целы */
     }
     if (s_cl_mult <= 1) return;
     int pick = -1;
@@ -1690,7 +1942,7 @@ static int s_sp_nsub = 0;
 static uint8_t s_sp_tested[32];                 /* биты банков 4 / 5, которые проверяет скрипт */
 static unsigned s_sp_scene = 0;                 /* слоты существ, которые упоминают подпрограммы с ожиданием */
 static unsigned s_sp_said5c = 0;
-#define SP_RS_MAX   8
+#define SP_RS_MAX   24                          /* 14.12: и правки погони (fw_hide_roster, fw_home_veto) */
 static uint32_t s_rs_a[SP_RS_MAX], s_rs_sp = 0; /* временные правки RAM: адрес, маска, прежние биты */
 static uint8_t s_rs_m[SP_RS_MAX], s_rs_v[SP_RS_MAX];
 static int s_rs_loads = 0;
@@ -1890,6 +2142,14 @@ static void fo_follow(CPUState *cpu, uint8_t *r) {
     const uint32_t c = t ? ram_at(u32p(r + t + 88u), 44u) : 0u;
     if (!c || r[c] != 0x5Bu || r[c + 25] || u16p(r + c + 34)) return;                     /* по сценарию или вход уже идёт */
     if ((r[CH_G + 0x1B5Au] & 0x80u) || !flag_get(r, 2, 21) || r[c + 26] != r[CH_G + 0x11Cu]) return;   /* попытки нет */
+    if (fw_vent(sp_room_id(r))) {                            /* 14.12 вечер: в вентиляцию - никто, и с «всегда» */
+        if (s_rs_n + 1 > SP_RS_MAX) return;
+        sp_patch(cpu, r, c + 20u, 0xFFu, 0xFFu);
+        if (s_fo_room != sp_room_id(r)) { s_fo_room = sp_room_id(r); s_fo_nlog = 0; }
+        if (s_fo_nlog++ < 16)
+            fprintf(stderr, "cheats: follow - room %02X is a vent: the game's 0x5B from room %02X is held%c", r[CH_ROOM], r[c + 20], 10);
+        return;
+    }
     const int kind = r[c + 2], mode = (int)(ev(CH_FOLLOW) + .5f);
     if ((kind != 2 && kind != 5 && kind != 7 && kind != 8) || s_rs_n + 3 > SP_RS_MAX) return;
     const int from = r[c + 20], chance = r[c + 21], dist = u16p(r + c + 22);
@@ -1911,6 +2171,981 @@ static void fo_follow(CPUState *cpu, uint8_t *r) {
     if (s_fo_nlog++ < 16)
         fprintf(stderr, "cheats: follow %s - room %02X, shot %d: a dinosaur of room %02X into actor slot %d (game: chance %d of 256, "
                 "distance up to %d)%c", mode == 1 ? "never" : "always", r[CH_ROOM], r[c + 26], from, r[c + 1], chance + 1, dist, 10);
+}
+
+/* ----- погоня «всегда» за всеми врагами (14.12.2026) -------------------------------------------------------------------------
+ * Игрок (13.12): «Это когда я выставляю, допустим, больше врагов, чем в оригинальной игре, и они меня преследуют... Я ставлю опцию,
+ * чтобы враги всегда следовали за мной... в сейф-румах, в каких-то комнатах с загадками противники почему-то не появляются...
+ * преследование полноценно не работает, надо, чтобы работало. Плюс, если я вот захожу в такую комнату, а потом выхожу обратно, то
+ * враги... оказываются в той комнате, где они изначально типа спавнятся... Такого тоже не должно быть.» И: «Как-то это нужно сделать
+ * со всеми противниками.» Всё ниже - только с «Идут за дверь: всегда» (s_gh_want), поверх «стаей за дверь» выше.
+ *  - Все враги (DC_CHEAT_FOLLOW_ALL=0 - откат): вожак - любой враг, которого множит «Больше врагов» (кости модели 21, 22, 18, 7, не
+ *    «не цель»): раптор, компсогнат, теризинозавр, птеранодон; тиранозавр, люди и существа сцен - нет. Кроме записей состава -
+ *    существа, которых ставит сам скрипт комнаты (0x20 с флагом смерти, без ИИ 0x80; как у «Шанса появления» - не те, чей флаг
+ *    смерти проверяет скрипт, чей слот упоминает подпрограмма с ожиданием и чья подпрограмма снимает управление).
+ *  - Остаются, где они есть (DC_CHEAT_FOLLOW_KEEP=0 - откат):
+ *    - запись состава, вошедшая сама, - снова запись (+0x198 = запись, её комната - эта): место и здоровье при уходе пишет сама игра
+ *      (func_80059854), 0x5B игры из этой комнаты ведут её дальше;
+ *    - существо скрипта - запись ушедшего в описателе (до 10, +0x198 = -(22 + запись)): его 0x20 в своей комнате его не ставит (на
+ *      время команды флаг смерти 149, как у «Шанса появления»), место и здоровье пишем мы каждый такт; убит - убит и в своей комнате;
+ *    - Регина вернулась туда, где они остались: через 0.5 с те, кого не поставила игра, - на свои места (запись состава -
+ *      обработчиком 0x59 игры по её записи; Регина рядом - чуть в стороне). 0x59 и 0x5B игры с моделью другого вида такую запись не
+ *      берут (бит «уже поставлен» на время команды), 0x59 той же модели - тоже, если поставить можем мы: игра поставила бы её на
+ *      случайную точку списка, а не где она осталась. Описатель - в памяти для модов (0x823F0000, его несут быстрые сохранения);
+ *      выход на титул его забывает, сейв с карты с меньшими часами игры - тоже.
+ *  - Тело с собой (DC_CHEAT_FOLLOW_BRING=0 - откат): модели его вида в комнате нет (сейф-рум, комната с загадкой) - модель,
+ *    движения и картинки, снятые с него в его комнате (пока он на виду; до 6 видов в памяти ПК), кладутся в память для модов
+ *    (0x82400000, 4 тела по 1 МБ), указатели модели и движений - на новое место. Картинки - на их место в VRAM или, если его заняла
+ *    комната, со сдвигом на целые страницы (x 320..767, та же строка; CLUT - строки 480..511 без 501..504): ядро (Регина, предметы,
+ *    шрифт), кадры, картинки этой комнаты (её файл с модом: блоки 1, 2, 8) и тела других живых не трогаются; страницы и CLUT
+ *    треугольников тела - на новое место. Раз в 0.5 с картинки тел сверяются: затёрло (инвентарь, файлы) - кладутся заново, затёрло
+ *    второй раз - на другое место. Код вида должен быть загружен (таблица видов этапа), иначе он остаётся там. Память для модов - не
+ *    меньше 32 МБ (выше - банки видов студии и узлы скелетов); блок мода комнаты на наших адресах - тела в этой комнате не кладутся.
+ *  - Время отбежать (DC_CHEAT_FOLLOW_GAP=0 - откат, fw_gap_on): без вожака игры гнавшиеся входят через 3 с после Регины, где бы она
+ *    ни была (было 1.5 с: входили почти вместе с ней). Ждать, пока она отбежит на 3 м, игрок отказался (14.12): «не ожидая».
+ *  - Вентиляция (DC_CHEAT_FOLLOW_VENTS=0 - откат, fw_vent): ST110, ST111, ST501 и ST801 - туда за Региной не входит никто (ни сами,
+ *    ни 0x5B игры), оставшиеся там не встают. Игрок (14.12): «В вентиляцию динозавры попасть не могут. Это исключение должно быть.»
+ *  - Сцена (DC_CHEAT_FOLLOW_SCENE_WAIT=0 - откат, cf_scene_hold): пока игра держит Регину, ни стая, ни гнавшиеся не входят - ждут и
+ *    входят сразу после неё (14.12 ночь: копия, вошедшая в сцене ST114, схватила Регину до её конца, флаги захвата остались).
+ * Не сделано: звуки вида - что осталось от прошлых комнат; копии стаи в каждой комнате ставятся заново («Больше врагов»). */
+#define FW_DESC     0x023F0000u                 /* описатель: память для модов, 0x823F0000 */
+#define FW_BODY0    0x02400000u                 /* тела: с 0x82400000 по 1 МБ */
+#define FW_BODY_SZ  0x100000u
+#define FW_NBODY    4
+#define FW_MAGIC    0x57464344u                 /* 'DCFW' */
+#define CB_N        6                           /* снятые тела в памяти ПК */
+
+typedef struct { uint16_t x, y, w, h; } FwRc;
+typedef struct { uint8_t on, kind, var, ai, bones, pad[3]; uint32_t msig; } FwTpl;      /* кем была запись состава */
+typedef struct { uint8_t used, slot, kind, var, ai, df, bones, pad; uint16_t home, cur; uint8_t rot[2]; int16_t x, y, z, hp;
+                 uint32_t msig; } FwAway;      /* ушедшее существо скрипта: дом (этап << 8 | комната, слот 0x20), где сейчас */
+typedef struct { uint32_t key, msig, hash, size, model, motions, pix_off, prm_off, nprm; uint16_t used, ntr, ncl, stamp;
+                 FwRc tex[4], clut[4], ctex[4], cclut[4]; uint16_t tkey[4]; } FwBody;   /* тело: картинки - откуда и где сейчас */
+typedef struct { uint32_t magic, size, clock; uint8_t stage, pad[3]; uint16_t moved[10]; uint8_t at[10][10]; FwTpl tpl[10][10];
+                 FwAway aw[10]; FwBody body[FW_NBODY]; } FwDesc;   /* moved[этап] - записи, оставленные погоней; at - в какой комнате */
+typedef struct { uint8_t slot, kind, df; } Fw20;                   /* существо скрипта этой комнаты, которое может вести стаю */
+typedef struct { uint32_t key, msig, hash, lo, n, model, motions, srcmp; uint16_t srcroom, ntr, ncl, pad; int nrel, npix, nprm, visit;
+                 uint8_t *blk; uint16_t *pix; uint32_t *rel, *prm; FwRc tex[4], clut[4]; uint16_t tkey[4]; } CbEnt;   /* снятое тело */
+
+static int s_fw_t = 0;                          /* такты комнаты: оставшиеся встают после 15 */
+static int s_fw_scanned = 0, s_fw_guard = 0;    /* файл комнаты прочитан; блок её мода на наших адресах */
+static int s_fw_nroom = 0;                      /* прямоугольников VRAM этой комнаты; -1 - не знаем (VRAM не трогаем) */
+static int s_fw_wn = 0, s_fw_wt = 0;            /* сверок картинок за визит, такт сверки */
+static int s_fw_ncap = 0, s_fw_nlog = 0, s_fw_load = 0, s_fw_visit = 0, s_fw_wait = 0;
+static unsigned s_fw_done = 0, s_fw_seen = 0;   /* оставшиеся, с кем решено (биты 0..9 - состав, 10.. - ушедшие); ушедшие на виду */
+static uint8_t s_fw_gone[10];                   /* ушедший пропал из слотов: тактов подряд */
+static const char *s_cb_why = "";               /* почему тело не снялось (журнал) */
+static uint32_t s_fw_clob = 0;                  /* картинки тел, которые уже затирало (тело * 8 + прямоугольник) */
+static FwRc s_fw_room[96];
+static uint32_t s_fw_cap[10][2];                /* тела, снятые в этот визит: ключ, модель */
+static Fw20 s_fw20[16];
+static int s_fw20_n = 0, s_fw20_room = -1;
+static CbEnt s_cb[CB_N];
+
+static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+static int rc_hit(const FwRc *c, int x, int y, int w, int h) {
+    return c->w && c->h && x < c->x + c->w && c->x < x + w && y < c->y + c->h && c->y < y + h;
+}
+static uint32_t fnv(uint32_t h, const void *p, uint32_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (uint32_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
+static int fw_mod_ok(void) {                    /* память для модов не меньше 32 МБ: 0x82E00000+ - банки студии, узлы скелетов */
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_MOD_RAM_MB"); v = (e ? atoi(e) : 32) >= 32; }
+    return v;
+}
+static FwDesc *fw_desc(void) {
+    FwDesc *d = (FwDesc *)(uintptr_t)memory_mod_ptr(FW_DESC, (uint32_t)sizeof(FwDesc));
+    return (d && d->magic == FW_MAGIC && d->size == (uint32_t)sizeof(FwDesc)) ? d : NULL;
+}
+static FwDesc *fw_desc_new(const uint8_t *r) {
+    FwDesc *d = fw_desc();
+    if (d || !fw_mod_ok()) return d;
+    d = (FwDesc *)memory_mod_wptr(FW_DESC, (uint32_t)sizeof(FwDesc));
+    if (!d) return NULL;
+    memset(d, 0, sizeof *d);
+    d->magic = FW_MAGIC; d->size = (uint32_t)sizeof *d; d->clock = u32p(r + CH_CLOCK); d->stage = r[CH_ROOM + 1u];
+    fprintf(stderr, "cheats: follow - a new note of the dinosaurs that stay where they went (memory for mods %08X)%c",
+            0x80000000u | FW_DESC, 10);
+    return d;
+}
+static uint32_t fw_key(const uint8_t *r, int kind, int bones, int var) {     /* этап, вид, кости, вариант */
+    return ((uint32_t)r[CH_ROOM + 1u] << 24) | ((uint32_t)(kind & 0xFF) << 16) | ((uint32_t)(bones & 0xFF) << 8) | (uint32_t)(var & 0xFF);
+}
+static int fw_moved(const FwDesc *d, const uint8_t *r, int st, int k) {      /* запись k этапа st оставила погоня, там она и есть */
+    return st < 10 && ((d->moved[st] >> k) & 1u) && d->tpl[st][k].on && d->at[st][k] == r[CH_ROSTER + 24u * (uint32_t)k + 1];
+}
+static int fw_kind_loaded(const uint8_t *r, int kind) {
+    const uint32_t kt = ram_at(u32p(r + CH_KINDS), 128u);
+    return kt && kind >= 0 && kind < 32 && ram_at(u32p(r + kt + 4u * (uint32_t)kind), 4u) != 0;
+}
+
+/* запись состава k в комнате существа a - запомнить, кем она была и где осталась */
+static void fw_mark(const uint8_t *r, int k, uint32_t a) {
+    if (k < 0 || k >= 10) return;
+    const int st = r[CH_ROOM + 1u];
+    FwDesc *d = (k >= 0 && k < 10 && st < 10) ? fw_desc_new(r) : NULL;
+    if (!d) return;
+    FwTpl *T = &d->tpl[st][k];
+    T->on = 1; T->kind = r[a + 39]; T->var = r[a + 47]; T->ai = r[a + 398];
+    T->bones = (uint8_t)dc_actor_model_bones(r, a); T->msig = cf_motion_sig(r, u32p(r + a + 152));
+    d->moved[st] |= (uint16_t)(1u << k);
+    d->at[st][k] = r[CH_ROSTER + 24u * (uint32_t)k + 1];
+    d->stage = (uint8_t)st; d->clock = u32p(r + CH_CLOCK);
+}
+/* вошедшая сама запись состава k (слот cs) остаётся здесь: её комната - эта, «уже поставлена», место и здоровье - как у func_80059854 */
+static void fw_keep_roster(uint8_t *r, int k, int cs) {
+    const uint32_t e = CH_ROSTER + 24u * (uint32_t)k, a = CH_ACT + 608u * (uint32_t)cs;
+    r[e + 1] = r[CH_ROOM];
+    r[e + 3] |= 1u;
+    memcpy(r + e + 4, r + a + 32, 4); memcpy(r + e + 8, r + a + 36, 2);
+    memcpy(r + e + 10, r + a + 280, 2); memcpy(r + e + 12, r + a + 42, 2);
+    fw_mark(r, k, a);
+}
+
+static int fw_aw_ident(const uint8_t *r, uint32_t a, int j) {               /* существо a - ушедшее j: 10 + j, иначе -1 */
+    const FwDesc *d = fw_desc();
+    if (!d || j < 0 || j >= 10) return -1;
+    const FwAway *w = &d->aw[j];
+    return (w->used && w->df == r[a + 355] && w->kind == r[a + 39]) ? 10 + j : -1;
+}
+static int fw_aw_present(const uint8_t *r, int j) {
+    for (uint32_t s = 0; s < 10u; s++) {
+        const uint32_t a = CH_ACT + 608u * s;
+        if ((r[a + 48] & 1) && (int8_t)r[a + 0x198] == -(FW_AW0 + j) && fw_aw_ident(r, a, j) == 10 + j) return 1;
+    }
+    return 0;
+}
+static int fw_aw_new(const uint8_t *r) {                                      /* свободная запись ушедшего; -1 - нет */
+    FwDesc *d = fw_desc_new(r);
+    if (!d) return -1;
+    for (int j = 0; j < 10; j++) if (!d->aw[j].used) return j;
+    for (int j = 0; j < 10; j++) if ((d->aw[j].home >> 8) != r[CH_ROOM + 1u]) return j;   /* ушедшие другого этапа */
+    return -1;
+}
+static void fw_aw_pos(const uint8_t *r, FwAway *w, uint32_t a) {
+    w->x = rd16(r, a + 32); w->y = rd16(r, a + 34); w->z = rd16(r, a + 36); w->hp = rd16(r, a + 280);
+    memcpy(w->rot, r + a + 42, 2);
+}
+/* ушедший j вошёл сам в слот cs: новое существо скрипта (вожак L из слота slot той комнаты) - дом там; дальше - где сейчас */
+static void fw_aw_set(uint8_t *r, int j, int slot, const ClLead *L, int cs) {
+    FwDesc *d = fw_desc_new(r);
+    if (!d || j < 0 || j >= 10) return;
+    FwAway *w = &d->aw[j];
+    if (!w->used || L->k < 10) {
+        memset(w, 0, sizeof *w);
+        w->used = 1; w->slot = (uint8_t)slot; w->kind = L->kind; w->var = L->var; w->ai = L->ai; w->df = L->df; w->bones = L->bones;
+        w->msig = L->msig;
+        w->home = (uint16_t)((r[CH_ROOM + 1u] << 8) | (s_cf_from & 0xFF));
+    }
+    w->cur = (uint16_t)sp_room_id(r);
+    fw_aw_pos(r, w, CH_ACT + 608u * (uint32_t)cs);
+    d->clock = u32p(r + CH_CLOCK);
+}
+/* вожак L уже здесь (или убит): запись состава - как раньше; существо скрипта - по флагу смерти; ушедший - здесь стоит или убит */
+static int fw_lead_here(uint8_t *r, const ClLead *L) {
+    if (L->k >= 0 && L->k < 10) return cf_k_here(r, L->k);
+    if (L->k == -3) return L->df && flag_get(r, 4, L->df);
+    if (L->k >= 10 && L->k < 20) {
+        const FwDesc *d = fw_desc();
+        const int j = L->k - 10;
+        if (!d || !d->aw[j].used) return 1;
+        const FwAway *w = &d->aw[j];
+        return w->cur == (uint16_t)sp_room_id(r) || (w->df && flag_get(r, 4, w->df)) || fw_aw_present(r, j);
+    }
+    return 0;
+}
+
+/* существа скрипта этой комнаты, которые могут вести стаю: 0x20 со слотом 0..9, флагом смерти, без ИИ 0x80, модель врага; не те,
+ * которых «Шанс появления» оставляет как в игре (флаг проверяет скрипт, слот у подпрограммы с ожиданием, подпрограмма снимает
+ * управление) */
+static void fw20_cb(const uint8_t *r, uint32_t sub, uint32_t start, uint32_t p, void *u) {
+    const uint8_t *b = r + p;
+    (void)sub; (void)start; (void)u;
+    if (b[0] != 0x20u || b[1] >= 10u || (b[5] & 0x80u) || !b[4] || s_fw20_n >= 16) return;
+    const int nb = cf_model_bones(r, u32p(b + 16));
+    if (nb != 21 && nb != 22 && nb != 18 && nb != 7) return;
+    if (((s_sp_tested[b[4] >> 3] >> (b[4] & 7)) & 1u) || ((s_sp_scene >> b[1]) & 1u) || sp_sub_locks(p)) return;
+    for (int i = 0; i < s_fw20_n; i++) if (s_fw20[i].slot == b[1] && s_fw20[i].df == b[4]) return;
+    s_fw20[s_fw20_n].slot = b[1]; s_fw20[s_fw20_n].kind = b[2]; s_fw20[s_fw20_n].df = b[4];
+    s_fw20_n++;
+}
+static void fw20_scan(const uint8_t *r) {
+    s_fw20_n = 0;
+    s_fw20_room = s_cf_room;
+    sp_scan(r);
+    if (s_sp_scene != 0x3FFu) script_walk(r, fw20_cb, NULL);
+}
+static int fw20_find(const uint8_t *r, uint32_t s) {                          /* существо слота s - из 0x20 этой комнаты */
+    if (s_fw20_room < 0 || s_fw20_room != s_cf_room) return 0;
+    const uint32_t a = CH_ACT + 608u * s;
+    for (int i = 0; i < s_fw20_n; i++)
+        if (s_fw20[i].slot == s && s_fw20[i].kind == r[a + 39] && s_fw20[i].df == r[a + 355]) return 1;
+    return 0;
+}
+/* обычный такт: где ушедшие (место, здоровье); убит - запись свободна; пропал без смены комнаты (сцена, скрипт) - тоже */
+static void fw_track(uint8_t *r) {
+    FwDesc *d = fw_desc();
+    if (!d || (s_cf_room & 0xFF) != r[CH_ROOM]) return;
+    const int rid = sp_room_id(r);
+    unsigned seen = 0;
+    for (uint32_t s = 0; s < 10u; s++) {
+        const uint32_t a = CH_ACT + 608u * s;
+        const int ro = (int8_t)r[a + 0x198];
+        if (!(r[a + 48] & 1) || ro > -FW_AW0 || ro <= -FW_AW0 - 10) continue;
+        const int j = -FW_AW0 - ro;
+        if (fw_aw_ident(r, a, j) != 10 + j) continue;
+        FwAway *w = &d->aw[j];
+        if (rd16(r, a + 280) <= 0 || (w->df && flag_get(r, 4, w->df))) {
+            w->used = 0;
+            if (s_fw_nlog++ < 40) fprintf(stderr, "cheats: follow - the creature of a room script that went after Regina (death flag %d) is "
+                                          "dead in room %02X%c", w->df, r[CH_ROOM], 10);
+            continue;
+        }
+        w->cur = (uint16_t)rid;
+        fw_aw_pos(r, w, a);
+        seen |= 1u << j;
+    }
+    for (int j = 0; j < 10; j++) {                            /* пропал на 1 с подряд (не уход: такт идёт только в обычной игре) */
+        if ((seen >> j) & 1u) { s_fw_gone[j] = 0; continue; }
+        if (!((s_fw_seen >> j) & 1u) || !d->aw[j].used || d->aw[j].cur != (uint16_t)rid || ++s_fw_gone[j] < 30) continue;
+        d->aw[j].used = 0;
+        s_fw_seen &= ~(1u << j); s_fw_gone[j] = 0;
+        if (s_fw_nlog++ < 40) fprintf(stderr, "cheats: follow - the creature of a room script (death flag %d) is gone from room %02X "
+                                      "without a door, it is home again%c", d->aw[j].df, r[CH_ROOM], 10);
+    }
+    s_fw_seen |= seen;
+}
+
+/* ---- тела: снять в комнате, где модель есть ---- */
+static uint32_t cb_u32(const uint8_t *r, uint32_t p) { const uint8_t *b = gp_at(r, p, 4u); return b ? u32p(b) : 0u; }
+static int cb_near(uint32_t p, uint32_t md) {   /* указатель того же блока: та же память, до 768 КБ от модели */
+    return (p >> 24) == (md >> 24) && (p > md ? p - md : md - p) < 0xC0000u;
+}
+static void cb_free(CbEnt *E) {
+    free(E->blk); free(E->pix); free(E->rel); free(E->prm);
+    memset(E, 0, sizeof *E);
+}
+/* блок модели и движений существа a одним куском [lo, hi): заголовок модели (v, n, t, q, треугольников, четырёхугольников, костей,
+ * 0), кости по 20 байт (+8 / +12 - их списки), вершины и нормали по 8, треугольники по 16 (UV +6 +8 +12, CLUT +10, страница +14),
+ * четырёхугольники по 20 (UV +8 +12 +16 +18); таблица движений (указатели на заголовки до первого заголовка), заголовок - {кадры,
+ * N - 1, N слов (кадр - биты 8..15)}, кадр - 12 + 36 бит на кость, по 4. Указатели внутри - смещениями (rel), треугольники - со
+ * страницей и CLUT (prm), картинки и CLUT - из VRAM. 0 - не такой блок */
+static int cb_take(const uint8_t *r, uint32_t a, CbEnt *E) {
+    const uint32_t md = u32p(r + a + 156), mo = u32p(r + a + 152);
+    const uint8_t *h = gp_at(r, md, 24u), *src = NULL;
+    uint32_t v, n, t, q, nt, nq, nb, nv, lo, hi, first, ntab, fsz, nn, i, k, npix = 0, cap;
+    uint16_t keys[4];
+    int box[4][4], cry[4], crx0[4], crx1[4], nk = 0, ncr = 0, nr = 0;
+    uint32_t *rel = NULL, *prm = NULL;
+    uint16_t *pix = NULL;
+    uint8_t *blk = NULL;
+#define CB_FAIL(w_) do { s_cb_why = (w_); free(rel); free(prm); free(pix); free(blk); return 0; } while (0)
+#define CB_SPAN(p_, len_) do { const uint32_t s_ = (p_), e_ = s_ + (uint32_t)(len_); if (s_ < lo) lo = s_; if (e_ > hi) hi = e_; } while (0)
+    memset(E, 0, sizeof *E);
+    if (!h || !cb_near(mo, md)) CB_FAIL("model or motions pointer");
+    v = u32p(h); n = u32p(h + 4); t = u32p(h + 8); q = u32p(h + 12);
+    nt = (uint32_t)u16p(h + 16); nq = (uint32_t)u16p(h + 18); nb = (uint32_t)u16p(h + 20);
+    if (u16p(h + 22) || nb < 1u || nb > 64u || nt > 4096u || nq > 4096u || (!nt && !nq) || n <= v || ((n - v) & 7u)) CB_FAIL("model header");
+    nv = (n - v) / 8u;
+    if (nv > 8192u || !cb_near(v, md) || !cb_near(n, md) || (nt && !cb_near(t, md)) || (nq && !cb_near(q, md))) CB_FAIL("model arrays");
+    lo = md; hi = md + 24u + 20u * nb;
+    CB_SPAN(v, 8u * nv); CB_SPAN(n, 8u * nv);
+    if (nt) CB_SPAN(t, 16u * nt);
+    if (nq) CB_SPAN(q, 20u * nq);
+    first = cb_u32(r, mo);
+    if (first <= mo || first - mo > 2048u || ((first - mo) & 3u)) CB_FAIL("motion table");
+    ntab = (first - mo) / 4u;
+    CB_SPAN(mo, 4u * ntab);
+    fsz = (12u + (nb * 36u + 7u) / 8u + 3u) & ~3u;
+    for (i = 0; i < ntab; i++) {
+        const uint32_t hh = cb_u32(r, mo + 4u * i);
+        if (!cb_near(hh, md)) {                               /* не указатель: движения нет; указатель далеко - не наш блок */
+            if ((hh >> 24) >= 0x80u && (hh >> 24) <= 0x82u && (hh & 0x1FFFFFFFu)) CB_FAIL("a motion far from the model");
+            continue;
+        }
+        const uint32_t fd = cb_u32(r, hh), N = cb_u32(r, hh + 4u) + 1u;   /* N - 1 = 0xFFFFFFFF: слов нет, кадр один */
+        uint32_t nf = 1;
+        if (N > 2000u || fd != hh + 8u + 4u * N) CB_FAIL("motion header");
+        for (k = 0; k < N; k++) { const uint32_t f = ((cb_u32(r, hh + 8u + 4u * k) >> 8) & 0xFFu) + 1u; if (f > nf) nf = f; }
+        CB_SPAN(hh, 8u + 4u * N);
+        CB_SPAN(fd, nf * fsz);
+    }
+    nn = hi - lo;
+    if (nn > 0xC0000u || !(src = gp_at(r, lo, nn))) CB_FAIL("block size");
+    cap = 4u + 2u * nb + 2u * ntab;
+    rel = (uint32_t *)malloc(sizeof(uint32_t) * cap);
+    prm = (uint32_t *)malloc(sizeof(uint32_t) * 2u * (nt + nq));
+    if (!rel || !prm) CB_FAIL("memory");
+    for (k = 0; k < 4u; k++) {
+        const uint32_t p = u32p(src + (md - lo) + 4u * k);
+        if (p >= lo && p < hi) rel[nr++] = md - lo + 4u * k;
+    }
+    for (i = 0; i < nb; i++) {                                /* кости: их списки - внутри массивов модели */
+        const uint32_t bo = md - lo + 24u + 20u * i, bt = u32p(src + bo + 8u), bq = u32p(src + bo + 12u);
+        const uint32_t bnt = (uint32_t)u16p(src + bo + 16u), bnq = (uint32_t)u16p(src + bo + 18u);
+        if ((bnt && (bt < t || bt + 16u * bnt > t + 16u * nt)) || (bnq && (bq < q || bq + 20u * bnq > q + 20u * nq))) CB_FAIL("bone face lists");
+        if (bt >= lo && bt < hi) rel[nr++] = bo + 8u;
+        if (bq >= lo && bq < hi) rel[nr++] = bo + 12u;
+    }
+    for (i = 0; i < ntab; i++) {                              /* таблица движений и заголовки (указатель на кадры) */
+        const uint32_t hh = u32p(src + (mo - lo) + 4u * i);
+        int dup = 0;
+        if (!cb_near(hh, md) || hh < lo || hh + 8u > hi) continue;
+        rel[nr++] = mo - lo + 4u * i;
+        for (k = 0; k < i && !dup; k++) dup = u32p(src + (mo - lo) + 4u * k) == hh;
+        if (!dup) rel[nr++] = hh - lo;
+    }
+    for (i = 0; i < nt + nq; i++) {                           /* страницы (до 4) с рамкой UV, строки CLUT (до 4) */
+        const int tri = i < nt;
+        const uint32_t po = tri ? t - lo + 16u * i : q - lo + 20u * (i - nt);
+        const uint8_t *p = src + po;
+        const int tp = u16p(p + 14), cl = u16p(p + 10), key = tp & 0x19F, depth = (tp >> 7) & 3, nuv = tri ? 3 : 4;
+        int uv[4], ki = 0, j;
+        if (tri) { uv[0] = u16p(p + 6); uv[1] = u16p(p + 8); uv[2] = u16p(p + 12); uv[3] = 0; }
+        else { uv[0] = u16p(p + 8); uv[1] = u16p(p + 12); uv[2] = u16p(p + 16); uv[3] = u16p(p + 18); }
+        if (depth == 3) CB_FAIL("texture depth");
+        while (ki < nk && keys[ki] != key) ki++;
+        if (ki == nk) {
+            if (nk == 4) CB_FAIL("more than 4 texture pages");
+            keys[nk] = (uint16_t)key; box[nk][0] = 255; box[nk][1] = 0; box[nk][2] = 255; box[nk][3] = 0;
+            nk++;
+        }
+        for (j = 0; j < nuv; j++) {
+            const int u = uv[j] & 0xFF, w = uv[j] >> 8;
+            if (u < box[ki][0]) box[ki][0] = u;
+            if (u > box[ki][1]) box[ki][1] = u;
+            if (w < box[ki][2]) box[ki][2] = w;
+            if (w > box[ki][3]) box[ki][3] = w;
+        }
+        if (depth < 2) {
+            const int cx = (cl & 0x3F) * 16, cy = (cl >> 6) & 0x1FF, cw = depth ? 256 : 16;
+            int ci = 0;
+            if (cx + cw > 1024) CB_FAIL("CLUT");
+            while (ci < ncr && cry[ci] != cy) ci++;
+            if (ci == ncr) {
+                if (ncr == 4) CB_FAIL("more than 4 CLUT rows");
+                cry[ncr] = cy; crx0[ncr] = cx; crx1[ncr] = cx + cw;
+                ncr++;
+            } else {
+                if (cx < crx0[ci]) crx0[ci] = cx;
+                if (cx + cw > crx1[ci]) crx1[ci] = cx + cw;
+            }
+        }
+        prm[2u * i] = po; prm[2u * i + 1u] = (uint32_t)tp | ((uint32_t)cl << 16);
+    }
+    for (k = 0; k < (uint32_t)nk; k++) {                      /* прямоугольник страницы: рамка UV в полусловах VRAM */
+        const int px = (keys[k] & 0xF) * 64, py = (keys[k] & 0x10) ? 256 : 0, depth = (keys[k] >> 7) & 3;
+        const int sh = depth == 0 ? 2 : depth == 1 ? 1 : 0;
+        const int x0 = px + (box[k][0] >> sh), x1 = px + (box[k][1] >> sh) + 1, y0 = py + box[k][2], y1 = py + box[k][3] + 1;
+        if (x1 <= x0 || y1 <= y0 || x1 > 1024 || y1 > 512) CB_FAIL("texture rect");
+        E->tex[k].x = (uint16_t)x0; E->tex[k].y = (uint16_t)y0; E->tex[k].w = (uint16_t)(x1 - x0); E->tex[k].h = (uint16_t)(y1 - y0);
+        E->tkey[k] = keys[k];
+        npix += (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0);
+    }
+    for (k = 0; k < (uint32_t)ncr; k++) {
+        E->clut[k].x = (uint16_t)crx0[k]; E->clut[k].y = (uint16_t)cry[k]; E->clut[k].w = (uint16_t)(crx1[k] - crx0[k]); E->clut[k].h = 1;
+        npix += (uint32_t)(crx1[k] - crx0[k]);
+    }
+    E->ntr = (uint16_t)nk; E->ncl = (uint16_t)ncr;
+    {
+        const uint16_t *V = gpu_get_vram();
+        uint32_t o = 0;
+        pix = (uint16_t *)malloc(2u * (npix ? npix : 1u));
+        blk = (uint8_t *)malloc(nn);
+        if (!V || !pix || !blk) CB_FAIL("memory");
+        for (k = 0; k < (uint32_t)(nk + ncr); k++) {
+            const FwRc *c = k < (uint32_t)nk ? &E->tex[k] : &E->clut[k - (uint32_t)nk];
+            for (int y = 0; y < c->h; y++, o += c->w) memcpy(pix + o, V + (uint32_t)(c->y + y) * 1024u + c->x, 2u * c->w);
+        }
+        memcpy(blk, src, nn);
+    }
+    E->hash = fnv(fnv(2166136261u, pix, 2u * npix), src + (v - lo), 8u * nv);   /* без указателей: картинки, вершины, грани */
+    if (nt) E->hash = fnv(E->hash, src + (t - lo), 16u * nt);
+    if (nq) E->hash = fnv(E->hash, src + (q - lo), 20u * nq);
+    E->msig = cf_motion_sig(r, mo);
+    if (!E->msig) CB_FAIL("motion signature");
+    E->key = fw_key(r, r[a + 39], (int)nb, r[a + 47]);
+    E->lo = lo; E->n = nn; E->model = md; E->motions = mo; E->srcmp = md; E->srcroom = (uint16_t)sp_room_id(r);
+    E->nrel = nr; E->npix = (int)npix; E->nprm = (int)(nt + nq); E->visit = s_fw_visit;
+    E->blk = blk; E->pix = pix; E->rel = rel; E->prm = prm;
+    return 1;
+#undef CB_SPAN
+#undef CB_FAIL
+}
+static void cb_store(CbEnt *E) {                /* в кэш: то же тело - освежить; иначе свободное место или давнее */
+    int at = -1;
+    for (int i = 0; i < CB_N && at < 0; i++) {
+        CbEnt *C = &s_cb[i];
+        if (!C->blk || C->key != E->key) continue;
+        if ((C->srcroom == E->srcroom && C->srcmp == E->srcmp) || (C->msig == E->msig && C->hash == E->hash)) {
+            if (C->msig == E->msig && C->hash == E->hash && C->n == E->n) {
+                C->visit = E->visit; C->srcroom = E->srcroom; C->srcmp = E->srcmp;
+                cb_free(E);
+                return;
+            }
+            at = i;
+        }
+    }
+    for (int i = 0; i < CB_N && at < 0; i++) if (!s_cb[i].blk) at = i;
+    if (at < 0) { at = 0; for (int i = 1; i < CB_N; i++) if (s_cb[i].visit < s_cb[at].visit) at = i; }
+    cb_free(&s_cb[at]);
+    s_cb[at] = *E;
+    memset(E, 0, sizeof *E);
+}
+static CbEnt *cb_find(uint32_t key, uint32_t msig, uint32_t mp, int room) {  /* снятое с того же существа, иначе последнее такое */
+    CbEnt *best = NULL;
+    for (int i = 0; i < CB_N; i++) {
+        CbEnt *C = &s_cb[i];
+        if (!C->blk || C->key != key || C->msig != msig) continue;
+        if (mp && C->srcmp == mp && (int)C->srcroom == room) return C;
+        if (!best || C->visit > best->visit) best = C;
+    }
+    return best;
+}
+/* обычный такт: тела вожаков этой комнаты - с собой (раз за визит на модель, одно за такт) */
+static void fw_capture(uint8_t *r) {
+    if (!fw_bring_on() || !fw_mod_ok() || (s_cf_room & 0xFF) != r[CH_ROOM] || s_fw_ncap >= 10) return;
+    const int rid = sp_room_id(r);
+    for (uint32_t s = 0; s < 10u; s++) {
+        const uint32_t a = CH_ACT + 608u * s, md = u32p(r + a + 156), ph = md & 0x1FFFFFFFu;
+        if (!cf_lead_ok(r, a) || (md >> 24) < 0x80u || (md >> 24) > 0x82u ||
+            (ph >= FW_BODY0 && ph < FW_BODY0 + FW_NBODY * FW_BODY_SZ)) continue;          /* тело, которое уже несли, - в описателе */
+        const uint32_t key = fw_key(r, r[a + 39], dc_actor_model_bones(r, a), r[a + 47]);
+        int seen = 0;
+        for (int i = 0; i < s_fw_ncap && !seen; i++) seen = s_fw_cap[i][0] == key && s_fw_cap[i][1] == md;
+        if (seen) continue;
+        s_fw_cap[s_fw_ncap][0] = key; s_fw_cap[s_fw_ncap][1] = md;
+        s_fw_ncap++;
+        for (int i = 0; i < CB_N; i++)
+            if (s_cb[i].blk && s_cb[i].key == key && s_cb[i].srcmp == md && s_cb[i].srcroom == (uint16_t)rid) { s_cb[i].visit = s_fw_visit; seen = 1; }
+        if (seen) continue;                                   /* снято здесь же в прошлый визит */
+        CbEnt E;
+        if (!cb_take(r, a, &E)) {
+            if (s_fw_nlog++ < 40)
+                fprintf(stderr, "cheats: follow - the body of slot %d (kind %02X, model %08X) cannot be taken along: %s%c", (int)s,
+                        r[a + 39], md, s_cb_why, 10);
+            return;
+        }
+        if (s_fw_nlog++ < 40)
+            fprintf(stderr, "cheats: follow - took along the body of slot %d (kind %02X, %d bones, model %08X, %u bytes, %d+%d VRAM rects, "
+                    "%d pointers, %d faces)%c", (int)s, r[a + 39], dc_actor_model_bones(r, a), md, E.n, E.ntr, E.ncl, E.nrel, E.nprm, 10);
+        cb_store(&E);
+        return;
+    }
+}
+
+/* ---- файл комнаты: что она кладёт в VRAM и в память для модов ---- */
+static uint32_t fw_lzss_len(const uint8_t *s, uint32_t n) {   /* длина распакованного LZSS загрузчика игры (блок 7) */
+    uint32_t p = 0, out = 0;
+    unsigned ctrl = 0, bits = 0;
+    while (p < n) {
+        if (!bits) { ctrl = s[p++]; bits = 8; continue; }
+        const unsigned bit = ctrl & 1u;
+        ctrl >>= 1; bits--;
+        if (bit) { out++; p++; continue; }
+        if (p + 1u >= n) break;
+        out += (uint32_t)(s[p + 1u] >> 4) + 2u;
+        p += 2u;
+    }
+    return out;
+}
+static void fw_room_scan(const uint8_t *r) {    /* раз за визит: блоки 1, 2, 8 - прямоугольники VRAM; 0 и 7 на наших адресах - нельзя */
+    char stem[16];
+    uint32_t n = 0, pos = 0x800u;
+    uint8_t *d;
+    if (s_fw_scanned) return;
+    s_fw_scanned = 1; s_fw_nroom = 0; s_fw_guard = 0;
+    snprintf(stem, sizeof stem, "ST%03X", sp_room_id(r));
+    d = dc_mods_game_file(stem, ".DAT", &n);
+    if (!d) {
+        s_fw_nroom = -1;
+        fprintf(stderr, "cheats: follow - no file %s.DAT, the bodies are not laid out in VRAM here%c", stem, 10);
+        return;
+    }
+    for (uint32_t o = 0; o + 16u <= 0x800u && o + 16u <= n; o += 16u) {
+        const uint32_t t = u32p(d + o), sz = u32p(d + o + 4u), dest = u32p(d + o + 8u), prm = u32p(d + o + 12u);
+        if (t > 20u || !sz || sz > n) break;
+        if (t == 1u || t == 2u || t == 8u) {
+            if (s_fw_nroom >= 0 && s_fw_nroom < 96) {
+                FwRc *c = &s_fw_room[s_fw_nroom++];
+                c->x = (uint16_t)(dest & 0xFFFFu); c->y = (uint16_t)(dest >> 16); c->w = (uint16_t)(prm & 0xFFFFu); c->h = (uint16_t)(prm >> 16);
+            } else s_fw_nroom = -1;
+        } else if ((t == 0u || t == 7u) && pos + sz <= n && (dest >> 24) >= 0x81u && (dest >> 24) <= 0x83u) {
+            const uint32_t len = t ? fw_lzss_len(d + pos, sz) : sz, ph = dest & 0x1FFFFFFFu;
+            if (ph < FW_BODY0 + FW_NBODY * FW_BODY_SZ && ph + len > FW_DESC) s_fw_guard = 1;
+        }
+        pos = (pos + sz + 2047u) & ~2047u;
+    }
+    free(d);
+    if (s_fw_guard) {
+        FwDesc *dd = fw_desc();
+        for (int i = 0; dd && i < FW_NBODY; i++) dd->body[i].used = 0;
+        fprintf(stderr, "cheats: follow - the mod of room %s puts a block over the bodies' memory, no bodies here%c", stem, 10);
+    }
+}
+
+/* ---- тела в памяти для модов и их картинки в VRAM ---- */
+static unsigned fw_live_mask(const uint8_t *r) {             /* тела, на которых стоят живые */
+    unsigned m = 0;
+    for (uint32_t s = 0; s < 10u; s++) {
+        const uint32_t a = CH_ACT + 608u * s, p = u32p(r + a + 156) & 0x1FFFFFFFu;
+        if ((r[a + 48] & 1) && p >= FW_BODY0 && p < FW_BODY0 + FW_NBODY * FW_BODY_SZ) m |= 1u << ((p - FW_BODY0) / FW_BODY_SZ);
+    }
+    return m;
+}
+static int fw_body_needed(const FwDesc *d, const uint8_t *r, int i) {        /* тело i нужно оставшимся в этой комнате */
+    const FwBody *B = &d->body[i];
+    const int st = r[CH_ROOM + 1u];
+    for (int k = 0; st < 10 && k < 10; k++) {
+        const FwTpl *T = &d->tpl[st][k];
+        if (fw_moved(d, r, st, k) && r[CH_ROSTER + 24u * (uint32_t)k + 1] == r[CH_ROOM] &&
+            fw_key(r, T->kind, T->bones, T->var) == B->key && T->msig == B->msig) return 1;
+    }
+    for (int j = 0; j < 10; j++) {
+        const FwAway *w = &d->aw[j];
+        if (w->used && w->cur == (uint16_t)sp_room_id(r) && fw_key(r, w->kind, w->bones, w->var) == B->key && w->msig == B->msig) return 1;
+    }
+    return 0;
+}
+static int fw_body_slot(const FwDesc *d, const uint8_t *r) {  /* место под тело: свободное, ненужное давнее, давнее неживое; -1 */
+    const unsigned live = fw_live_mask(r);
+    int best = -1;
+    for (int i = 0; i < FW_NBODY; i++) if (!d->body[i].used) return i;
+    for (int pass = 0; pass < 2 && best < 0; pass++)
+        for (int i = 0; i < FW_NBODY; i++) {
+            if (((live >> i) & 1u) || (!pass && fw_body_needed(d, r, i))) continue;
+            if (best < 0 || (int16_t)(d->body[i].stamp - d->body[best].stamp) < 0) best = i;
+        }
+    return best;
+}
+static int fw_body_write(FwDesc *d, int i, const CbEnt *E) {  /* блок, картинки и грани - в тело i, указатели - на его адрес */
+    const uint32_t NB = FW_BODY0 + FW_BODY_SZ * (uint32_t)i, base = 0x80000000u | NB;
+    const uint32_t pix_off = (E->n + 15u) & ~15u, prm_off = pix_off + ((2u * (uint32_t)E->npix + 15u) & ~15u);
+    const uint32_t total = prm_off + 8u * (uint32_t)E->nprm;
+    if (total > FW_BODY_SZ) return 0;
+    uint8_t *b = memory_mod_wptr(NB, total);
+    if (!b) return 0;
+    memcpy(b, E->blk, E->n);
+    for (int k = 0; k < E->nrel; k++) put32(b + E->rel[k], base + (u32p(b + E->rel[k]) - E->lo));
+    memcpy(b + pix_off, E->pix, 2u * (uint32_t)E->npix);
+    memcpy(b + prm_off, E->prm, 8u * (uint32_t)E->nprm);
+    FwBody *B = &d->body[i];
+    memset(B, 0, sizeof *B);
+    B->key = E->key; B->msig = E->msig; B->hash = E->hash; B->size = total;
+    B->model = base + (E->model - E->lo); B->motions = base + (E->motions - E->lo);
+    B->pix_off = pix_off; B->prm_off = prm_off; B->nprm = (uint32_t)E->nprm;
+    B->used = 1; B->ntr = E->ntr; B->ncl = E->ncl; B->stamp = (uint16_t)s_fw_visit;
+    memcpy(B->tex, E->tex, sizeof B->tex); memcpy(B->clut, E->clut, sizeof B->clut); memcpy(B->tkey, E->tkey, sizeof B->tkey);
+    memcpy(B->ctex, E->tex, sizeof B->ctex); memcpy(B->cclut, E->clut, sizeof B->cclut);
+    return 1;
+}
+static int fw_rect_eq(const uint16_t *V, const FwRc *c, const uint16_t *px) {
+    if (!c->w || !c->h || c->x + c->w > 1024 || c->y + c->h > 512) return 0;
+    for (int y = 0; y < c->h; y++)
+        if (memcmp(V + (uint32_t)(c->y + y) * 1024u + c->x, px + (uint32_t)y * c->w, 2u * c->w)) return 0;
+    return 1;
+}
+/* прямоугольник VRAM можно занять: x 320..1023 (кадры левее), не ядро (x 768+ при y < 480 и строки CLUT 501..504), не картинки
+ * этой комнаты, не уже положенное этим телом, не картинки тел живых */
+static int fw_free(const FwDesc *d, unsigned live, const FwRc *pl, int np, int x, int y, int w, int h) {
+    if (!s_fw_scanned || s_fw_nroom < 0 || w <= 0 || h <= 0 || x < 320 || y < 0 || x + w > 1024 || y + h > 512) return 0;
+    if (x + w > 768 && (y < 480 || (y < 505 && y + h > 501))) return 0;
+    for (int i = 0; i < s_fw_nroom; i++) if (rc_hit(&s_fw_room[i], x, y, w, h)) return 0;
+    for (int i = 0; i < np; i++) if (rc_hit(&pl[i], x, y, w, h)) return 0;
+    for (int b = 0; b < FW_NBODY; b++) {
+        const FwBody *B = &d->body[b];
+        if (!((live >> b) & 1u) || !B->used) continue;
+        for (int k = 0; k < B->ntr && k < 4; k++) if (rc_hit(&B->ctex[k], x, y, w, h)) return 0;
+        for (int k = 0; k < B->ncl && k < 4; k++) if (rc_hit(&B->cclut[k], x, y, w, h)) return 0;
+    }
+    return 1;
+}
+static int fw_spot_tex(const FwDesc *d, unsigned live, const FwRc *pl, int np, const FwRc *o, int key, FwRc *out) {
+    for (int m = 1; m <= 10; m++)                           /* на целые страницы вправо и влево, та же строка */
+        for (int sg = 0; sg < 2; sg++) {
+            const int dp = sg ? -m : m, x = o->x + 64 * dp, pg = (key & 0xF) + dp;
+            if (x < 320 || x + o->w > 768 || pg < 0 || pg > 15) continue;
+            if (fw_free(d, live, pl, np, x, o->y, o->w, o->h)) { *out = *o; out->x = (uint16_t)x; return 1; }
+        }
+    return 0;
+}
+static int fw_spot_clut(const FwDesc *d, unsigned live, const FwRc *pl, int np, const FwRc *o, const uint16_t *V, FwRc *out) {
+    for (int pass = 0; pass < 2; pass++)                    /* строки 511..480 без 501..504: сперва пустые */
+        for (int y = 511; y >= 480; y--) {
+            if (y >= 501 && y <= 504) continue;
+            if (!fw_free(d, live, pl, np, o->x, y, o->w, 1)) continue;
+            if (!pass) {
+                int z = 1;
+                for (int x = 0; x < o->w && z; x++) z = !V[(uint32_t)y * 1024u + o->x + (uint32_t)x];
+                if (!z) continue;
+            }
+            *out = *o; out->y = (uint16_t)y;
+            return 1;
+        }
+    return 0;
+}
+static void fw_body_patch(const FwBody *B, uint8_t *b) {     /* страницы и CLUT граней - на нынешние места картинок */
+    const uint8_t *pp = b + B->prm_off;
+    for (uint32_t i = 0; i < B->nprm; i++) {
+        uint32_t off, w;
+        memcpy(&off, pp + 8u * i, 4); memcpy(&w, pp + 8u * i + 4u, 4);
+        if (off + 16u > B->pix_off) continue;
+        const int tp0 = (int)(w & 0xFFFFu), cl0 = (int)(w >> 16);
+        int tp = tp0, cl = cl0;
+        for (int k = 0; k < B->ntr && k < 4; k++)
+            if (B->tkey[k] == (tp0 & 0x19F)) {
+                const int dp = ((int)B->ctex[k].x - (int)B->tex[k].x) / 64;
+                tp = (tp0 & ~0xF) | (((tp0 & 0xF) + dp) & 0xF);
+                break;
+            }
+        if (((tp0 >> 7) & 3) < 2) {
+            const int cx = (cl0 & 0x3F) * 16, cy = (cl0 >> 6) & 0x1FF;
+            for (int k = 0; k < B->ncl && k < 4; k++)
+                if (B->clut[k].y == cy && cx >= B->clut[k].x && cx < B->clut[k].x + B->clut[k].w) {
+                    const int nx = cx + (int)B->cclut[k].x - (int)B->clut[k].x, ny = B->cclut[k].y;
+                    cl = ((ny & 0x1FF) << 6) | ((nx >> 4) & 0x3F);
+                    break;
+                }
+        }
+        wr16(b, off + 14u, tp); wr16(b, off + 10u, cl);
+    }
+}
+/* картинки тела i - в VRAM: уже лежат (где сейчас или на своём месте) - так; иначе туда, где сейчас, на своё место, на свободное
+ * место; грани - на эти места. 0 - не всё легло */
+static int fw_body_place(FwDesc *d, int i, const uint8_t *r) {
+    FwBody *B = &d->body[i];
+    if (!B->used || B->ntr > 4 || B->ncl > 4) return 0;
+    uint8_t *b = memory_mod_wptr(FW_BODY0 + FW_BODY_SZ * (uint32_t)i, B->size);
+    const uint16_t *V = gpu_get_vram();
+    if (!b || !V) return 0;
+    fw_room_scan(r);
+    const unsigned live = fw_live_mask(r) & ~(1u << i);
+    const uint16_t *pix = (const uint16_t *)(b + B->pix_off);
+    FwRc pl[8];
+    int np = 0, ok = 1, up = 0, moved = 0;
+    uint32_t po = 0;
+    for (int k = 0; k < B->ntr + B->ncl; k++) {
+        const int isc = k >= B->ntr;
+        const FwRc *o = isc ? &B->clut[k - B->ntr] : &B->tex[k];
+        FwRc *c = isc ? &B->cclut[k - B->ntr] : &B->ctex[k];
+        const uint16_t *px = pix + po;
+        FwRc pick = *c;
+        int put = 0;
+        po += (uint32_t)o->w * o->h;
+        if (fw_rect_eq(V, c, px)) { /* лежит, где сейчас */ }
+        else if (fw_rect_eq(V, o, px)) pick = *o;
+        else if (fw_free(d, live, pl, np, c->x, c->y, c->w, c->h)) put = 1;
+        else if (fw_free(d, live, pl, np, o->x, o->y, o->w, o->h)) { pick = *o; put = 1; }
+        else if (isc ? fw_spot_clut(d, live, pl, np, o, V, &pick) : fw_spot_tex(d, live, pl, np, o, B->tkey[k], &pick)) put = 1;
+        else {
+            ok = 0;
+            if (s_fw_nlog++ < 40) {                         /* куда не легло и что занято комнатой */
+                char rl[512];
+                int n = 0;
+                rl[0] = 0;
+                for (int q = 0; q < s_fw_nroom && q < 24 && n < 460; q++)
+                    n += snprintf(rl + n, sizeof rl - (size_t)n, " %d,%d %dx%d", s_fw_room[q].x, s_fw_room[q].y, s_fw_room[q].w,
+                                  s_fw_room[q].h);
+                fprintf(stderr, "cheats: follow - body %d: VRAM rect %d (%d,%d %dx%d, now %d,%d) found no free place; the room's "
+                        "rects (%d):%s%c", i, k, o->x, o->y, o->w, o->h, c->x, c->y, s_fw_nroom, rl, 10);
+            }
+            continue;
+        }
+        if (put) { gpu_vram_put_rect(pick.x, pick.y, pick.w, pick.h, px); up++; V = gpu_get_vram(); }
+        if (pick.x != o->x || pick.y != o->y) moved++;
+        *c = pick;
+        pl[np++] = pick;
+    }
+    fw_body_patch(B, b);
+    B->stamp = (uint16_t)s_fw_visit;
+    if ((up || !ok) && s_fw_nlog++ < 40)
+        fprintf(stderr, "cheats: follow - body %d: %d of %d VRAM rects laid out again, %d away from their own place%s%c", i, up,
+                B->ntr + B->ncl, moved, ok ? "" : ", some found no free place", 10);
+    return ok;
+}
+/* модели вида вожака L здесь нет: тело, снятое с него (или такое же в описателе), - в память для модов и картинки - в VRAM;
+ * шаблон t - на него. 0 - нельзя (код вида не загружен, тела нет, места нет) */
+static int fw_bring(uint8_t *r, const ClLead *L, ClTpl *t) {
+    if (!s_gh_want || !fw_bring_on() || !fw_mod_ok() || !fw_kind_loaded(r, L->kind)) return 0;
+    fw_room_scan(r);
+    if (s_fw_guard || s_fw_nroom < 0) return 0;
+    FwDesc *d = fw_desc_new(r);
+    if (!d) return 0;
+    const uint32_t key = fw_key(r, L->kind, L->bones, L->var);
+    CbEnt *E = cb_find(key, L->msig, L->mp, L->room);
+    int bi = -1;
+    for (int i = 0; i < FW_NBODY && bi < 0; i++)
+        if (d->body[i].used && d->body[i].key == key && d->body[i].msig == L->msig && (!E || d->body[i].hash == E->hash)) bi = i;
+    if (bi < 0) {
+        if (!E) {
+            if (s_fw_nlog++ < 40) fprintf(stderr, "cheats: follow - no body of kind %02X (%d bones) was taken along to carry here%c", L->kind,
+                                          L->bones, 10);
+            return 0;
+        }
+        bi = fw_body_slot(d, r);
+        if (bi < 0 || !fw_body_write(d, bi, E)) {
+            if (s_fw_nlog++ < 40) fprintf(stderr, "cheats: follow - no room for one more body (kind %02X)%c", L->kind, 10);
+            return 0;
+        }
+    }
+    if (!fw_body_place(d, bi, r)) return 0;
+    t->kind = L->kind; t->var = L->var; t->ai = L->ai; t->model = d->body[bi].model; t->motions = d->body[bi].motions;
+    if (s_fw_nlog++ < 40)
+        fprintf(stderr, "cheats: follow - carried the body of kind %02X (%d bones) into room %02X: body %d, model %08X%c", L->kind, L->bones,
+                r[CH_ROOM], bi, t->model, 10);
+    return 1;
+}
+/* раз в 0.5 с: картинки тел живых в VRAM целы; затёрло - заново, затёрло второй раз - то место считается занятым */
+static void fw_watch(uint8_t *r) {
+    if (!fw_bring_on() || ++s_fw_wt < 15) return;
+    s_fw_wt = 0;
+    FwDesc *d = fw_desc();
+    const unsigned live = fw_live_mask(r);
+    if (!d || !live || s_fw_wn >= 30) return;
+    const uint16_t *V = gpu_get_vram();
+    if (!V) return;
+    for (int i = 0; i < FW_NBODY; i++) {
+        FwBody *B = &d->body[i];
+        if (!((live >> i) & 1u) || !B->used || B->ntr > 4 || B->ncl > 4) continue;
+        const uint8_t *b = memory_mod_ptr(FW_BODY0 + FW_BODY_SZ * (uint32_t)i, B->size);
+        if (!b) continue;
+        const uint16_t *pix = (const uint16_t *)(b + B->pix_off);
+        uint32_t po = 0;
+        int bad = 0;
+        for (int k = 0; k < B->ntr + B->ncl; k++) {
+            const FwRc *c = k < B->ntr ? &B->ctex[k] : &B->cclut[k - B->ntr];
+            const FwRc *o = k < B->ntr ? &B->tex[k] : &B->clut[k - B->ntr];
+            if (!fw_rect_eq(V, c, pix + po)) {
+                const uint32_t bit = 1u << (i * 8 + k);
+                if ((s_fw_clob & bit) && s_fw_nroom >= 0 && s_fw_nroom < 96) s_fw_room[s_fw_nroom++] = *c;
+                s_fw_clob |= bit;
+                bad = 1;
+            }
+            po += (uint32_t)o->w * o->h;
+        }
+        if (!bad) continue;
+        s_fw_wn++;
+        fw_body_place(d, i, r);
+        V = gpu_get_vram();
+    }
+}
+/* титул (фаза 0): новая игра или сейв с карты - описатель и снятые тела забываются */
+static void fw_title(CPUState *cpu, uint8_t *r) {
+    const uint32_t t = ram_at(cpu->gpr[4], 8u);
+    if (!t || r[t + 3u] != 0) return;
+    FwDesc *d = fw_desc();
+    int any = d != NULL;
+    for (int i = 0; i < CB_N; i++) if (s_cb[i].blk) { cb_free(&s_cb[i]); any = 1; }
+    if (!any) return;
+    if (d) d->magic = 0;
+    fprintf(stderr, "cheats: follow - title screen: the note of the dinosaurs that went after Regina is cleared%c", 10);
+}
+static void fw_visit_reset(int load) {          /* новая комната, загрузка сейва, включение */
+    s_fw_t = 0; s_fw_scanned = 0; s_fw_guard = 0; s_fw_nroom = 0; s_fw_wn = 0; s_fw_wt = 0; s_fw_ncap = 0; s_fw_nlog = 0;
+    s_fw_wait = 0; s_fw_done = 0; s_fw_seen = 0; s_fw_clob = 0;
+    memset(s_fw_gone, 0, sizeof s_fw_gone);
+    s_fw20_n = 0; s_fw20_room = -1;
+    s_fw_visit++;
+    s_fw_load = load;
+}
+/* первый обычный такт комнаты: сейв с карты (часы игры меньше) - описатель забыт; существа скрипта, которые могут вести стаю;
+ * кто здесь остался, сколько тел */
+static void fw_room_ready(uint8_t *r) {
+    FwDesc *d = fw_desc();
+    const uint32_t now = u32p(r + CH_CLOCK);
+    if (d && now + 600u < d->clock) {
+        d->magic = 0; d = NULL;
+        fprintf(stderr, "cheats: follow - the game clock went back (another save): the note of the dinosaurs that went after Regina is "
+                "cleared%c", 10);
+    }
+    if (d) d->clock = now;
+    if (fw_all_on()) fw20_scan(r);
+    const int st = r[CH_ROOM + 1u], rid = sp_room_id(r);
+    int nb = 0, nm = 0, na = 0;
+    for (int i = 0; d && i < FW_NBODY; i++) nb += d->body[i].used != 0;
+    for (int k = 0; d && st < 10 && k < 10; k++) nm += fw_moved(d, r, st, k) && r[CH_ROSTER + 24u * (uint32_t)k + 1] == r[CH_ROOM];
+    for (int j = 0; d && j < 10; j++) na += d->aw[j].used && d->aw[j].cur == (uint16_t)rid;
+    if (nb && fw_bring_on()) fw_room_scan(r);
+    if (s_fw20_n || nm || na || nb)
+        fprintf(stderr, "cheats: follow - room %02X%s: %d creature(s) of the room script can lead, %d roster and %d script dinosaur(s) "
+                "stay here, %d body(ies) carried, %d VRAM rect(s) of the room%c", r[CH_ROOM], s_fw_load ? " (after a load)" : "", s_fw20_n,
+                nm, na, nb, s_fw_scanned ? s_fw_nroom : 0, 10);
+}
+/* запись состава с шаблоном T можем поставить здесь сами: модель её вида в комнате или тело */
+static int fw_can_place(uint8_t *r, const FwTpl *T) {
+    if (!fw_kind_loaded(r, T->kind)) return 0;
+    ClLead L;
+    ClTpl t;
+    memset(&L, 0, sizeof L);
+    L.kind = T->kind; L.bones = T->bones; L.msig = T->msig; L.ai = T->ai; L.var = T->var;
+    if (cf_find_model(r, &L, &t)) return 1;
+    if (!s_gh_want || !fw_bring_on() || !fw_mod_ok()) return 0;
+    const uint32_t key = fw_key(r, T->kind, T->bones, T->var);
+    if (cb_find(key, T->msig, 0, -1)) return 1;
+    const FwDesc *d = fw_desc();
+    for (int i = 0; d && i < FW_NBODY; i++) if (d->body[i].used && d->body[i].key == key && d->body[i].msig == T->msig) return 1;
+    return 0;
+}
+/* 0x59 (+16 комната) и 0x5B (+20 комната, откуда идёт; с флагами +25 - по сценарию, как в игре): записи, оставленные погоней в этой
+ * комнате, игра не берёт, если модель команды другого вида, а 0x59 - и если поставить можем мы (на её место, не на точку списка) */
+static void fw_hide_roster(CPUState *cpu, uint8_t *r, int follow) {
+    FwDesc *d = fw_desc();
+    const int st = r[CH_ROOM + 1u];
+    if (!d || st >= 10 || !d->moved[st]) return;
+    const uint32_t t = ram_at(cpu->gpr[4], 92u);
+    const uint32_t c = t ? ram_at(u32p(r + t + 88u), follow ? 44u : 20u) : 0u;
+    if (!c || r[c] != (follow ? 0x5Bu : 0x59u)) return;
+    if (follow && (r[c + 25] || (r[CH_G + 0x1B5Au] & 0x80u))) return;
+    const int room = r[c + (follow ? 20u : 16u)], kind = r[c + 2];
+    const uint32_t model = u32p(r + c + (follow ? 12u : 4u)), motions = u32p(r + c + (follow ? 16u : 8u));
+    static int nlog = 0, lroom = -1;
+    if (lroom != sp_room_id(r)) { lroom = sp_room_id(r); nlog = 0; }
+    for (int k = 0; k < 10; k++) {
+        const uint32_t e = CH_ROSTER + 24u * (uint32_t)k;
+        if (!fw_moved(d, r, st, k) || r[e + 1] != room || (r[e + 3] & 1u) || flag_get(r, 4, r[e + 2])) continue;
+        const FwTpl *T = &d->tpl[st][k];
+        const int same = T->kind == kind && cf_model_bones(r, model) == T->bones && cf_motion_sig(r, motions) == T->msig;
+        if (same && (follow || !fw_can_place(r, T))) continue;
+        if (s_rs_n >= SP_RS_MAX) return;
+        sp_patch(cpu, r, e + 3u, 1u, 1u);
+        if (nlog++ < 16)
+            fprintf(stderr, "cheats: follow - roster dinosaur %d stays where it was left in room %02X: the game's %02X (kind %02X) does not "
+                    "take it (%s)%c", k, room, r[c], kind, same ? "it is put back in its own place" : "another kind or model", 10);
+    }
+}
+/* 0x20 в своей комнате существа скрипта, которое ушло за Региной: не ставится, как убитое (флаг смерти 149 на время команды) */
+static int fw_home_veto(CPUState *cpu, uint8_t *r) {
+    FwDesc *d = fw_desc();
+    if (!d) return 0;
+    const uint32_t t = ram_at(cpu->gpr[4], 92u);
+    const uint32_t c = t ? ram_at(u32p(r + t + 88u), 24u) : 0u;
+    if (!c || r[c] != 0x20u || r[c + 1] >= 10u || !r[c + 4]) return 0;
+    const uint16_t rid = (uint16_t)sp_room_id(r);
+    for (int j = 0; j < 10; j++) {
+        FwAway *w = &d->aw[j];
+        if (!w->used || w->home != rid || w->slot != r[c + 1] || w->kind != r[c + 2] || w->df != r[c + 4]) continue;
+        if (flag_get(r, 4, w->df)) { w->used = 0; return 0; }
+        uint8_t *fb = flag_byte(r, 4, SP_FLAG);
+        if (!fb || s_rs_n + 2 > SP_RS_MAX) return 0;
+        sp_patch(cpu, r, c + 4u, 0xFFu, (uint8_t)SP_FLAG);
+        sp_patch(cpu, r, (uint32_t)(fb - r), (uint8_t)(1u << (SP_FLAG & 7)), 0xFFu);
+        if (s_fw_nlog++ < 40)
+            fprintf(stderr, "cheats: follow - the creature of actor slot %d (death flag %d) went after Regina, it is in room %02X now, not "
+                    "at home%c", w->slot, w->df, w->cur & 0xFF, 10);
+        return 1;
+    }
+    return 0;
+}
+/* запись состава k - существом в слот cs обработчиком 0x59 игры (func_800599EC) по её же записи: команда в стеке игры (комната
+ * 0xFE, на время вызова - комната записи; список точек пустой - место из записи), модель и движения - шаблона t */
+static int fw_make59(CPUState *cpu, uint8_t *r, const ClTpl *t, int cs, int k) {
+    const uint32_t e = CH_ROSTER + 24u * (uint32_t)k, c = CH_ACT + 608u * (uint32_t)cs;
+    if (!fw_kind_loaded(r, t->kind)) return 0;
+    for (int i = 0; i < 10; i++) if (i != k && r[CH_ROSTER + 24u * (uint32_t)i + 1] == 0xFEu) return 0;
+    const uint32_t sp = cpu->gpr[29] & 0x1FFFFFFFu;
+    if (sp < 0x10000u || sp >= 0x200000u) return 0;
+    const uint32_t S = 0x80000000u | ((sp - 0x400u) & ~7u), T = S + 0x20u;
+    uint8_t cmd[24];
+    memset(cmd, 0, sizeof cmd);
+    cmd[0] = 0x59; cmd[1] = (uint8_t)cs; cmd[2] = t->kind; cmd[3] = t->var;
+    put32(cmd + 4, t->model); put32(cmd + 8, t->motions); put32(cmd + 12, S + 20u);   /* +12: список точек - 0 штук (S + 20) */
+    cmd[16] = 0xFE;
+    uint32_t keep[32], gd[32], gc[32];
+    memcpy(keep, cpu->gpr, sizeof keep); memcpy(gd, cpu->gte_data, sizeof gd); memcpy(gc, cpu->gte_ctrl, sizeof gc);
+    const uint32_t hi = cpu->hi, lo = cpu->lo, pc = cpu->pc, seed = dc_rng_seed_get();
+    const uint8_t room = r[e + 1];
+    s_cl_busy = 1;
+    for (uint32_t i = 0; i < 24u; i += 4u) cpu->write_word(S + i, u32p(cmd + i));
+    cpu->write_word(T + 88u, S);
+    for (uint32_t i = 0; i < 608u; i += 4u) cpu->write_word(0x80000000u | (c + i), 0u);
+    r[e + 1] = 0xFE;
+    cpu->gpr[4] = T;
+    cpu->gpr[29] = S - 0x40u;
+    cpu->gpr[31] = 0x8008786Cu;
+    func_800599EC(cpu);
+    s_cl_busy = 0;
+    r[e + 1] = room;
+    dc_rng_seed_set(seed);
+    memcpy(cpu->gpr, keep, sizeof keep); memcpy(cpu->gte_data, gd, sizeof gd); memcpy(cpu->gte_ctrl, gc, sizeof gc);
+    cpu->hi = hi; cpu->lo = lo; cpu->pc = pc;
+    return (r[c + 48] & 1) && r[c + 39] == t->kind && (int8_t)r[c + 0x198] == k;
+}
+/* оставшаяся здесь запись состава k - на её место: модель вида здесь или тело; Регина ближе 2 м - рядом. -1 - нечем, -2 - нет слота,
+ * 0 / 1 - игру звали (не встала / встала) */
+static int fw_put_roster(CPUState *cpu, uint8_t *r, FwDesc *d, int st, int k) {
+    const FwTpl *T = &d->tpl[st][k];
+    const uint32_t e = CH_ROSTER + 24u * (uint32_t)k, g = CH_ACT + 10u * 608u;
+    ClLead L;
+    ClTpl t;
+    if (!fw_kind_loaded(r, T->kind)) return -1;
+    memset(&L, 0, sizeof L);
+    L.kind = T->kind; L.bones = T->bones; L.msig = T->msig; L.ai = T->ai; L.var = T->var; L.k = (int8_t)k;
+    if (!cf_find_model(r, &L, &t) && !fw_bring(r, &L, &t)) return -1;
+    t.var = T->var;
+    const int cs = cl_free_slot(r);
+    if (cs < 0) return -2;
+    const int x0 = s16p(r + e + 4), y0 = s16p(r + e + 6), z0 = s16p(r + e + 8);
+    const long long dx = x0 - rd16(r, g + 32), dz = z0 - rd16(r, g + 36);
+    int x = x0, z = z0;
+    if (dx * dx + dz * dz < 2000ll * 2000ll && cl_place_at(r, x0, y0, z0, T->bones == 18, &x, &z)) { wr16(r, e + 4, x); wr16(r, e + 8, z); }
+    if (!fw_make59(cpu, r, &t, cs, k)) return 0;
+    s_cf_mine |= 1u << cs;
+    return 1;
+}
+static int fw_put_away(CPUState *cpu, uint8_t *r, FwDesc *d, int j) {        /* оставшийся здесь ушедший j - на его место */
+    FwAway *w = &d->aw[j];
+    const uint32_t g = CH_ACT + 10u * 608u;
+    ClLead L;
+    ClTpl t;
+    if (!fw_kind_loaded(r, w->kind)) return -1;
+    memset(&L, 0, sizeof L);
+    L.kind = w->kind; L.bones = w->bones; L.msig = w->msig; L.ai = w->ai; L.var = w->var; L.df = w->df; L.k = (int8_t)(10 + j);
+    if (!cf_find_model(r, &L, &t) && !fw_bring(r, &L, &t)) return -1;
+    t.var = w->var; t.ai = w->ai;
+    const int cs = cl_free_slot(r);
+    if (cs < 0) return -2;
+    const long long dx = w->x - rd16(r, g + 32), dz = w->z - rd16(r, g + 36);
+    int x = w->x, z = w->z;
+    if (dx * dx + dz * dz < 2000ll * 2000ll) cl_place_at(r, w->x, w->y, w->z, w->bones == 18, &x, &z);
+    return cl_make_at(cpu, r, &t, cs, x, w->y, z, w->rot, w->df, w->hp, -(FW_AW0 + j)) ? 1 : 0;
+}
+/* обычный такт: через 0.5 с после начала комнаты оставшиеся здесь, кого не поставила игра, - на свои места, по одному за такт */
+static int fw_respawn(CPUState *cpu, uint8_t *r) {
+    if (!fw_keep_on() || (s_cf_room & 0xFF) != r[CH_ROOM] || fw_vent(sp_room_id(r))) return 0;   /* 14.12 вечер: в вентиляции - никто */
+    if (s_fw_t < 15) { s_fw_t++; return 0; }
+    if (s_fw_wait > 0) { s_fw_wait--; return 0; }
+    FwDesc *d = fw_desc();
+    if (!d) return 0;
+    const int st = r[CH_ROOM + 1u], rid = sp_room_id(r);
+    unsigned want = 0;
+    for (int k = 0; st < 10 && d->moved[st] && k < 10; k++) {
+        const uint32_t e = CH_ROSTER + 24u * (uint32_t)k;
+        if (!fw_moved(d, r, st, k) || r[e] != k || r[e + 1] != r[CH_ROOM] || (r[e + 3] & 1u) || flag_get(r, 4, r[e + 2]) ||
+            sp_has_actor(r, k)) continue;
+        if (s_sp_want && s_sp_pct < 100 && ((s_sp_veto >> k) & 1u)) continue;   /* «Шанс появления» держит её в этот визит */
+        want |= 1u << k;
+    }
+    for (int j = 0; j < 10; j++) {
+        FwAway *w = &d->aw[j];
+        if (!w->used || w->cur != (uint16_t)rid || fw_aw_present(r, j)) continue;
+        if (w->df && flag_get(r, 4, w->df)) { w->used = 0; continue; }
+        want |= 1u << (10 + j);
+    }
+    want &= ~s_fw_done;
+    if (!want) return 0;
+    int b = 0;
+    while (!((want >> b) & 1u)) b++;
+    const int res = b < 10 ? fw_put_roster(cpu, r, d, st, b) : fw_put_away(cpu, r, d, b - 10);
+    if (res == -2) { s_fw_wait = 30; return 0; }             /* слотов нет - через секунду */
+    s_fw_done |= 1u << b;
+    if (s_fw_nlog++ < 40)
+        fprintf(stderr, "cheats: follow - %s %d that stayed in room %02X %s%c", b < 10 ? "roster dinosaur" : "room script creature",
+                b < 10 ? b : b - 10, r[CH_ROOM], res > 0 ? "is back in its place" : res == 0 ? "was not made by the game" :
+                "has no model or body here, it waits for Regina elsewhere", 10);
+    return res >= 0;
 }
 
 /* «Случайные предметы» - команда 0x28 зоны предмета (тип +2 = 4). Зона - сами байты команды: обработчик func_800573F0 кладёт
@@ -2039,6 +3274,7 @@ static int pk_flags(const uint8_t *r, int id) {  /* как func_8006FD00: 0x12..
  * а если не влезает и исходное - как в игре. Исходное каждой зоны помнится до выхода из комнаты и загрузки: отказ и новая попытка
  * не умножают ещё раз, ползунок назад - число возвращается; случайные находки игры (вид 0xFF) пишут число заново сами. */
 #define PK_N 16
+#define GB_REC(i)  (CH_G + 0x9FE0u + 44u * (uint32_t)(i))                 /* 25.12: the game's list of things lying on the floor (gb_*, below) */
 static struct { uint32_t z; uint8_t id, orig, made; } s_pk[PK_N];
 static int s_pk_room = -1, s_pk_loads = -1, s_pk_nlog = 0;
 static int pk_fit(const uint8_t *r, int id) {
@@ -2059,6 +3295,7 @@ static void pk_pick(CPUState *cpu, uint8_t *r) {
     }
     const int id = r[0xB11BEu], now = r[z + 26u];
     if (id < 0x10 || id > 0x19 || !now) return;
+    if (z >= GB_REC(0) && z < GB_REC(4)) return;        /* 25.12: a box laid by Give - its number is what was given */
     int i = 0;
     while (i < s_pk_n && s_pk[i].z != z) i++;
     const int orig = (i < s_pk_n && s_pk[i].id == id && s_pk[i].made == now) ? s_pk[i].orig : now;
@@ -2436,15 +3673,8 @@ static int give_refused(int code, const char *why, const uint8_t *r, int id) {
                 r ? r[CH_SCREEN] : -1, r ? r[CH_MODE] : -1, r ? r[CH_HOLD] : 0, r ? (dc_scene_bit(r) ? 1 : 0) : -1, 10);
     return code;
 }
-int dc_cheats_give(int id) {
-    if (!dc_cheats_enabled() || !dc_cheats_give_on() || s_exe_ok != 1 || id < 0x10 || id > 0x23)
-        return give_refused(-1, "cheats are not available for this game", NULL, id);
-    uint8_t *r = memory_get_ram_ptr();
-    if (!on()) return give_refused(-2, "cheats are off", r, id);
-    if (!r) return -1;
-    const int scr = r[CH_SCREEN];
-    if ((scr != 3 && scr != 5) || scripted(r)) return give_refused(-1, "not during play", r, id);
-    const int cap = ii_cap(r), mx = pk_max(r, id), fl = pk_flags(r, id);
+static int give_put(uint8_t *r, int id) {
+    const int scr = r[CH_SCREEN], cap = ii_cap(r), mx = pk_max(r, id), fl = pk_flags(r, id);
     if (!cap || mx <= 0) return give_refused(-1, "no bag or no stack size", r, id);
     int left = mx;
     for (int pass = 0; pass < 2 && left; pass++)
@@ -2461,6 +3691,225 @@ int dc_cheats_give(int id) {
     /* 04.11: патроны - и в счёт игры (CH_POOL), иначе она заряжала по прежнему счёту (R после Give - 1 патрон) */
     if (id >= 0x10 && id <= 0x1A && mx > left) dc_qslot_pool_sync(r);
     return mx - left;
+}
+/* ⭐ 25.12.2026 (a player: "I can't seem to add items"): Give always said "Only during play". Our menu opens only from the game's own OPTION
+ * (Select or Esc, MODERN OPTIONS), and in play that is screen 8, while Give took only the world (3) and the inventory (5). Now 8 too: the bag is
+ * the same, the item goes in at once. In the main menu there is no bag yet: the item waits (16 of them at most) and goes in after three quarters
+ * of a second of play with the menu closed - a save is loaded, a new game has filled the bag by then - and a line on the screen says so. The
+ * cheats switched off - what waits is forgotten. -3 - it waits. DC_CHEAT_GIVE_WAIT=0 - as it was, both */
+extern const char *dc_give_name(int id);         /* main.cpp */
+extern void dc_osd(const char *fmt, ...);
+/* ⭐ 25.12.2026 (the player: "an item may be given so that it appears in front of Regina as a box, and she picks it up" - when the bag is full): what
+ * does not fit in the bag lies on the floor as the game's own box. The game has a list of things lying on the floor: 4 records of 44 bytes at
+ * G+0x9FE0, for the weapons knocked out of her hands (shotgun, handgun, grenade gun; the 4th it never takes). A record is a zone of an item; 0x8001A6B8
+ * fills one and gives it one of the first 4 cells of the zone table, 0x8001A3A0 puts it back at every entry to its room, saves keep the list, a new
+ * game clears it, the pickup asks as always, says that the bag is full, and takes the thing away. So a box here is one more record of that list,
+ * filled as the game fills it. Its place: 1.1 m from her where our camera looks (where she looks, under the game's own cameras), a little to the right:
+ * the whole box is in the picture and her back does not hide it, one step and the action button takes it; nearer, to the left, straight, to a side,
+ * behind her, if there is a wall or no floor. The game looks through this list before the doors, so the square of a box never lies over a square of the room that wants the button
+ * (a door, an item, an event): with a full bag she could not leave. No such place at all - as it was, "No room in the bag". The blue glint
+ * that the game sets over a thing of this list (a lost weapon) is not for a box: taken off as the pickup does it. A weapon laid over a box - the box is
+ * laid again. DC_CHEAT_GIVE_BOX=0 - no boxes, as it was */
+#define GB_CELL(i) (CH_G + 0x1E8u + 4u * (uint32_t)(i))
+#define GB_SEC(i)  (CH_G + 0x7CDCu + 136u * (32u + (uint32_t)(i)))
+#define GB_MODEL   0x80180000u                   /* the common box of the items; it stands on the floor when its place is 142 below it */
+#define GB_LOW     142
+extern int g_dc_items_orig;                      /* Item View - Original: the game's height, the box floats and turns as every box of the rooms does there */
+extern void dc_items_pose_set(int slot, int y);  /* memory.c: the height the game gives it, for the seating of the items */
+static struct { uint8_t id, n; int x, z; } s_gb[8];      /* wait for play, with the place seen for them */
+static int s_gbn = 0;
+static struct { uint8_t id, n; } s_gbk[4];       /* the boxes of the last tick of play in this room: has a weapon taken the record of one */
+static int s_gbk_room = -1, s_gbk_loads = -1;
+static int gb_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_CHEAT_GIVE_BOX"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int gb_box(const uint8_t *r, int i) { return r[GB_REC(i) + 0x13u] && u16p(r + GB_REC(i) + 0x18u) >= 0x10; }     /* weapons are 1..12 */
+static int gb_here(const uint8_t *r, int i) {    /* it lies in this room; the pairs are the game's: one place with two numbers */
+    const int a = u16p(r + GB_REC(i) + 0x28u), b = sp_room_id(r);
+    return a == b || (a == 0x30A && b == 0x30D) || (a == 0x30D && b == 0x30A) || (a == 0x503 && b == 0x511) || (a == 0x511 && b == 0x503);
+}
+static int gb_free(const uint8_t *r) {           /* a record for one more box: a free one, else that of a box left in another room; -1 - none */
+    static const uint8_t ord[4] = { 3, 2, 0, 1 };
+    for (int k = 0; k < 4; k++) if (!r[GB_REC(ord[k]) + 0x13u]) return ord[k];
+    for (int k = 0; k < 4; k++) if (gb_box(r, ord[k]) && !gb_here(r, ord[k])) return ord[k];
+    return -1;
+}
+/* does a square of 2*h around x, z touch a zone of the room that wants the action button (an item already taken does not count); looks - the zones that
+ * only say a line (kind 1) do not count either */
+static int gb_covers(const uint8_t *r, int x, int z, int h, int looks) {
+    for (int i = 4; i < 32; i++) {
+        const uint32_t p = ram_at(u32p(r + CH_G + 0x1E8u + 4u * (uint32_t)i), 44u);
+        if (!p || !(r[p + 0x11u] & 2) || (looks && r[p + 0x10u] == 1) || (r[p + 0x10u] == 4 && !r[p + 0x13u] && flag_get((uint8_t *)(uintptr_t)r, 7, u16p(r + p + 0x1Cu)))) continue;
+        int x0 = 32767, x1 = -32768, z0 = 32767, z1 = -32768;
+        for (uint32_t k = 0; k < 4; k++) {
+            const int a = rd16(r, p + 4u * k), b = rd16(r, p + 4u * k + 2u);
+            if (a < x0) x0 = a;
+            if (a > x1) x1 = a;
+            if (b < z0) z0 = b;
+            if (b > z1) z1 = b;
+        }
+        if (x + h > x0 && x - h < x1 && z + h > z0 && z - h < z1) return 1;
+    }
+    return 0;
+}
+static void gb_at(const uint8_t *r, int i, int *x, int *z) {                    /* the middle of its square */
+    *x = (rd16(r, GB_REC(i)) + rd16(r, GB_REC(i) + 8u)) / 2; *z = (rd16(r, GB_REC(i) + 2u) + rd16(r, GB_REC(i) + 10u)) / 2;
+}
+/* a place for one more box, nq - how many of those that wait keep theirs; ph - half of its square; 0 - no place */
+static int gb_spot(const uint8_t *r, int nq, int *px, int *pz, int *ph) {
+    const uint32_t g = CH_ACT + 10u * 608u, P = ram_at(u32p(r + CH_G + 0x154u), 272u);
+    const int gx = rd16(r, g + 32), gz = rd16(r, g + 36), y = rd16(r, g + 34);
+    static const int turn[12] = { 1, -1, 0, 2, -2, 3, -3, 4, -4, 5, -5, 6 }, far_[6] = { 1100, 900, 740, 600, 480, 1400 };        /* by 30 degrees; mm */
+    extern int dc_nots_active(void); extern void dc_nots_cam_get(float *yaw, float *pitch, float *dist);        /* memory.c */
+    float to = (float)(u16p(r + g + 42) & 4095) * 0.00153398f, pi, di;
+    if (dc_nots_active()) dc_nots_cam_get(&to, &pi, &di);
+    int L = (212 - y) / 425;
+    if (L < 0) L = 0;
+    if (L > 15) L = 15;
+    for (int s = 0; P && s < 24; s++) {                      /* the second round, where there was nothing: over a thing that is only looked at */
+        const int d = s % 12;
+        const float an = to + (float)turn[d] * 0.5235988f, sa = sinf(an), ca = cosf(an);
+        for (int k = 0; k < 6; k++) {
+            const int x = gx + (int)(sa * (float)far_[k]), z = gz + (int)(ca * (float)far_[k]);
+            int ok = x > -32000 && x < 32000 && z > -32000 && z < 32000 && cl_on_floor(r, P, L, x, z, 150) && !cl_wall_hit(r, P, L, x, z, 210);
+            for (int t = 150; t < far_[k] && ok; t += 100) ok = !cl_wall_hit(r, P, L, gx + (int)(sa * (float)t), gz + (int)(ca * (float)t), 20);
+            for (int i = 0; i < 4 + nq && ok; i++) {
+                int bx, bz;
+                if (i < 4) { if (!r[GB_REC(i) + 0x13u] || !gb_here(r, i)) continue; gb_at(r, i, &bx, &bz); }
+                else { bx = s_gb[i - 4].x; bz = s_gb[i - 4].z; }
+                const long long dx = x - bx, dz = z - bz;
+                ok = dx * dx + dz * dz >= 480ll * 480ll;
+            }
+            for (int h = 450; h >= 300 && ok; h -= 150) if (!gb_covers(r, x, z, h, s >= 12)) { *px = x; *pz = z; *ph = h; return 1; }
+        }
+    }
+    return 0;
+}
+static int gb_ask(const uint8_t *r, int id, int n) {      /* it will be laid as soon as she can walk; 0 - four lie here already, or there is no place */
+    int have = s_gbn, h;
+    if (!gb_on() || n <= 0) return 0;
+    for (int i = 0; i < 4; i++) have += r[GB_REC(i) + 0x13u] && (!gb_box(r, i) || gb_here(r, i));
+    if (have >= 4 || !gb_spot(r, s_gbn, &s_gb[s_gbn].x, &s_gb[s_gbn].z, &h)) {
+        fprintf(stderr, "cheats: give item - %02X x%d does not fit, and no place for a box (%d lie here or wait)%c", id, n, have, 10);
+        return 0;
+    }
+    s_gb[s_gbn].id = (uint8_t)id; s_gb[s_gbn].n = (uint8_t)(n > 255 ? 255 : n); s_gbn++;
+    if (!s_gb_want) { s_gb_want = 1; recalc(); }
+    fprintf(stderr, "cheats: give item - %02X x%d does not fit, it will lie in front of her as a box%c", id, n, 10);
+    return 1;
+}
+static int gb_lay(uint8_t *r, int id, int n) {
+    const int i = gb_free(r);
+    const uint32_t g = CH_ACT + 10u * 608u;
+    if (i < 0) return 0;
+    const uint32_t z = GB_REC(i), sec = GB_SEC(i);
+    const int lvl = r[g + 0x48u], y = -425 * lvl;
+    int x, zz, h;
+    if (!gb_spot(r, 0, &x, &zz, &h)) return 0;
+    memset(r + z, 0, 44u);
+    memset(r + sec, 0, 136u);
+    for (int k = 0; k < 4; k++) {                            /* the corners of its square */
+        wr16(r, z + 4u * (uint32_t)k, x + (k == 1 || k == 2 ? h : -h));
+        wr16(r, z + 4u * (uint32_t)k + 2u, zz + (k < 2 ? h : -h));
+    }
+    r[z + 0x10u] = 4;                                        /* an item */
+    r[z + 0x11u] = 3;                                        /* by the action button, facing it */
+    r[z + 0x12u] = (uint8_t)lvl;
+    wr16(r, z + 0x18u, id);
+    wr16(r, z + 0x1Au, n);
+    r[z + 0x1Eu] = (uint8_t)(32 + i);                        /* its model */
+    put32(r + z + 0x20u, GB_MODEL);
+    wr16(r, z + 0x28u, sp_room_id(r));
+    wr16(r, sec + 0x20u, x); wr16(r, sec + 0x22u, y + (g_dc_items_orig ? 0 : GB_LOW)); wr16(r, sec + 0x24u, zz);
+    r[sec + 0x2Eu] = 2; r[sec + 0x48u] = 1;
+    put32(r + sec + 0x3Cu, GB_MODEL);
+    put32(r + sec + 0x30u, 3u);
+    put32(r + GB_CELL(i), 0x80000000u | z);
+    r[z + 0x13u] = 1;                                        /* it is there */
+    dc_items_pose_set(32 + i, y);
+    fprintf(stderr, "cheats: give item - a box with %02X x%d lies in room %03X at %d,%d,%d (she is at %d,%d, turn %d, record %d)%c", id, n, sp_room_id(r), x, y, zz,
+            rd16(r, g + 32), rd16(r, g + 36), u16p(r + g + 42) & 4095, i, 10);
+    return 1;
+}
+/* the entry of the game's frame wait: its code is not in the middle of the list (dc_cheats_entry) */
+static void gb_tick(uint8_t *r) {
+    if (r[CH_SCREEN] != 3) { s_gbk_room = -1; return; }
+    for (int i = 0; i < 4; i++) {                            /* put back by the game at an entry: 50 cm from the first corner, at the height of the floor, and with the glint */
+        const uint32_t sec = GB_SEC(i);
+        if (!gb_box(r, i) || u32p(r + GB_CELL(i)) != (0x80000000u | GB_REC(i))) continue;
+        if (u32p(r + sec + 0x3Cu) == GB_MODEL) {
+            int x, z;
+            gb_at(r, i, &x, &z);
+            wr16(r, sec + 0x20u, x); wr16(r, sec + 0x24u, z);
+            const int y = -425 * r[GB_REC(i) + 0x12u];
+            if (!g_dc_items_orig && rd16(r, sec + 0x22u) == y) { wr16(r, sec + 0x22u, y + GB_LOW); dc_items_pose_set(32 + i, y); }
+        }
+        for (int k = 0; k < 60; k++) {
+            uint8_t *e = r + CH_G + 0x5FCCu + 124u * (uint32_t)k;                /* the game's effects; the same test and end as in its pickup, 0x8001B740 */
+            if (e[0x27] == 1 && e[0x2F] == 2 && e[0x68] == 32 + i) { memset(e, 0, 124u); break; }
+        }
+    }
+    if (s_gbk_room == sp_room_id(r) && s_gbk_loads == g_savestate_loads)
+        for (int i = 0; i < 4; i++) if (s_gbk[i].id && r[GB_REC(i) + 0x13u] && !gb_box(r, i) && s_gbn < 8) {
+            fprintf(stderr, "cheats: give item - a weapon has taken the place of the box with %02X x%d, it is laid again%c", s_gbk[i].id, s_gbk[i].n, 10);
+            s_gb[s_gbn].id = s_gbk[i].id; s_gb[s_gbn].n = s_gbk[i].n; s_gb[s_gbn].x = s_gb[s_gbn].z = -32768; s_gbn++;
+        }
+    if (s_gbn && r[CH_MODE] == 1 && !scripted(r) && !dc_menu_is_open() && rd16(r, CH_HP) > 0) {
+        for (int k = 0; k < s_gbn; k++) if (!gb_lay(r, s_gb[k].id, s_gb[k].n)) dc_osd("No room in the bag: %s", dc_give_name(s_gb[k].id));
+        s_gbn = 0;
+    }
+    s_gbk_room = sp_room_id(r); s_gbk_loads = g_savestate_loads;
+    for (int i = 0; i < 4; i++) {
+        const int b = gb_box(r, i) && gb_here(r, i);
+        s_gbk[i].id = b ? r[GB_REC(i) + 0x18u] : 0; s_gbk[i].n = b ? r[GB_REC(i) + 0x1Au] : 0;
+    }
+}
+static void gb_watch(const uint8_t *r) {                     /* once a frame: is the hook needed */
+    int w = s_gbn > 0;
+    for (int i = 0; i < 4 && !w; i++) w = gb_box(r, i) && gb_here(r, i);
+    if (w != s_gb_want) { s_gb_want = w; recalc(); }
+}
+/* the bag first, the rest in a box: how many are in the bag, -4 - there is a box, 0 - no room at all */
+static int give_or_box(uint8_t *r, int id) {
+    const int n = give_put(r, id);
+    return n >= 0 && gb_ask(r, id, pk_max(r, id) - n) ? -4 : n;
+}
+static uint8_t  s_gw[16];
+static int      s_gwn = 0;
+static unsigned s_gwt = 0;
+static int give_wait_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_CHEAT_GIVE_WAIT"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+int dc_cheats_give(int id) {
+    if (!dc_cheats_enabled() || !dc_cheats_give_on() || (s_exe_ok != 1 && !give_wait_on()) || id < 0x10 || id > 0x23)
+        return give_refused(-1, "cheats are not available for this game", NULL, id);
+    uint8_t *r = memory_get_ram_ptr();
+    if (!(s_val[CH_ON] > .5f)) return give_refused(-2, "cheats are off", r, id);
+    if (!r) return -1;
+    const int scr = r[CH_SCREEN];
+    if (s_exe_ok == 1 && (scr == 3 || scr == 5 || (scr == 8 && give_wait_on())) && !scripted(r)) return give_or_box(r, id);
+    if (!give_wait_on()) return give_refused(-1, "not during play", r, id);
+    if (s_gwn >= (int)sizeof s_gw) return give_refused(0, "too many wait already", r, id);
+    s_gw[s_gwn++] = (uint8_t)id;
+    fprintf(stderr, "cheats: give item %02X - waits for play (screen %d, mode %d, hold %02X; %d in all)%c", id, scr, r[CH_MODE], r[CH_HOLD], s_gwn, 10);
+    return -3;
+}
+static void give_wait_tick(uint8_t *r, int play, unsigned now) {
+    if (!s_gwn) return;
+    if (!on()) { s_gwn = 0; return; }
+    if (!play || dc_menu_is_open()) { s_gwt = now; return; }
+    if (now - s_gwt < 750u) return;
+    for (int i = 0; i < s_gwn; i++) {
+        const int n = give_or_box(r, s_gw[i]);
+        if (n > 0) dc_osd("In the bag: %s x%d", dc_give_name(s_gw[i]), n);
+        else if (n == -4) dc_osd("No room in the bag: %s - a box lies next to Regina", dc_give_name(s_gw[i]));
+        else if (n == 0) dc_osd("No room in the bag: %s", dc_give_name(s_gw[i]));
+    }
+    s_gwn = 0;
 }
 
 /* «Бесконечные продолжения» (02.11; договор: «после гибели всегда продолжение в той же комнате (в игре 5, потом - к последнему
@@ -2824,31 +4273,1175 @@ static void un_log(const uint8_t *r, uint32_t a, int x, int z, const int bb[4]) 
             bb[3], r[CH_ROOM + 1u], r[CH_ROOM], 10);
 }
 /* hle_dispatch.c: перед ходом существа (a0) из цикла; 1 - место Регины подменено, после хода - dc_cheats_call_post */
+/* 14.12 (погоня «всегда», игрок: «в сейф-румах... преследование полноценно не работает»): в комнате, где у игры нет зон пути ИИ
+ * (комната сохранения, комната загадки - врагов там в игре не бывает), путь к Регине (func_80077524 по зонам области +0x48 из
+ * G+0x150; func_80077384 - зона точки) - 0xFF, и существо, не дотянувшись до неё, уходит к своей запасной точке (центр случайной
+ * зоны, func_80077290) - стоит, пока она в 7 м; а по прямой оно упирается в мебель. Теперь на ход такого существа (враг, которого
+ * ведёт погоня: cf_kind_ok) игра видит сетку зон пути, построенную из стен и мебели комнаты в её же формате:
+ *  - блокеры раздела коллизии G+0x154 (как func_80064D78: выключенные 0x8000 и чужие этажи - мимо; формы 0-6 - их рамки) шире
+ *    на ZN_RAD; края ближе snap - одна линия сетки;
+ *  - свободные клетки той части комнаты, где Регина, режутся на прямоугольники: сначала самый большой (площадь, у того, что уже
+ *    ZN_FAT, - площадь x ширину / ZN_FAT), затем самый большой из оставшихся клеток и так далее; номер зоны - по порядку. Зоны
+ *    толстые, без узких полосок: в полоске игра (func_80076a08: тело шириной +0x146 в обе стороны, у раптора 620 мм, вне зоны -
+ *    точка пути сдвигается на эту ширину) вела раптора у входа ST304 в стену, а в длинной тонкой зоне он не успевал свернуть в
+ *    проход. Больше 16 - полосы по строкам или по столбцам (где меньше), слитые в прямоугольники;
+ *  - соседи - общий край не уже ZN_MINP. Проход, где центр существа (тело +0x146 в обе стороны; сетка - своя на каждую ширину)
+ *    не идёт мимо блокеров хотя бы на ZN_MINU, - мимо, если части комнаты связаны и без него; иначе он остаётся и ведёт
+ *    существо как можно ближе, как было: в ST304 путь от входа шёл через карман под коридором шириной 0,9 м, и раптор (1,24 м)
+ *    весь прогон стоял в стене у его края. Точка прохода - середина куска края, где идёт центр, полудлина - этот кусок плюс
+ *    ширина (игра её вычтет: func_80076a08); у оставленного узкого - середина края (полудлина, направление); у зоны - таблица
+ *    расстояний между её проходами (>> 8); затем край зоны шире на ZN_RAD (у стен Регина и он - внутри зон), если на нём или у
+ *    его конца нет края зоны с меньшим номером; полосу у края, которого касается зона с большим номером, перекрывает она
+ *    (func_80077384 берёт зону с большим номером), и смена зоны - ровно на линии прохода, как у встык лежащих зон самой игры
+ *    (ST306). Внахлёст (обе шире) существо, уже пройдя проход, в полосе перекрытия числилось в прежней зоне (у раптора точка
+ *    зоны - его центр, +0x130 = 0,0), и игра ставила ему точку пути на линии прохода, позади него. Часть края у стены без
+ *    запаса - точка вне зон, игра оставляет прежнюю точку пути (0xFE);
+ *  - зон не больше 16 (маска соседей игры u16): иначе края сводятся грубее (snap 250, 400, 600, 900); не вышло - одна зона
+ *    32 x 32 м вокруг него (путь прямой).
+ * Строится раз на комнату, набор её блокеров и ширину существа: этаж +0x48 игра считает по высоте (0x8002FE60: -y / 425, раптор
+ * в прыжке - 1, 2, 3), а блокеры комнаты обычно на все этажи - тогда одна сетка на все номера этажа; до ZN_SLOTS сеток разом
+ * (этажи с разными блокерами, соседние комнаты); заново - если скрипт включил или выключил блокер (подпись рамок). Лежит в
+ * памяти для модов (ZN_BLK, её несут быстрые сохранения); после хода - прежний указатель. С «Невидимостью» на ходу - как было.
+ * Точка пути у прохода (func_80076a08, хук 0x80077068 в dc_hooks_ops.json): существо не на линии куска прохода, где идёт его
+ * центр, - игра сдвигает точку пути от точки прохода на ширину тела (func_80077180: направление пути отражено, а не повёрнуто -
+ * на косом подходе сдвиг идёт вдоль пути) и по рамке своей зоны выбирает сторону; у узкого прохода сетки (ST304: коридор, где
+ * центр раптора идёт в полосе 188 мм) точка уходила за спину раптору, он разворачивался прыжком (sub 7, анимация 13 с ходом
+ * корня) назад в угол над входом и стоял там до конца прогона. В сетке сдвига нет (dc_zn_mid): точка пути - середина прохода, а
+ * на его линии - прямо через проход, как в игре. Откат - DC_CHEAT_FOLLOW_MID=0.
+ * Комнаты с зонами - как в игре. Откат - DC_CHEAT_FOLLOW_PATH=0 */
+#define ZN_BLK      0x023F8000u                 /* память для модов, 0x823F8000 (после описателя погони FW_DESC): ZN_SLOTS сеток */
+#define ZN_SLOTS    4                           /* сеток разом */
+#define ZN_SLOT     0x1F00u                     /* байт на сетку (16 зон с проходами и таблицами - до 5,4 КБ) */
+#define ZN_HEAD     0x023FFF00u                 /* подписи построенных сеток (ZnHead), выше всех сеток */
+#define ZN_MAGIC    0x345A4344u                 /* 'DCZ4' (сетки 'DCZ3' в сохранениях - с проходами уже тела, строятся заново) */
+#define ZN_MAXZ     16                          /* зон в области: маска соседей игры - u16 */
+#define ZN_MAXB     96                          /* блокеров в комнате */
+#define ZN_MAXL     (2 * ZN_MAXB)               /* линий сетки по оси */
+#define ZN_MAXS     256                         /* полос до слияния */
+#define ZN_RAD      250                         /* мм: блокеры шире на столько, края зон у стен потом - тоже */
+#define ZN_MINP     300                         /* мм: проход между зонами не уже */
+#define ZN_MINU     100                         /* мм: кусок прохода, где идёт центр существа, не короче - иначе проход ему не годится */
+#define ZN_FAT      1500                        /* мм: зона уже этого при нарезке хуже (тело раптора - 1240 мм) */
+typedef struct { uint32_t room, col, sig; int32_t n; } ZnSlot;         /* n: зон, -1 - не вышла (одна зона вокруг), 0 - пусто */
+typedef struct { uint32_t magic, next; ZnSlot s[ZN_SLOTS]; } ZnHead;
+typedef struct { int x0, z0, x1, z1; } ZnBox;
+static int s_zn_on = 0;
+static uint32_t s_zn_old = 0;
+static uint8_t s_zn_cell[ZN_MAXL][ZN_MAXL];     /* 0 - занята, 1 - свободна, 2 - та часть комнаты, где Регина */
+static const uint8_t *zn_at(const uint8_t *r, uint32_t p, uint32_t len) {   /* указатель игры: RAM или память для модов */
+    const uint32_t top = p >> 24;
+    if (top == 0x80u) { const uint32_t o = ram_at(p, len); return o ? r + o : NULL; }
+    if (top == 0x81u || top == 0x82u) return memory_mod_ptr(p & 0x1FFFFFFFu, len);
+    return NULL;
+}
+static int zn_has(const uint8_t *r, uint32_t zt, unsigned area) {     /* у области есть зоны (игра найдёт путь сама) */
+    const uint8_t *e = zt ? zn_at(r, zt + 8u * area, 8u) : NULL;
+    return e && e[0] != 0;
+}
+static void zn_put16(uint8_t *p, int v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static int zn_abs(int v) { return v < 0 ? -v : v; }
+static uint32_t zn_fnv(uint32_t s, int v) {
+    uint32_t u = (uint32_t)v;
+    for (int k = 0; k < 4; k++, u >>= 8) s = (s ^ (u & 0xFFu)) * 16777619u;
+    return s;
+}
+/* блокеры этажа area -> рамки (мм); число, -1 - раздела нет или форма не 0-6; sig - подпись рамок, col - раздел */
+static int zn_boxes(const uint8_t *r, unsigned area, ZnBox *o, uint32_t *sig, uint32_t *col) {
+    const uint32_t c = u32p(r + CH_G + 0x154u);
+    const uint8_t *h = c ? zn_at(r, c, 12u) : NULL;
+    if (!h) return -1;
+    const unsigned nb = h[1];
+    if (nb > ZN_MAXB) return -1;
+    const uint8_t *b = nb ? zn_at(r, c + u32p(h + 8) + 0x110u, 16u * nb) : NULL;
+    if (nb && !b) return -1;
+    uint32_t s = 2166136261u;
+    int n = 0;
+    for (unsigned i = 0; i < nb; i++, b += 16) {
+        if (u16p(b + 12) & 0x8000) continue;                            /* выключен */
+        if (b[3] && !(b[2] <= area && area < b[3])) continue;           /* не этот этаж */
+        const int x = s16p(b + 4), z = s16p(b + 6), w = u16p(b + 8), d = u16p(b + 10);
+        ZnBox q;
+        switch (b[0]) {
+        case 0: q.x0 = x;     q.z0 = z;     q.x1 = x + w; q.z1 = z + d; break;     /* прямоугольник */
+        case 1: q.x0 = x - w; q.z0 = z - w; q.x1 = x + w; q.z1 = z + w; break;     /* круг */
+        case 2: q.x0 = x;     q.z0 = z - d; q.x1 = x + w; q.z1 = z;     break;     /* треугольники - их рамки */
+        case 3: q.x0 = x - w; q.z0 = z;     q.x1 = x;     q.z1 = z + d; break;
+        case 4: q.x0 = x;     q.z0 = z;     q.x1 = x + w; q.z1 = z + d; break;
+        case 5: q.x0 = x - w; q.z0 = z - d; q.x1 = x;     q.z1 = z;     break;
+        case 6: q.x0 = x - w; q.z0 = z - d; q.x1 = x + w; q.z1 = z + d; break;     /* ромб */
+        default: return -1;
+        }
+        o[n++] = q;
+        s = zn_fnv(zn_fnv(zn_fnv(zn_fnv(s, q.x0), q.z0), q.x1), q.z1);
+    }
+    *sig = s; *col = c;
+    return n;
+}
+static int zn_cmp(const void *a, const void *b) { const int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
+/* края -> линии сетки: края ближе snap к первому в группе - одна линия (середина группы); v сортируется, g - линия каждого */
+static int zn_cluster(int *v, int n, int snap, int *g, int *line) {
+    qsort(v, (size_t)n, sizeof *v, zn_cmp);
+    int nl = 0;
+    for (int i = 0; i < n; ) {
+        int j = i;
+        while (j + 1 < n && v[j + 1] - v[i] <= snap) j++;
+        line[nl] = (v[i] + v[j]) / 2;
+        for (int k = i; k <= j; k++) g[k] = nl;
+        nl++;
+        i = j + 1;
+    }
+    return nl;
+}
+static int zn_line_of(const int *v, const int *g, int n, int x) {     /* линия края x (x есть среди v) */
+    int lo = 0, hi = n - 1;
+    while (lo < hi) { const int m = (lo + hi) / 2; if (v[m] < x) lo = m + 1; else hi = m; }
+    return g[lo];
+}
+static int zn_cl(int t, int u, int v) { return t ? s_zn_cell[u][v] : s_zn_cell[v][u]; }   /* t 1 - столбец u, клетка v */
+static int zn_root(int *uf, int i) { while (uf[i] != i) { uf[i] = uf[uf[i]]; i = uf[i]; } return i; }   /* части, связанные проходами */
+static void zn_join(int *uf, int a, int b) { uf[zn_root(uf, a)] = zn_root(uf, b); }
+/* сетка зон из рамок bx по адресу base (память для модов); число зон, 0 - не вышла; px, pz - точка той части комнаты (Регина);
+   wid - ширина существа (+0x146); info - для журнала */
+static int zn_build(const ZnBox *bx, int nb, int px, int pz, uint32_t base, int info[6], int wid) {
+    static int vx[2 * ZN_MAXB], vz[2 * ZN_MAXB], gx[2 * ZN_MAXB], gz[2 * ZN_MAXB], lx[ZN_MAXL], lz[ZN_MAXL];
+    static int q[ZN_MAXL * ZN_MAXL], sr[3][ZN_MAXS][4];
+    static uint8_t zok[ZN_MAXL];
+    static const int snaps[4] = { 250, 400, 600, 900 };
+    const int n2 = 2 * nb;
+    if (nb < 1) return 0;
+    for (int sn = 0; sn < 4; sn++) {
+        const int snap = snaps[sn];
+        for (int i = 0; i < nb; i++) {
+            vx[2 * i] = bx[i].x0 - ZN_RAD; vx[2 * i + 1] = bx[i].x1 + ZN_RAD;
+            vz[2 * i] = bx[i].z0 - ZN_RAD; vz[2 * i + 1] = bx[i].z1 + ZN_RAD;
+        }
+        const int nlx = zn_cluster(vx, n2, snap, gx, lx), nlz = zn_cluster(vz, n2, snap, gz, lz);
+        if (nlx < 2 || nlz < 2) return 0;
+        const int NX = nlx - 1, NZ = nlz - 1;
+        for (int i = 0; i < NX; i++) memset(s_zn_cell[i], 1, (size_t)NZ);
+        for (int k = 0; k < nb; k++) {
+            const int i0 = zn_line_of(vx, gx, n2, bx[k].x0 - ZN_RAD), i1 = zn_line_of(vx, gx, n2, bx[k].x1 + ZN_RAD);
+            const int j0 = zn_line_of(vz, gz, n2, bx[k].z0 - ZN_RAD), j1 = zn_line_of(vz, gz, n2, bx[k].z1 + ZN_RAD);
+            for (int i = i0; i < i1; i++) for (int j = j0; j < j1; j++) s_zn_cell[i][j] = 0;
+        }
+        int ci = -1, cj = -1, best = 0x7FFFFFFF;                        /* клетка Регины или ближайшая свободная */
+        for (int i = 0; i < NX; i++) for (int j = 0; j < NZ; j++) {
+            if (!s_zn_cell[i][j]) continue;
+            const int in = lx[i] <= px && px < lx[i + 1] && lz[j] <= pz && pz < lz[j + 1];
+            const int dd = in ? -1 : zn_abs((lx[i] + lx[i + 1]) / 2 - px) + zn_abs((lz[j] + lz[j + 1]) / 2 - pz);
+            if (dd < best) { best = dd; ci = i; cj = j; }
+        }
+        if (ci < 0) return 0;
+        int qh = 0, qt = 0;
+        s_zn_cell[ci][cj] = 2; q[qt++] = ci * ZN_MAXL + cj;
+        while (qh < qt) {
+            const int c = q[qh++], i = c / ZN_MAXL, j = c % ZN_MAXL;
+            const int ni[4] = { i + 1, i - 1, i, i }, nj[4] = { j, j, j + 1, j - 1 };
+            for (int k = 0; k < 4; k++)
+                if (ni[k] >= 0 && ni[k] < NX && nj[k] >= 0 && nj[k] < NZ && s_zn_cell[ni[k]][nj[k]] == 1) {
+                    s_zn_cell[ni[k]][nj[k]] = 2; q[qt++] = ni[k] * ZN_MAXL + nj[k];
+                }
+        }
+        int ns[3];
+        for (int t = 0; t < 2; t++) {                                   /* 0 - полосы по строкам z, 1 - по столбцам x */
+            int (*s)[4] = sr[t], n = 0, over = 0;
+            const int A = t ? NX : NZ, B = t ? NZ : NX;
+            for (int u = 0; u < A && !over; u++)
+                for (int v = 0; v < B; ) {
+                    if (zn_cl(t, u, v) != 2) { v++; continue; }
+                    int w = v;
+                    while (w < B && zn_cl(t, u, w) == 2) w++;
+                    if (n >= ZN_MAXS) { over = 1; break; }
+                    if (t) { s[n][0] = u; s[n][1] = v; s[n][2] = u + 1; s[n][3] = w; }
+                    else   { s[n][0] = v; s[n][1] = u; s[n][2] = w; s[n][3] = u + 1; }
+                    n++; v = w;
+                }
+            if (over) { ns[t] = ZN_MAXS + 1; continue; }
+            for (int ch = 1; ch; ) {                                    /* слияние: одинаковые края встык */
+                ch = 0;
+                for (int a2 = 0; a2 < n; a2++) {
+                    if (s[a2][0] < 0) continue;
+                    for (int b2 = 0; b2 < n; b2++) {
+                        if (b2 == a2 || s[b2][0] < 0) continue;
+                        int *P = s[a2], *Q = s[b2];
+                        if (P[0] == Q[0] && P[2] == Q[2] && P[3] == Q[1]) P[3] = Q[3];
+                        else if (P[1] == Q[1] && P[3] == Q[3] && P[2] == Q[0]) P[2] = Q[2];
+                        else continue;
+                        Q[0] = -1; ch = 1;
+                    }
+                }
+            }
+            int m = 0;
+            for (int a2 = 0; a2 < n; a2++) if (s[a2][0] >= 0) memcpy(s[m++], s[a2], sizeof s[0]);
+            ns[t] = m;
+        }
+        {                                                               /* 2 - самый большой (толстый) прямоугольник первым */
+            int (*s)[4] = sr[2], n = 0;
+            for (;;) {
+                long long ba = 0;
+                int b0 = -1, b1 = 0, b2 = 0, b3 = 0;
+                for (int j0 = 0; j0 < NZ; j0++) {
+                    for (int i = 0; i < NX; i++) zok[i] = (uint8_t)(s_zn_cell[i][j0] == 2);
+                    for (int j1 = j0; j1 < NZ; j1++) {
+                        if (j1 > j0) for (int i = 0; i < NX; i++) zok[i] = (uint8_t)(zok[i] && s_zn_cell[i][j1] == 2);
+                        const long long hz = lz[j1 + 1] - lz[j0];
+                        for (int i = 0; i < NX; ) {
+                            if (!zok[i]) { i++; continue; }
+                            int k = i;
+                            while (k < NX && zok[k]) k++;
+                            const long long w = lx[k] - lx[i], th = w < hz ? w : hz;
+                            const long long ar = w * hz * (th < ZN_FAT ? th : ZN_FAT);
+                            if (ar > ba) { ba = ar; b0 = i; b1 = j0; b2 = k; b3 = j1 + 1; }
+                            i = k;
+                        }
+                    }
+                }
+                if (b0 < 0) break;
+                if (n >= ZN_MAXZ) { n = ZN_MAXZ + 1; break; }
+                for (int i = b0; i < b2; i++) for (int j = b1; j < b3; j++) s_zn_cell[i][j] = 3;   /* взята */
+                s[n][0] = b0; s[n][1] = b1; s[n][2] = b2; s[n][3] = b3; n++;
+            }
+            ns[2] = n;
+        }
+        const int t = ns[2] <= ZN_MAXZ ? 2 : ns[0] <= ns[1] ? 0 : 1, n = ns[t];
+        if (n < 1 || n > ZN_MAXZ) continue;
+        int zr[ZN_MAXZ][4], pp[ZN_MAXZ * (ZN_MAXZ - 1) / 2][9], pidx[ZN_MAXZ][ZN_MAXZ], ord[ZN_MAXZ][ZN_MAXZ], nbk[ZN_MAXZ], np = 0;
+        int uf[ZN_MAXZ], nd = 0, nk = 0;                                /* nd - проходов уже тела, nk - из них оставленных */
+        for (int k = 0; k < n; k++) {
+            zr[k][0] = lx[sr[t][k][0]]; zr[k][1] = lz[sr[t][k][1]]; zr[k][2] = lx[sr[t][k][2]]; zr[k][3] = lz[sr[t][k][3]];
+            nbk[k] = 0; uf[k] = k;
+            for (int j = 0; j < n; j++) pidx[k][j] = ord[k][j] = -1;
+        }
+        for (int a2 = 0; a2 < n; a2++) for (int b2 = a2 + 1; b2 < n; b2++) {   /* проходы: общий край не уже ZN_MINP */
+            const int *A = zr[a2], *B = zr[b2];
+            int at = 0, lo = 0, hi = -1, dir = 0;                       /* линия края и его концы вдоль неё; dir 1 - x = at */
+            if (A[2] == B[0] || B[2] == A[0]) {
+                lo = A[1] > B[1] ? A[1] : B[1]; hi = A[3] < B[3] ? A[3] : B[3]; at = A[2] == B[0] ? A[2] : A[0]; dir = 1;
+            }
+            if (hi - lo < ZN_MINP && (A[3] == B[1] || B[3] == A[1])) {
+                lo = A[0] > B[0] ? A[0] : B[0]; hi = A[2] < B[2] ? A[2] : B[2]; at = A[3] == B[1] ? A[3] : A[1]; dir = 0;
+            }
+            if (hi - lo < ZN_MINP) continue;
+            int cs[ZN_MAXB][2], nc = 0, u0 = lo, u1 = lo, cur = lo;     /* самый длинный кусок края, где центр не задевает блокер */
+            for (int k = 0; k < nb; k++) {                              /* блокер шире на wid: поперёк края - на линии, вдоль - его кусок */
+                const int h0 = (dir ? bx[k].x0 : bx[k].z0) - wid, h1 = (dir ? bx[k].x1 : bx[k].z1) + wid;
+                const int g0 = (dir ? bx[k].z0 : bx[k].x0) - wid, g1 = (dir ? bx[k].z1 : bx[k].x1) + wid;
+                if (h0 < at && at < h1 && g1 > lo && g0 < hi) { cs[nc][0] = g0; cs[nc][1] = g1; nc++; }
+            }
+            qsort(cs, (size_t)nc, sizeof cs[0], zn_cmp);
+            for (int k = 0; k < nc && cur < hi; k++) {
+                if (cs[k][0] > cur) { const int e = cs[k][0] < hi ? cs[k][0] : hi; if (e - cur > u1 - u0) { u0 = cur; u1 = e; } }
+                if (cs[k][1] > cur) cur = cs[k][1];
+            }
+            if (hi - cur > u1 - u0) { u0 = cur; u1 = hi; }
+            pp[np][0] = a2; pp[np][1] = b2; pp[np][2] = dir ? at : (lo + hi) / 2; pp[np][3] = dir ? (lo + hi) / 2 : at;
+            pp[np][4] = (hi - lo) / 2; pp[np][5] = dir; pp[np][6] = u0; pp[np][7] = u1; pp[np][8] = 0;
+            np++;
+        }
+        for (int p = 0; p < np; p++)                                    /* центр проходит: проход годится */
+            if (pp[p][7] - pp[p][6] >= ZN_MINU) { pp[p][8] = 1; zn_join(uf, pp[p][0], pp[p][1]); }
+        for (;;) {                                                      /* узкий - только связать части, которые иначе врозь */
+            int bp = -1;
+            for (int p = 0; p < np; p++) {
+                if (pp[p][8] || zn_root(uf, pp[p][0]) == zn_root(uf, pp[p][1])) continue;
+                const int lp = pp[p][7] - pp[p][6], lb = bp < 0 ? -1 : pp[bp][7] - pp[bp][6];
+                if (bp < 0 || lp > lb || (lp == lb && pp[p][4] > pp[bp][4])) bp = p;
+            }
+            if (bp < 0) break;
+            pp[bp][8] = 2; zn_join(uf, pp[bp][0], pp[bp][1]);
+        }
+        int m2 = 0;
+        for (int p = 0; p < np; p++) {
+            if (pp[p][8] != 1) nd++;
+            if (!pp[p][8]) continue;
+            if (pp[p][8] == 2) nk++;
+            else {                                                      /* середина куска, где идёт центр; полудлина - он + wid */
+                const int m = (pp[p][6] + pp[p][7]) / 2;
+                if (pp[p][5]) pp[p][3] = m; else pp[p][2] = m;
+                pp[p][4] = (pp[p][7] - pp[p][6]) / 2 + wid;
+            }
+            if (m2 != p) memcpy(pp[m2], pp[p], sizeof pp[0]);
+            pidx[pp[m2][0]][pp[m2][1]] = pidx[pp[m2][1]][pp[m2][0]] = m2;
+            m2++;
+        }
+        np = m2;
+        uint32_t tot = 8u + 48u * (uint32_t)n + 8u * (uint32_t)np;
+        for (int k = 0; k < n; k++) {
+            for (int j = 0; j < n; j++) if (pidx[k][j] >= 0) ord[k][j] = nbk[k]++;
+            tot += (uint32_t)(nbk[k] * nbk[k]);
+        }
+        if (tot > ZN_SLOT) continue;
+        uint8_t *b = memory_mod_wptr(base, tot);
+        if (!b) return 0;
+        memset(b, 0, tot);
+        const int oz = 8, op = oz + 48 * n, od = op + 8 * np;
+        b[0] = (uint8_t)n; b[1] = (uint8_t)np;                          /* запись области: зон, точек, смещения от неё */
+        zn_put16(b + 2, oz); zn_put16(b + 4, op); zn_put16(b + 6, od);
+        int dpos = 0;
+        for (int k = 0; k < n; k++) {
+            uint8_t *z = b + oz + 48 * k;
+            const int *K = zr[k];
+            int tl = 0, tb = 0, tr = 0, tt = 0;                         /* края x0, z0, x1, z1 у зоны с меньшим номером */
+            for (int j = 0; j < k; j++) {
+                const int *J = zr[j];
+                const int oz2 = (J[3] < K[3] ? J[3] : K[3]) + ZN_RAD > (J[1] > K[1] ? J[1] : K[1]);   /* по z вместе или рядом */
+                const int ox2 = (J[2] < K[2] ? J[2] : K[2]) + ZN_RAD > (J[0] > K[0] ? J[0] : K[0]);   /* по x */
+                if (oz2 && J[2] == K[0]) tl = 1;
+                if (oz2 && J[0] == K[2]) tr = 1;
+                if (ox2 && J[3] == K[1]) tb = 1;
+                if (ox2 && J[1] == K[3]) tt = 1;
+            }
+            const int x0 = K[0] - (tl ? 0 : ZN_RAD), z0 = K[1] - (tb ? 0 : ZN_RAD);
+            const int x1 = K[2] + (tr ? 0 : ZN_RAD), z1 = K[3] + (tt ? 0 : ZN_RAD);
+            zn_put16(z + 0, x0); zn_put16(z + 2, z0); zn_put16(z + 4, x1 - x0); zn_put16(z + 6, z1 - z0);
+            memset(z + 8, 0xFF, 32);                                    /* точка прохода и порядковый номер - по номеру соседа */
+            unsigned mask = 0;
+            int lst[ZN_MAXZ], c = 0;
+            for (int j = 0; j < n; j++)
+                if (pidx[k][j] >= 0) { z[8 + j] = (uint8_t)pidx[k][j]; z[24 + j] = (uint8_t)ord[k][j]; mask |= 1u << j; lst[c++] = pidx[k][j]; }
+            zn_put16(z + 40, (int)mask); zn_put16(z + 42, dpos); zn_put16(z + 44, c);
+            uint8_t *dm = b + od + dpos;
+            for (int u = 0; u < c; u++) for (int v = 0; v < c; v++) {
+                const float dx = (float)(pp[lst[u]][2] - pp[lst[v]][2]), dz = (float)(pp[lst[u]][3] - pp[lst[v]][3]);
+                const int dd = (int)sqrtf(dx * dx + dz * dz) >> 8;
+                dm[u * c + v] = (uint8_t)(dd > 255 ? 255 : dd);
+            }
+            dpos += c * c;
+        }
+        for (int p = 0; p < np; p++) {                                  /* точки проходов: x, z, полудлина, направление */
+            uint8_t *e = b + op + 8 * p;
+            zn_put16(e + 0, pp[p][2]); zn_put16(e + 2, pp[p][3]); zn_put16(e + 4, pp[p][4]); zn_put16(e + 6, pp[p][5]);
+        }
+        info[0] = snap; info[1] = nlx; info[2] = nlz; info[3] = np; info[4] = nd - nk; info[5] = nk;
+        return n;
+    }
+    return 0;
+}
+/* одна зона 32 x 32 м вокруг существа a по адресу base (сетка комнаты не вышла): путь к Регине прямой */
+static int zn_one(const uint8_t *r, uint32_t a, uint32_t base) {
+    uint8_t *b = memory_mod_wptr(base, 8u + 48u);
+    if (!b) return 0;
+    const int cx = rd16(r, a + 0x20u), cz = rd16(r, a + 0x24u);
+    memset(b, 0, 8u + 48u);
+    b[0] = 1; b[2] = 8;
+    uint8_t *q = b + 8;
+    zn_put16(q + 0, cx - 16000); zn_put16(q + 2, cz - 16000); zn_put16(q + 4, 32000); zn_put16(q + 6, 32000);
+    memset(q + 8, 0xFF, 32);
+    return 1;
+}
+/* сетка комнаты для блокеров этажа area: адрес её записи области в памяти для модов, 0 - нет; не вышла - одна зона вокруг
+   существа a */
+static uint32_t zn_table(const uint8_t *r, unsigned area, uint32_t a) {
+    static ZnBox bx[ZN_MAXB];
+    uint32_t sig = 0, col = 0;
+    const int nb = zn_boxes(r, area, bx, &sig, &col);
+    const int wid = rd16(r, a + 0x146u) > ZN_RAD ? rd16(r, a + 0x146u) : ZN_RAD;   /* ширина существа: сетка своя на каждую */
+    const uint32_t rid = (uint32_t)sp_room_id(r);
+    sig = zn_fnv(sig, wid);
+    const ZnHead *h = (const ZnHead *)(const void *)memory_mod_ptr(ZN_HEAD, (uint32_t)sizeof(ZnHead));
+    if (h && h->magic == ZN_MAGIC)                                      /* уже есть: те же комната, раздел и рамки */
+        for (int i = 0; i < ZN_SLOTS; i++)
+            if (h->s[i].n && h->s[i].room == rid && h->s[i].col == col && h->s[i].sig == sig) {
+                const uint32_t base = ZN_BLK + ZN_SLOT * (uint32_t)i;
+                return h->s[i].n > 0 || zn_one(r, a, base) ? base : 0u;
+            }
+    ZnHead *w = (ZnHead *)(void *)memory_mod_wptr(ZN_HEAD, (uint32_t)sizeof(ZnHead));
+    if (!w) return 0;
+    if (w->magic != ZN_MAGIC) { memset(w, 0, sizeof *w); w->magic = ZN_MAGIC; }
+    int k = -1;
+    for (int i = 0; i < ZN_SLOTS && k < 0; i++) if (!w->s[i].n) k = i;  /* пустое место, иначе по кругу */
+    if (k < 0) { k = (int)(w->next % ZN_SLOTS); w->next = (uint32_t)(k + 1) % ZN_SLOTS; }
+    const uint32_t base = ZN_BLK + ZN_SLOT * (uint32_t)k;
+    int info[6] = { 0, 0, 0, 0, 0, 0 };
+    const int n = nb > 0 ? zn_build(bx, nb, rd16(r, CH_REGINA + 0x20u), rd16(r, CH_REGINA + 0x24u), base, info, wid) : 0;
+    w->s[k].room = rid; w->s[k].col = col; w->s[k].sig = sig; w->s[k].n = n > 0 ? n : -1;
+    if (n > 0) {
+        fprintf(stderr, "cheats: follow - room %02X has no AI path zones (floor index %u; the grid serves every index with the same"
+                " blockers and creature width): built %d zones and %d passages from its %d blockers (lines %d x %d, edges within %d"
+                " mm joined) for a creature %d mm wide (%d passages its centre can not cross past the blockers left out, %d such kept"
+                " as the only way into a part), place %d, a chasing creature goes round walls to Regina as in a room with zones"
+                " (DC_CHEAT_FOLLOW_PATH=0 - as in the game)%c", r[CH_ROOM], area, n, info[3], nb, info[1], info[2], info[0], wid,
+                info[4], info[5], k, 10);
+        const uint8_t *b = memory_mod_ptr(base, 8u + 48u * (uint32_t)n + 8u * (uint32_t)info[3]);
+        if (b) {
+            fprintf(stderr, "cheats: follow - zones of room %02X:", r[CH_ROOM]);
+            for (int j = 0; j < n; j++) {
+                const uint8_t *z = b + 8 + 48 * j;
+                const int x0 = s16p(z), z0 = s16p(z + 2);
+                fprintf(stderr, " %d:%d..%d/%d..%d", j, x0, x0 + u16p(z + 4), z0, z0 + u16p(z + 6));
+            }
+            fprintf(stderr, "%ccheats: follow - passages of room %02X (zones: x,z half):", 10, r[CH_ROOM]);
+            for (int j = 0; j < n; j++)
+                for (int i = j + 1; i < n; i++) {
+                    const unsigned p = b[8 + 48 * j + 8 + i];
+                    if (p == 0xFFu) continue;
+                    const uint8_t *e = b + 8 + 48 * n + 8 * p;
+                    fprintf(stderr, " %d-%d:%d,%d/%d", j, i, s16p(e), s16p(e + 2), u16p(e + 4));
+                }
+            fprintf(stderr, "%c", 10);
+        }
+        return base;
+    }
+    fprintf(stderr, "cheats: follow - room %02X has no AI path zones (floor index %u) and %s: a chasing creature sees one zone"
+            " around it on its turn, its path to Regina is direct (DC_CHEAT_FOLLOW_PATH=0 - as in the game)%c", r[CH_ROOM], area,
+            nb < 0 ? "its collision has a blocker shape not known" : nb == 0 ? "no blockers" :
+            "its blockers make more than 16 zones", 10);
+    return zn_one(r, a, base) ? base : 0u;
+}
+static void zn_pre(uint8_t *r, uint32_t a) {
+    if (r[CH_SCREEN] != 3u || scripted(r) || es_slot(r, a) < 0 || !cf_kind_ok(r, a) || !fw_mod_ok() || s_fw_guard) return;
+    const uint32_t zt = u32p(r + CH_G + 0x150u);
+    const unsigned area = r[a + 0x48u];
+    if (zn_has(r, zt, area)) return;
+    const uint32_t e = zn_table(r, area, a);
+    if (!e) return;
+    s_zn_old = zt;
+    put32(r + CH_G + 0x150u, (0x80000000u | e) - 8u * area);
+    s_zn_on = 1;
+}
+/* хук func_80076a08 (0x80077068): 1 - сдвиг точки пути у прохода обнулить (ход существа по сетке зон, см. выше) */
+int dc_zn_mid(void) {
+    static int v = -1;
+    static uint32_t s_room = 0xFFFFFFFFu;
+    if (!s_zn_on || !fw_env("DC_CHEAT_FOLLOW_MID", &v)) return 0;
+    const uint8_t *r = memory_get_ram_ptr();
+    if (r && (uint32_t)sp_room_id(r) != s_room) {                      /* раз на комнату - в журнал */
+        s_room = (uint32_t)sp_room_id(r);
+        fprintf(stderr, "cheats: follow - room %02X: a creature off the line of a passage of the zone grid aims at the passage"
+                " middle, not at a point the body width aside (DC_CHEAT_FOLLOW_MID=0 - as in the game)%c", r[CH_ROOM], 10);
+    }
+    return 1;
+}
 int dc_cheats_call_pre(CPUState *cpu, uint32_t addr) {
     uint8_t *r;
     (void)addr;
-    if (!s_un_want || s_un_on || !cpu || !(r = memory_get_ram_ptr())) return 0;
+    if (s_un_on || s_zn_on || !cpu || !(r = memory_get_ram_ptr())) return 0;
     const uint32_t a = cpu->gpr[4] & 0x1FFFFFu;
-    if (!es_ok(r) || es_slot(r, a) < 0) return 0;
-    int x, z, bb[4];
-    un_decoy(r, a, &x, &z, bb);
-    s_un_x = rd16(r, CH_REGINA + 0x20u);
-    s_un_z = rd16(r, CH_REGINA + 0x24u);
-    wr16(r, CH_REGINA + 0x20u, x);
-    wr16(r, CH_REGINA + 0x24u, z);
-    s_un_on = 1;
-    un_log(r, a, x, z, bb);
-    return 1;
+    if (s_un_want && es_ok(r) && es_slot(r, a) >= 0) {
+        int x, z, bb[4];
+        un_decoy(r, a, &x, &z, bb);
+        s_un_x = rd16(r, CH_REGINA + 0x20u);
+        s_un_z = rd16(r, CH_REGINA + 0x24u);
+        wr16(r, CH_REGINA + 0x20u, x);
+        wr16(r, CH_REGINA + 0x24u, z);
+        s_un_on = 1;
+        un_log(r, a, x, z, bb);
+    }
+    if (s_zn_want && !s_un_on) zn_pre(r, a);
+    return s_un_on || s_zn_on;
 }
 void dc_cheats_call_post(CPUState *cpu) {
     uint8_t *r;
     (void)cpu;
-    if (!s_un_on) return;
-    s_un_on = 0;
+    if (!s_un_on && !s_zn_on) return;
     if ((r = memory_get_ram_ptr())) {
-        wr16(r, CH_REGINA + 0x20u, s_un_x);
-        wr16(r, CH_REGINA + 0x24u, s_un_z);
+        if (s_zn_on) put32(r + CH_G + 0x150u, s_zn_old);
+        if (s_un_on) {
+            wr16(r, CH_REGINA + 0x20u, s_un_x);
+            wr16(r, CH_REGINA + 0x24u, s_un_z);
+        }
     }
+    s_un_on = 0; s_zn_on = 0;
+}
+
+/* ----- трупы на месте убийства (14.12.2026) -------------------------------------------------------------------------------
+ * Игрок: «...не диспаунить трупы... чтобы трупы оставались типа врагов, которых я убил. Всегда в игре. В комнате, в которую я
+ * вхожу. И, на месте, на котором я их убил». Игра помнит о враге только флаг смерти (банк 4): в комнату он больше не ставится,
+ * тела нет.
+ *  - Запись: враг (модель с 21 костью - раптор, 22 - теризинозавр, 18 - птеранодон, 7 - компсогнат; не существо сцены, не «не
+ *    цель») лёг - здоровье не больше 0, флаг смерти стоит (у копий «Больше врагов» - их 150 + слот), 20 тактов та же подпись
+ *    (место, поворот, стадия, кадр анимации). Пишется вся запись существа (608 байт) и его лужа крови (эффект типа 0 на его
+ *    месте, 0x7C байт), пока лежит - ещё раз через каждые 30 тактов (лужа растёт). Записи - в памяти для модов CP_BASE
+ *    (0x82800000): их несут быстрые сохранения (загрузка сейва - трупы, какие были в нём); титул (новая игра, сейв с карты) -
+ *    забываются.
+ *  - Вход в комнату: первый обычный такт (как у копий) - трупы этой комнаты (этап и комната), новые первыми, в свободные слоты
+ *    (не живые и не из скрипта комнаты, с 9 вниз). Модель и движения того же вида из этой комнаты (cf_find_model) или тело
+ *    погони (fw_bring); существо ставит команда 0x20 игры (cl_make_at, +0x198 = -40), поверх - сохранённая запись: указатели
+ *    анимации - в новые модель и движения, прочие указатели - свежие, нули и всё остальное - как лежал; флаг смерти 0 (тело, не
+ *    враг). Поза - узлы скелета записи (всё, кроме указателей; стадия 3/0/3 анимацию не ведёт), нет их - func_800607FC игры по
+ *    кадру записи (счётчик кадров 1). Лужа - свободный эффект, как его берёт
+ *    func_8005FFF8, со стадией 3 (игра заново ставит свои указатели) и размером, до которого выросла.
+ *  - Флаг смерти снят (продолжение после гибели) или часы игры назад - запись забыта.
+ *  - 14.12 вечер, игрок: «выясняй, что там за проблема в ST40B» - убитый компсогнат там не записывался. Причины общие: флага
+ *    смерти он не ставит (при следующем входе игра выпускает его снова - компсогнаты «доспавниваются»), а лёжа его анимация
+ *    идёт по кругу (+0x60 растёт каждый такт), и подпись не замирает. Теперь пишется и враг без флага смерти (copy 2 - «игра
+ *    выпустит его снова»: по флагу не забывается, только по часам, как копии), а место, поворот, стадия и движение 2 с те же
+ *    при идущем кадре - тоже «лёг». Откат - DC_CHEAT_CORPSES_RESPAWN=0.
+ *  - Слотов нет: копиям и вошедшим за Региной труп уступает слот - дальний от Регины (cl_free_slot).
+ *  - Блок мода комнаты на месте записей - здесь ни записи, ни раскладки. Оригинальный режим (dc_orig_pure) - трупы не ставятся.
+ *  - 14.12 вечер, игрок: «Трупы в выпуске. Выключить, сделать пунктом в читс». Пункт Bodies Stay вкладки CHEATS (раздел
+ *    Dinosaurs), ключ cheat.corpses, по умолчанию выкл.; как прочие читы - только при включённом выключателе читов
+ *    (прежде трупы шли и без него). Выключен на ходу - новые трупы не пишутся и при входе не ставятся, лежащие в комнате
+ *    остаются до выхода; записи в памяти не стираются (включил снова - трупы прежних убийств вернулись).
+ * Откат - DC_CHEAT_CORPSES=0 (ключа и строки меню нет). */
+extern void func_800607FC(CPUState *cpu);
+extern int dc_orig_pure(void);
+#define CP_BASE     0x02800000u                 /* записи трупов: память для модов, 0x82800000 */
+#define CP_MAGIC    0x50434344u                 /* 'DCCP' */
+#define CP_N        128
+#define CP_FX       (CH_G + 0x5FCCu)            /* эффекты: 60 по 0x7C, верхний - CH_G + 0x7C60 */
+#define CP_NODES    24                          /* узлов скелета в записи (раптор - 21) */
+#define CP_NODE     0xACu                       /* узел: +0x28 поворот, +0x34 следующий, +0x38 родитель; у первого +0x44 сдвиг */
+typedef struct { uint8_t used, slot, df, copy, kind, var, ai, bones, fx, nn, pad[2]; uint16_t rid, pad2; uint32_t seq, clock, msig,
+                 model, motions; int16_t x, y, z; uint8_t rot[2]; uint8_t act[608]; uint8_t fxe[0x7C]; uint8_t node[CP_NODES][CP_NODE];
+               } CpRec;
+typedef struct { uint32_t magic, size, n, seq; CpRec rec[CP_N]; } CpStore;
+static int s_cp_pend = 1, s_cp_loads = -1, s_cp_rid = -1;   /* новый визит: вход в комнату (func_80047BDC), загрузка сейва, другая комната */
+static int s_cp_place = 0;                      /* трупы этой комнаты ещё не разложены */
+static int s_cp_guard = -1;                     /* блок мода комнаты на месте записей; -1 - файл комнаты ещё не смотрели */
+static int s_cp_nlog = 0;
+static int8_t s_cp_map[10];                     /* слот -> запись трупа, который лёг в этот визит; -1 - нет */
+static uint32_t s_cp_sig[10];                   /* подпись лежащего: место, поворот, стадия, кадр анимации */
+static uint16_t s_cp_still[10];                 /* тактов подряд с той же подписью */
+static uint32_t s_cp_sig2[10];                  /* 14.12 вечер: та же подпись без кадра анимации (+0x60) */
+static uint16_t s_cp_still2[10];                /* ... тактов подряд; лёг, а анимация лёжа идёт по кругу (компсогнат) - через 2 с */
+
+static CpStore *cp_store(int make) {
+    CpStore *S = (CpStore *)(uintptr_t)memory_mod_ptr(CP_BASE, (uint32_t)sizeof(CpStore));
+    if (S && S->magic == CP_MAGIC && S->size == (uint32_t)sizeof(CpStore)) return S;
+    if (!make) return NULL;
+    S = (CpStore *)memory_mod_wptr(CP_BASE, (uint32_t)sizeof(CpStore));
+    if (!S) return NULL;
+    memset(S, 0, sizeof *S);
+    S->magic = CP_MAGIC; S->size = (uint32_t)sizeof *S;
+    fprintf(stderr, "cheats: corpses - a new note of the bodies (memory for mods %08X, %d records)%c", 0x80000000u | CP_BASE, CP_N, 10);
+    return S;
+}
+/* титул (фаза 0, как fw_title): новая игра или сейв с карты - записи трупов забываются */
+static void cp_title(CPUState *cpu, const uint8_t *r) {
+    const uint32_t t = ram_at(cpu->gpr[4], 8u);
+    if (!t || r[t + 3u] != 0) return;
+    CpStore *S = cp_store(0);
+    if (!S) return;
+    const unsigned n = S->n;
+    memset(S, 0, sizeof *S);                    /* и страницы: быстрые сохранения несут только ненулевые */
+    fprintf(stderr, "cheats: corpses - title screen: the note of the bodies is cleared (%u)%c", n, 10);
+}
+static int cp_ptr(uint32_t w) {                 /* похоже на указатель игры: RAM, память для модов, scratchpad */
+    const uint32_t top = w >> 24;
+    return (top == 0x80u && (w & 0xFFFFFFu) >= 0x10000u && (w & 0xFFFFFFu) < 0x200000u) || top == 0x81u || top == 0x82u ||
+           (w >> 16) == 0x1F80u;
+}
+/* блок мода комнаты (виды 0 и 7, как у fw_room_scan) на месте записей: раз за визит, когда нужно */
+static int cp_guard(const uint8_t *r) {
+    if (s_cp_guard >= 0) return s_cp_guard;
+    char stem[16];
+    uint32_t n = 0, pos = 0x800u;
+    s_cp_guard = 0;
+    snprintf(stem, sizeof stem, "ST%03X", sp_room_id(r));
+    uint8_t *d = dc_mods_game_file(stem, ".DAT", &n);
+    if (!d) return 0;
+    for (uint32_t o = 0; o + 16u <= 0x800u && o + 16u <= n; o += 16u) {
+        const uint32_t t = u32p(d + o), sz = u32p(d + o + 4u), dest = u32p(d + o + 8u);
+        if (t > 20u || !sz || sz > n) break;
+        if ((t == 0u || t == 7u) && pos + sz <= n && (dest >> 24) >= 0x81u && (dest >> 24) <= 0x83u) {
+            const uint32_t len = t ? fw_lzss_len(d + pos, sz) : sz, ph = dest & 0x1FFFFFFFu;
+            if (ph < CP_BASE + (uint32_t)sizeof(CpStore) && ph + len > CP_BASE) s_cp_guard = 1;
+        }
+        pos = (pos + sz + 2047u) & ~2047u;
+    }
+    free(d);
+    if (s_cp_guard)
+        fprintf(stderr, "cheats: corpses - the mod of room %s puts a block over the note of the bodies, no bodies here%c", stem, 10);
+    return s_cp_guard;
+}
+/* лужа существа a: эффект типа 0 (func_80044EA4: рост и рисование) у его места, ближний; -1 - нет */
+static int cp_pool_of(const uint8_t *r, uint32_t a) {
+    const int x = rd16(r, a + 32), y = rd16(r, a + 34), z = rd16(r, a + 36);
+    int best = -1;
+    long long bd = 300ll * 300ll + 1;
+    for (uint32_t i = 0; i < 60u; i++) {
+        const uint32_t e = CP_FX + 0x7Cu * i;
+        if (!(u32p(r + e + 0x30u) & 1u) || r[e + 0x27] != 0 || (r[e + 0x3C] != 3 && r[e + 0x3C] != 4)) continue;
+        if (abs(rd16(r, e + 0x22) - y) > 200) continue;
+        const long long dx = rd16(r, e + 0x20) - x, dz = rd16(r, e + 0x24) - z, dd = dx * dx + dz * dz;
+        if (dd < bd) { bd = dd; best = (int)i; }
+    }
+    return best;
+}
+/* запись того же трупа: тот же вид на том же месте той же комнаты; -1 - нет. 14.12 (очередь сверх 10): поиск по флагу смерти
+ * убран - у стаи он общий (4 компсогната ST40B - флаг 47), и тела стаи писались в одну запись, оставался один труп */
+static int cp_find(const CpStore *S, const uint8_t *r, int rid, uint32_t a, int df, int copy) {
+    const int x = rd16(r, a + 32), z = rd16(r, a + 36), kind = r[a + 39];
+    (void)df; (void)copy;
+    for (int i = 0; i < CP_N; i++) {
+        const CpRec *R = &S->rec[i];
+        if (!R->used || R->rid != (uint16_t)rid) continue;
+        if (R->kind == kind && abs(R->x - x) <= 64 && abs(R->z - z) <= 64) return i;
+    }
+    return -1;
+}
+static int cp_new(CpStore *S) {                  /* свободная запись, иначе самая старая */
+    int old = 0;
+    for (int i = 0; i < CP_N; i++) {
+        if (!S->rec[i].used) return i;
+        if (S->rec[i].seq < S->rec[old].seq) old = i;
+    }
+    if (s_cp_nlog++ < 200)
+        fprintf(stderr, "cheats: corpses - the note is full, the oldest body (room %03X) is forgotten%c", S->rec[old].rid, 10);
+    S->rec[old].used = 0;
+    if (S->n) S->n--;
+    return old;
+}
+/* скелет существа a: узлы списка (+0x4C - первый, +0x50 - сколько, +0x34 - следующий) по CP_NODE байт; 0 - не вышло */
+static int cp_nodes_get(const uint8_t *r, uint32_t a, uint8_t (*out)[CP_NODE]) {
+    const uint32_t n = u32p(r + a + 0x50u);
+    uint32_t p = u32p(r + a + 0x4Cu);
+    if (!n || n > CP_NODES) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *q = zn_at(r, p, CP_NODE);      /* RAM или память для модов (узлы сверх пула игры, DC_NODE_EXTRA) */
+        if (!q) return 0;
+        memcpy(out[i], q, CP_NODE);
+        p = u32p(q + 0x34u);
+    }
+    return (int)n;
+}
+/* узел скелета под запись: RAM или память для модов (узлы сверх пула игры); NULL - не там */
+static uint8_t *cp_node_w(uint8_t *r, uint32_t p) {
+    const uint32_t top = p >> 24;
+    if (top == 0x80u) { const uint32_t o = ram_at(p, CP_NODE); return o ? r + o : NULL; }
+    if (top == 0x81u || top == 0x82u) return memory_mod_wptr(p & 0x1FFFFFFFu, CP_NODE);
+    return NULL;
+}
+/* скелет трупа R - в узлы слота cs: всё, кроме указателей (список слота остаётся свой); 0 - узлов не столько или узел не найден */
+static int cp_nodes_put(uint8_t *r, int cs, const CpRec *R) {
+    const uint32_t a = CH_ACT + 608u * (uint32_t)cs, n = u32p(r + a + 0x50u);
+    uint32_t p = u32p(r + a + 0x4Cu);
+    uint8_t *q[CP_NODES];
+    if (!R->nn || n != R->nn) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        q[i] = cp_node_w(r, p);
+        if (!q[i]) return 0;
+        p = u32p(q[i] + 0x34u);
+    }
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t o = 0; o < CP_NODE; o += 4u) {
+            const uint32_t w = u32p(R->node[i] + o), f = u32p(q[i] + o);
+            if (!cp_ptr(w) && !cp_ptr(f)) put32(q[i] + o, w);
+        }
+    return 1;
+}
+/* обычный такт: легшие враги этой комнаты - в записи */
+static void cp_record(uint8_t *r) {
+    const int rid = sp_room_id(r);
+    for (uint32_t s = 0; s < 10u; s++) {
+        const uint32_t a = CH_ACT + 608u * s;
+        const int df = r[a + 355];
+        const int copy = (df >= CL_FLAG0 && df < CL_FLAG0 + 10) ? 1 : (!df || !flag_get(r, 4, df)) ? 2 : 0;   /* 2 - флага нет: вернётся */
+        int nb = 0;
+        if (!(r[a + 48] & 1) || (int8_t)r[a + 0x198] == CP_RO || rd16(r, a + 280) > 0 || (r[a + 398] & 0x80) ||
+            (r[a + 373] & 0x80) || (copy == 2 && !cp_respawn_on()) ||
+            !((nb = dc_actor_model_bones(r, a)) == 21 || nb == 22 || nb == 18 || nb == 7)) {
+            s_cp_map[s] = -1; s_cp_sig[s] = 0; s_cp_still[s] = 0; s_cp_sig2[s] = 0; s_cp_still2[s] = 0;
+            continue;
+        }
+        uint32_t h = fnv(2166136261u, r + a + 0x20, 6);
+        h = fnv(h, r + a + 0x2A, 2);
+        h = fnv(h, r + a + 0x3C, 3);
+        h = fnv(h, r + a + 0x54, 4);
+        const uint32_t h2 = h;                                     /* без кадра: лёг, а анимация лёжа идёт по кругу */
+        h = fnv(h, r + a + 0x60, 4);
+        if (h2 != s_cp_sig2[s]) { s_cp_sig2[s] = h2; s_cp_still2[s] = 0; }
+        else if (s_cp_still2[s] < 1000) s_cp_still2[s]++;
+        if (h != s_cp_sig[s]) { s_cp_sig[s] = h; s_cp_still[s] = 0; }
+        else if (s_cp_still[s] < 1000) s_cp_still[s]++;
+        int k = s_cp_still[s];
+        if (cp_respawn_on() && (int)s_cp_still2[s] - 40 > k) k = (int)s_cp_still2[s] - 40;   /* кадр идёт, прочее стоит 2 с */
+        if (k < 20 || k > 620 || (k - 20) % 30) continue;
+        const uint32_t msig = cf_motion_sig(r, u32p(r + a + 152));
+        if (!msig || cp_guard(r)) continue;
+        CpStore *S = cp_store(1);
+        if (!S) return;
+        int i = s_cp_map[s];
+        if (i < 0 || i >= CP_N || !S->rec[i].used || S->rec[i].rid != (uint16_t)rid) i = cp_find(S, r, rid, a, df, copy);
+        if (i < 0) i = cp_new(S);
+        CpRec *R = &S->rec[i];
+        const int isnew = !R->used;
+        if (isnew) { R->seq = ++S->seq; S->n++; R->fx = 0; }
+        R->used = 1; R->slot = (uint8_t)s; R->df = (uint8_t)df; R->copy = (uint8_t)copy; R->kind = r[a + 39]; R->var = r[a + 47];
+        R->ai = r[a + 398]; R->bones = (uint8_t)nb; R->rid = (uint16_t)rid; R->clock = u32p(r + CH_CLOCK); R->msig = msig;
+        R->model = u32p(r + a + 156); R->motions = u32p(r + a + 152);
+        R->x = (int16_t)rd16(r, a + 32); R->y = (int16_t)rd16(r, a + 34); R->z = (int16_t)rd16(r, a + 36);
+        memcpy(R->rot, r + a + 42, 2);
+        memcpy(R->act, r + a, 608);
+        R->nn = (uint8_t)cp_nodes_get(r, a, R->node);              /* скелет: поза, как лёг (хвост, лапы) */
+        const int fe = cp_pool_of(r, a);
+        if (fe >= 0) { memcpy(R->fxe, r + CP_FX + 0x7Cu * (uint32_t)fe, 0x7Cu); R->fx = 1; }   /* нет сейчас - прежняя остаётся */
+        s_cp_map[s] = (int8_t)i;
+        if (isnew && s_cp_nlog++ < 200)
+            fprintf(stderr, "cheats: corpses - kind %02X (%d bones) lies in room %03X at %d,%d,%d (slot %d, death flag %d%s), blood pool "
+                    "%s - noted (%u in all)%c", R->kind, nb, rid, R->x, R->y, R->z, (int)s, df, copy == 1 ? ", a copy" : copy == 2 ? ", not set - the game brings it back" : "",
+                    R->fx ? "taken" : "none", (unsigned)S->n, 10);
+    }
+}
+static int cp_here(const uint8_t *r, const CpRec *R) {  /* тело уже лежит здесь (сейв с ним) */
+    for (uint32_t s = 0; s < 10u; s++) {
+        const uint32_t a = CH_ACT + 608u * s;
+        if ((r[a + 48] & 1) && r[a + 39] == R->kind && rd16(r, a + 280) <= 0 && abs(rd16(r, a + 32) - R->x) <= 64 &&
+            abs(rd16(r, a + 36) - R->z) <= 64) return 1;
+    }
+    return 0;
+}
+/* поверх свежего существа слота cs - запись трупа R: указатель в свою прежнюю запись - в новую; указатели анимации (+0x4C..+0x97)
+ * в движения и модель - в новые t; прочие указатели (узлы скелета слота и т. п.) - свежие; нули и остальное - как лежал */
+static void cp_overlay(uint8_t *r, int cs, const CpRec *R, const ClTpl *t, int *nrel, int *nnew) {
+    const uint32_t c = CH_ACT + 608u * (uint32_t)cs, oc = 0x80000000u | (CH_ACT + 608u * (uint32_t)R->slot);
+    for (uint32_t o = 0; o < 608u; o += 4u) {
+        const uint32_t w = u32p(R->act + o), f = u32p(r + c + o);
+        uint32_t v = w;
+        if (w >= oc && w < oc + 608u) v = 0x80000000u | (c + (w - oc));
+        else if (w && o >= 0x4Cu && o < 0x98u && cp_ptr(w)) {
+            const uint32_t dm = w - R->motions, dd = w - R->model;
+            const int im = w >= R->motions && dm < 0x40000u, id = w >= R->model && dd < 0x40000u;
+            if (im && (!id || dm <= dd)) { v = t->motions + dm; (*nrel)++; }
+            else if (id) { v = t->model + dd; (*nrel)++; }
+            else { v = f; (*nnew)++; }
+        } else if (w && cp_ptr(w) && cp_ptr(f)) { v = f; if (v != w) (*nnew)++; }
+        put32(r + c + o, v);
+    }
+    r[c + 355] = 0;                                              /* тело, не враг: флаг смерти не его */
+    r[c + 0x198] = (uint8_t)CP_RO;
+}
+/* поза по кадру записи: func_800607FC игры (a0 = анимация существа, +0x4C), стек - как у cl_make_at */
+static void cp_pose(CPUState *cpu, int cs) {
+    const uint32_t sp = cpu->gpr[29] & 0x1FFFFFFFu;
+    if (sp < 0x10000u || sp >= 0x200000u) return;
+    const uint32_t S = 0x80000000u | ((sp - 0x400u) & ~7u);
+    uint32_t keep[32], gd[32], gc[32];
+    memcpy(keep, cpu->gpr, sizeof keep); memcpy(gd, cpu->gte_data, sizeof gd); memcpy(gc, cpu->gte_ctrl, sizeof gc);
+    const uint32_t hi = cpu->hi, lo = cpu->lo, pc = cpu->pc, seed = dc_rng_seed_get();
+    s_cl_busy = 1;
+    cpu->gpr[4] = 0x80000000u | (CH_ACT + 608u * (uint32_t)cs + 0x4Cu);
+    cpu->gpr[29] = S - 0x40u;
+    cpu->gpr[31] = 0x8008786Cu;
+    func_800607FC(cpu);
+    s_cl_busy = 0;
+    dc_rng_seed_set(seed);
+    memcpy(cpu->gpr, keep, sizeof keep); memcpy(cpu->gte_data, gd, sizeof gd); memcpy(cpu->gte_ctrl, gc, sizeof gc);
+    cpu->hi = hi; cpu->lo = lo; cpu->pc = pc;
+}
+/* лужа: свободный эффект, как его берёт func_8005FFF8 (сверху вниз, без нижних r[G+0x9234]); стадия 3 - игра заново ставит свои
+ * указатели (func_80045034), размер и рост - до какого выросла; счётчик +0x6C - уже за -1 (событие -1 было на первом такте) */
+static int cp_pool_put(uint8_t *r, const CpRec *R) {
+    const int cnt = 60 - (int)r[CH_G + 0x9234u];
+    for (int i = 0; i < cnt; i++) {
+        const uint32_t e = CH_G + 0x7C60u - 0x7Cu * (uint32_t)i;
+        if (u32p(r + e + 0x30u) & 1u) continue;
+        memset(r + e, 0, 0x7Cu);
+        put32(r + e + 0x30u, 1u);
+        r[e + 0x50] = r[e + 0x51] = r[e + 0x52] = 0x80; r[e + 0x53] = 0x2C;
+        r[e + 0x27] = 0; r[e + 0x2F] = R->fxe[0x2F]; r[e + 0x3C] = 3;
+        memcpy(r + e + 0x20, R->fxe + 0x20, 6);
+        memcpy(r + e + 0x60, R->fxe + 0x60, 4);
+        memcpy(r + e + 0x68, R->fxe + 0x68, 8);
+        return 1;
+    }
+    return 0;
+}
+/* первый обычный такт визита: трупы этой комнаты - на свои места */
+static void cp_lay(CPUState *cpu, uint8_t *r) {
+    CpStore *S = cp_store(0);
+    if (!S) return;
+    const uint32_t now = u32p(r + CH_CLOCK);
+    const int rid = sp_room_id(r);
+    int cand[CP_N], nc = 0, nforg = 0;
+    for (int i = 0; i < CP_N; i++) {
+        CpRec *R = &S->rec[i];
+        if (!R->used) continue;
+        if (R->clock > now || (R->rid == (uint16_t)rid && !R->copy && !flag_get(r, 4, R->df))) {   /* часы назад; враг снова жив */
+            R->used = 0;
+            if (S->n) S->n--;
+            nforg++;
+            continue;
+        }
+        if (R->rid == (uint16_t)rid) cand[nc++] = i;
+    }
+    if (nforg && s_cp_nlog++ < 200)
+        fprintf(stderr, "cheats: corpses - %d body(ies) forgotten: the game clock went back or the enemy is alive again%c", nforg, 10);
+    if (!nc) return;
+    if (dc_orig_pure()) {
+        if (s_cp_nlog++ < 200) fprintf(stderr, "cheats: corpses - room %03X: original mode, %d body(ies) not laid out%c", rid, nc, 10);
+        return;
+    }
+    if (cp_guard(r)) return;
+    for (int i = 1; i < nc; i++)                                 /* новые первыми */
+        for (int j = i; j > 0 && S->rec[cand[j]].seq > S->rec[cand[j - 1]].seq; j--) { const int x = cand[j]; cand[j] = cand[j - 1]; cand[j - 1] = x; }
+    const unsigned m = cl_script_slots(r);
+    int laid = 0, here = 0, noslot = 0, nomodel = 0;
+    for (int q = 0; q < nc; q++) {
+        CpRec *R = &S->rec[cand[q]];
+        if (cp_here(r, R)) { here++; continue; }
+        int cs = -1;
+        for (int s = 9; s >= 0 && cs < 0; s--)
+            if (!(r[CH_ACT + 608u * (uint32_t)s + 48] & 1) && !((m >> s) & 1u)) cs = s;
+        if (cs < 0) { noslot++; continue; }
+        ClLead L;
+        ClTpl t;
+        memset(&L, 0, sizeof L); memset(&t, 0, sizeof t);
+        L.kind = R->kind; L.bones = R->bones; L.msig = R->msig; L.ai = R->ai; L.var = R->var; L.mp = R->model; L.room = (uint16_t)rid;
+        if (!fw_kind_loaded(r, R->kind) || (!cf_find_model(r, &L, &t) && !fw_bring(r, &L, &t))) {
+            nomodel++;
+            if (s_cp_nlog++ < 200)
+                fprintf(stderr, "cheats: corpses - no model of kind %02X (%d bones) in room %03X, the body at %d,%d,%d is not laid out%c",
+                        R->kind, R->bones, rid, R->x, R->y, R->z, 10);
+            continue;
+        }
+        t.var = R->var; t.ai = R->ai;
+        if (!cl_make_at(cpu, r, &t, cs, R->x, R->y, R->z, R->rot, 0, 0, CP_RO)) { nomodel++; continue; }
+        int nrel = 0, nnew = 0;
+        cp_overlay(r, cs, R, &t, &nrel, &nnew);
+        const int sk = cp_nodes_put(r, cs, R);
+        if (!sk) {                                               /* скелета нет: поза кадра записи - счётчик кадров 1 (точно кадр) */
+            r[CH_ACT + 608u * (uint32_t)cs + 0x62u] = 1;
+            cp_pose(cpu, cs);
+        }
+        const int pool = R->fx && cp_pool_put(r, R);
+        laid++;
+        if (s_cp_nlog++ < 200)
+            fprintf(stderr, "cheats: corpses - laid out kind %02X at %d,%d,%d in slot %d (model %08X, %d animation pointer(s) moved, %d "
+                    "fresh pointer(s)), skeleton %s, blood pool %s%c", R->kind, R->x, R->y, R->z, cs, t.model, nrel, nnew,
+                    sk ? "as it lay" : "by the recorded frame", pool ? "back" : R->fx ? "NOT BACK (no free effect)" : "none", 10);
+    }
+    fprintf(stderr, "cheats: corpses - room %03X: %d body(ies) noted, %d laid out, %d already here, %d without a free slot, %d without "
+            "a model%c", rid, nc, laid, here, noslot, nomodel, 10);
+}
+/* слотов нет (cl_free_slot): труп уступает слот - дальний от Регины, не из скрипта комнаты; -1 - трупов нет */
+static int cp_evict(const uint8_t *r) {
+    const uint32_t g = CH_ACT + 10u * 608u;
+    const int gx = rd16(r, g + 32), gz = rd16(r, g + 36);
+    int best = -1;
+    long long bd = -1;
+    for (int s = 9; s >= 0; s--) {
+        const uint32_t a = CH_ACT + 608u * (uint32_t)s;
+        if (!(r[a + 48] & 1) || (int8_t)r[a + 0x198] != CP_RO || ((s_cl_mask >> s) & 1u)) continue;
+        const long long dx = rd16(r, a + 32) - gx, dz = rd16(r, a + 36) - gz, dd = dx * dx + dz * dz;
+        if (dd > bd) { bd = dd; best = s; }
+    }
+    if (best < 0) return -1;
+    ((uint8_t *)r)[CH_ACT + 608u * (uint32_t)best + 48] &= (uint8_t)~1u;
+    if (s_cp_nlog++ < 200)
+        fprintf(stderr, "cheats: corpses - the body in slot %d (%d mm from Regina) gives its slot to a living dinosaur%c", best,
+                (int)sqrt((double)bd), 10);
+    return best;
+}
+/* такт игры (func_8008786C): новый визит - трупы этой комнаты на первом обычном такте (как у копий), дальше - запись легших */
+static void cp_tick(CPUState *cpu, uint8_t *r) {
+    const int cur = sp_room_id(r);
+    if (s_cp_pend || s_cp_loads != g_savestate_loads || s_cp_rid != cur) {
+        s_cp_pend = 0; s_cp_loads = g_savestate_loads; s_cp_rid = cur;
+        s_cp_place = 1; s_cp_guard = -1;
+        memset(s_cp_map, -1, sizeof s_cp_map); memset(s_cp_sig, 0, sizeof s_cp_sig); memset(s_cp_still, 0, sizeof s_cp_still);
+        memset(s_cp_sig2, 0, sizeof s_cp_sig2); memset(s_cp_still2, 0, sizeof s_cp_still2);
+    }
+    if (r[CH_SCREEN] != 3) return;
+    if (s_cp_place) {
+        if (r[CH_MODE] != 1 || scripted(r) || rd16(r, CH_HP) <= 0 || flag_get(r, 1, 2) || flag_get(r, 1, 5)) return;
+        s_cp_place = 0;
+        cp_lay(cpu, r);
+        return;
+    }
+    if (s_cp_guard > 0) return;
+    cp_record(r);
+}
+
+/* ----- очередь существ сверх 10 (14.12.2026) ------------------------------------------------------------------------------
+ * Игрок (через студию), из двух вариантов «больше 10 существ»: «Очередь сверх 10» - существа сверх 10 ждут в очереди и выходят,
+ * когда освобождается место; одновременно не больше 10 (таблица существ игры - 10 слотов, 11-й - Регина).
+ * Договор для студии: та же команда 0x20 (24 байта), номер слота 10..255 - существо очереди. Своей проверки у игры нет: без
+ * очереди такой слот писал бы за таблицу (в Регину и дальше).
+ *  - Команда очереди: флаг смерти стоит - игра пропускает её сама. Иначе - запись в очередь визита (память для модов AQ_BASE,
+ *    до 64, по адресу команды: та же команда снова - не вторая запись; убитое без флага смерти - снова в очередь). Есть свободный
+ *    слот (не живой, скрипт комнаты его не упоминает, с 9 вниз) - существо ставит сама игра этой же командой в этот слот (номер
+ *    слота подменён до конца команды, sp_patch), как остальных при входе. Слота нет - команда пропускается (флаг SP_FLAG, как у
+ *    шанса появления), запись ждёт.
+ *  - Ждущие выходят по порядку команд, по одному за такт обычной игры: свободный слот; иначе тело - разложенный труп или убитое
+ *    3 с назад существо (с трупами на месте убийства - когда уже записано, но не дольше 10 с), дальнее от Регины; к слоту не
+ *    обращаются команды скрипта (SELECT / DESTROY / SHOW). Тело убирается, его узлы скелета - назад в пул (как func_800601C4).
+ *    Место - своё из команды; Регина ближе 1.5 м или существо ближе 0.8 м - рядом с ним (cl_place_at), места нет - через 10 тактов.
+ *    Ставит команда 0x20 игры (cl_make_at), флаг смерти - после неё: у стаи он общий, первый убитый не снимает остальную очередь.
+ *  - +0x198 = -(50 + запись): состав игры (func_80059854 пропускает отрицательные), погоня, копии и трупы существо очереди не
+ *    берут - за Региной в другие комнаты оно не идёт, шанс появления на него не действует.
+ *  - Новый визит (вход, другая комната) - очередь с нуля; загрузка сейва - очередь его (её несут быстрые сохранения); титул -
+ *    забывается.
+ *  - 14.12 вечер: первый ждущий не встаёт (Регина или существо у его места, рядом места нет) - выходит следующий по порядку, кто
+ *    встаёт; раньше ждали все, тело лежало, пока не освободится место первого (проверка студии S133: точки у самой стены). Игрок
+ *    на «если первый ждущий не может выйти, пускать следующего?» - «Да». Откат - DC_ACTOR_QUEUE_NEXT=0.
+ * Откат - DC_ACTOR_QUEUE=0: очереди нет, команду со слотом 10 и больше игра пропускает (сторож aq_guard, 14.12 вечер; игрок на
+ * «без очереди такие места просто пропускать?» - «Да, сделать»); с DC_ACTOR_QUEUE_GUARD=0 - пишет за таблицу, как в игре. */
+#define AQ_BASE     0x02A00000u                 /* очередь: память для модов, 0x82A00000 */
+#define AQ_MAGIC    0x51414344u                 /* 'DCAQ' */
+#define AQ_N        64
+#define AQ_RO0      50                          /* +0x198 существа очереди = -(50 + запись) */
+#define AQ_DEAD_T   90                          /* тело уступает слот через 3 с (такты по 1/30 с) */
+#define AQ_REC_T    300                         /* ... с трупами на месте убийства - когда записано, но не дольше 10 с */
+enum { AQ_WAIT = 0, AQ_OUT = 1, AQ_DONE = 2 };
+typedef struct { uint8_t cmd[24]; uint32_t addr; uint8_t st, slot, fresh, pad; } AqEnt;   /* fresh - поставила игра, метки ещё нет */
+typedef struct { uint32_t magic, size, rid, n; AqEnt e[AQ_N]; } AqStore;
+static int s_aq_pend = 1, s_aq_loads = -1, s_aq_rid = -1;   /* новый визит: вход в комнату (func_80047BDC), загрузка сейва, другая комната */
+static int s_aq_mask_ok = 0, s_aq_hold = 0, s_aq_nlog = 0;
+static unsigned s_aq_pm = 0, s_aq_rm = 0;      /* слоты, которые скрипт комнаты ставит (0x20 / 0x59 / 0x5B) и к которым обращается */
+static unsigned s_aq_gone = 0;                  /* слоты, где в этот визит лежало тело */
+static uint16_t s_aq_dead[10];                  /* тактов подряд тело в слоте */
+
+static AqStore *aq_store(int make) {
+    AqStore *S = (AqStore *)(uintptr_t)memory_mod_ptr(AQ_BASE, (uint32_t)sizeof(AqStore));
+    if (S && S->magic == AQ_MAGIC && S->size == (uint32_t)sizeof(AqStore)) return S;
+    if (!make) return NULL;
+    S = (AqStore *)memory_mod_wptr(AQ_BASE, (uint32_t)sizeof(AqStore));
+    if (!S) return NULL;
+    memset(S, 0, sizeof *S);
+    S->magic = AQ_MAGIC; S->size = (uint32_t)sizeof *S; S->rid = (uint32_t)s_aq_rid;
+    return S;
+}
+static void aq_visit(uint8_t *r) {
+    const int cur = sp_room_id(r), load = s_aq_loads != g_savestate_loads;
+    if (!load && !s_aq_pend && s_aq_rid == cur) return;
+    AqStore *S = aq_store(0);
+    if (S && (!load || S->rid != (uint32_t)cur)) {
+        memset(S->e, 0, sizeof S->e);           /* и страницы: быстрые сохранения несут только ненулевые */
+        S->n = 0;
+    }
+    if (S) S->rid = (uint32_t)cur;
+    s_aq_pend = 0; s_aq_loads = g_savestate_loads; s_aq_rid = cur;
+    s_aq_mask_ok = 0; s_aq_gone = 0; s_aq_hold = 0; s_aq_nlog = 0;
+    memset(s_aq_dead, 0, sizeof s_aq_dead);
+}
+static void aq_slots_cb(const uint8_t *r, uint32_t sub, uint32_t start, uint32_t p, void *u) {
+    const uint8_t *b = r + p;
+    unsigned *m = (unsigned *)u;
+    (void)sub; (void)start;
+    if ((b[0] == 0x20 || b[0] == 0x59 || b[0] == 0x5B) && b[1] < 10) m[0] |= 1u << b[1];
+    if ((b[0] == 0x22 || b[0] == 0x2F || b[0] == 0x48) && b[1] == 2 && b[2] < 10) m[1] |= 1u << b[2];
+}
+static void aq_masks(const uint8_t *r) {
+    unsigned m[2] = { 0u, 0u };
+    if (!script_walk(r, aq_slots_cb, m)) m[0] = m[1] = 0x3FFu;   /* скрипт не читается: слоты - только его */
+    s_aq_pm = m[0]; s_aq_rm = m[1]; s_aq_mask_ok = 1;
+}
+/* свободный слот: не живой; скрипт его не упоминает (или там лежало тело, а скрипт к слоту не обращается); с 9 вниз; -1 - нет */
+static int aq_free(const uint8_t *r) {
+    for (int s = 9; s >= 0; s--) {
+        const unsigned bit = 1u << s;
+        if (r[CH_ACT + 608u * (uint32_t)s + 48] & 1) continue;
+        if (!((s_aq_pm | s_aq_rm) & bit) || ((s_aq_gone & bit) && !(s_aq_rm & bit))) return s;
+    }
+    return -1;
+}
+static int aq_skip(CPUState *cpu, uint8_t *r, uint32_t c) {   /* игра пропускает команду c (флаг смерти SP_FLAG до её конца) */
+    uint8_t *fb = flag_byte(r, 4, SP_FLAG);
+    if (!fb || s_rs_n + 2 > SP_RS_MAX) {
+        fprintf(stderr, "cheats: queue - CANNOT hold back the command at %08X (slot %d): the game writes past the table%c",
+                0x80000000u | c, r[c + 1], 10);
+        return 0;
+    }
+    sp_patch(cpu, r, c + 4u, 0xFFu, (uint8_t)SP_FLAG);
+    sp_patch(cpu, r, (uint32_t)(fb - r), (uint8_t)(1u << (SP_FLAG & 7)), 0xFFu);
+    return 1;
+}
+static int aq_kind_ok(const uint8_t *r, const uint8_t *cmd) {   /* код вида загружен, модель и движения есть */
+    const uint32_t kt = ram_at(u32p(r + CH_KINDS), 128u);
+    return kt && cmd[2] < 32u && ram_at(u32p(r + kt + 4u * cmd[2]), 4u) && u32p(cmd + 16) && u32p(cmd + 20);
+}
+static void aq_say(const char *what, int i, const uint8_t *cmd, int slot) {
+    if (s_aq_nlog++ >= 64) return;
+    fprintf(stderr, "cheats: queue - creature %d (kind %02X, var %d, at %d,%d,%d, death flag %d) %s", i, cmd[2], cmd[3],
+            rd16(cmd, 8), rd16(cmd, 10), rd16(cmd, 12), cmd[4], what);
+    if (slot >= 0) fprintf(stderr, " %d", slot);
+    fprintf(stderr, "%c", 10);
+}
+/* 0x20 со слотом 10 и больше: 1 - команда очереди (fw_home_veto и шанс появления её не видят) */
+static int aq_cmd(CPUState *cpu, uint8_t *r) {
+    const uint32_t t = ram_at(cpu->gpr[4], 92u);
+    const uint32_t c = t ? ram_at(u32p(r + t + 88u), 24u) : 0u;
+    if (!c || r[c] != 0x20u || r[c + 1] < 10u) return 0;
+    if (r[c + 4] && flag_get(r, 4, r[c + 4])) return 1;        /* убит раньше: игра пропустит сама */
+    aq_visit(r);
+    AqStore *S = aq_store(1);
+    if (!S) {
+        if (s_aq_nlog++ < 64) fprintf(stderr, "cheats: queue - no memory for mods, the creature of slot %d is not placed%c", r[c + 1], 10);
+        aq_skip(cpu, r, c);
+        return 1;
+    }
+    const uint32_t addr = 0x80000000u | c;
+    int i = -1;
+    for (int k = 0; k < (int)S->n && i < 0; k++)
+        if (S->e[k].addr == addr) i = k;
+    if (i >= 0 && S->e[i].st != AQ_DONE) { aq_skip(cpu, r, c); return 1; }   /* ждёт или уже здесь */
+    if (i < 0) {
+        if (S->n >= AQ_N) {
+            if (s_aq_nlog++ < 64) fprintf(stderr, "cheats: queue - the queue of room %03X is full (%d), the command at %08X is dropped%c",
+                                          sp_room_id(r), AQ_N, addr, 10);
+            aq_skip(cpu, r, c);
+            return 1;
+        }
+        i = (int)S->n++;
+    }
+    AqEnt *E = &S->e[i];
+    memset(E, 0, sizeof *E);
+    memcpy(E->cmd, r + c, 24);
+    E->addr = addr;
+    if (!aq_kind_ok(r, E->cmd)) {
+        E->st = AQ_DONE;
+        aq_say("is NOT placed: no code of its kind, no model or no motions", i, E->cmd, -1);
+        aq_skip(cpu, r, c);
+        return 1;
+    }
+    if (!s_aq_mask_ok) aq_masks(r);
+    const int cs = aq_free(r);
+    if (cs >= 0 && s_rs_n + 1 <= SP_RS_MAX) {
+        sp_patch(cpu, r, c + 1u, 0xFFu, (uint8_t)cs);           /* игра ставит его сама, этой командой */
+        E->st = AQ_OUT; E->slot = (uint8_t)cs; E->fresh = 1;
+        aq_say("comes in with the room, slot", i, E->cmd, cs);
+        return 1;
+    }
+    E->st = AQ_WAIT;
+    aq_skip(cpu, r, c);
+    aq_say("waits in the queue", i, E->cmd, -1);
+    return 1;
+}
+/* очереди нет (DC_ACTOR_QUEUE=0): 0x20 со слотом 10 и больше игра пропускает - за таблицу существ (слот 10 - Регина) не пишется */
+static int aq_guard(CPUState *cpu, uint8_t *r) {
+    const uint32_t t = ram_at(cpu->gpr[4], 92u);
+    const uint32_t c = t ? ram_at(u32p(r + t + 88u), 24u) : 0u;
+    if (!c || r[c] != 0x20u || r[c + 1] < 10u) return 0;
+    if (r[c + 4] && flag_get(r, 4, r[c + 4])) return 1;        /* убит раньше: игра пропустит сама */
+    aq_visit(r);
+    if (aq_skip(cpu, r, c) && s_aq_nlog++ < 64)
+        fprintf(stderr, "cheats: queue is off (DC_ACTOR_QUEUE=0) - the creature of slot %d (kind %02X, at %d,%d,%d) is not placed, "
+                "nothing is written past the creature table%c", r[c + 1], r[c + 2], rd16(r, c + 8u), rd16(r, c + 10u), rd16(r, c + 12u), 10);
+    return 1;
+}
+static int aq_is_body(const uint8_t *r, uint32_t a) {          /* убитый враг (как у записи трупов), не разложенный труп */
+    int nb;
+    return (r[a + 48] & 1) && (int8_t)r[a + 0x198] != CP_RO && rd16(r, a + 280) <= 0 && !(r[a + 398] & 0x80) &&
+           !(r[a + 373] & 0x80) && ((nb = dc_actor_model_bones(r, a)) == 21 || nb == 22 || nb == 18 || nb == 7);
+}
+/* тело, которое уступит слот: разложенный труп или убитый 3 с назад (записанный, если трупы включены), дальнее от Регины */
+static int aq_body(uint8_t *r, long long *pbd) {
+    const uint32_t g = CH_ACT + 10u * 608u;
+    const int gx = rd16(r, g + 32), gz = rd16(r, g + 36);
+    int best = -1;
+    long long bd = -1;
+    for (int s = 0; s < 10; s++) {
+        const uint32_t a = CH_ACT + 608u * (uint32_t)s;
+        if (!(r[a + 48] & 1) || ((s_aq_rm >> s) & 1u)) continue;
+        if ((int8_t)r[a + 0x198] == CP_RO) { if ((s_aq_pm >> s) & 1u) continue; }
+        else if (s_aq_dead[s] < AQ_DEAD_T ||
+                 (s_cp_want && s_cp_map[s] < 0 && s_aq_dead[s] < AQ_REC_T &&
+                  (cp_respawn_on() || (r[a + 355] && flag_get(r, 4, r[a + 355]))))) continue;
+        const long long dx = rd16(r, a + 32) - gx, dz = rd16(r, a + 36) - gz, dd = dx * dx + dz * dz;
+        if (dd > bd) { bd = dd; best = s; }
+    }
+    *pbd = bd;
+    return best;
+}
+static void aq_take(uint8_t *r, int s) {                       /* тело - прочь: узлы скелета в пул (func_800602D0), слот не живой */
+    const uint32_t a = CH_ACT + 608u * (uint32_t)s;
+    uint32_t n = u32p(r + a + 0x50u), p = u32p(r + a + 0x4Cu);
+    if (n > 64u) n = 0;
+    for (uint32_t i = 0; i < n && p; i++) {
+        uint8_t *q = cp_node_w(r, p);
+        if (!q) break;
+        put32(q + 0x30u, 0u);
+        p = u32p(q + 0x34u);
+    }
+    r[a + 48] &= (uint8_t)~1u;
+    s_aq_dead[s] = 0;
+}
+static int aq_crowded(const uint8_t *r, int x, int z, int cs) {   /* у точки Регина ближе 1.5 м или существо ближе 0.8 м */
+    const uint32_t g = CH_ACT + 10u * 608u;
+    long long dx = x - rd16(r, g + 32), dz = z - rd16(r, g + 36);
+    if (dx * dx + dz * dz < 1500ll * 1500ll) return 1;
+    for (int s = 0; s < 10; s++) {
+        const uint32_t a = CH_ACT + 608u * (uint32_t)s;
+        if (s == cs || !(r[a + 48] & 1)) continue;
+        dx = x - rd16(r, a + 32); dz = z - rd16(r, a + 36);
+        if (dx * dx + dz * dz < 800ll * 800ll) return 1;
+    }
+    return 0;
+}
+/* ждущие - в слот по порядку команд, одно существо за такт обычной игры. 14.12 вечер: первый не встаёт (Регина или существо у
+ * его места, рядом места нет) - пробуем следующих по порядку; место рядом ищем не больше чем у AQ_TRY за такт (это дороже,
+ * своё место проверяется у всех); не встал никто - снова через 10 тактов */
+#define AQ_TRY      8
+static void aq_spawn(CPUState *cpu, uint8_t *r, AqStore *S) {
+    int any = 0;
+    for (int i = 0; i < (int)S->n && !any; i++)
+        if (S->e[i].st == AQ_WAIT) any = 1;
+    if (!any) return;
+    if (s_aq_hold > 0) { s_aq_hold--; return; }
+    if (!s_aq_mask_ok) aq_masks(r);
+    long long bd = -1;
+    int cs = aq_free(r), took = 0;
+    if (cs < 0) { cs = aq_body(r, &bd); took = 1; }
+    if (cs < 0) return;
+    int w = -1, x = 0, z = 0, near = 0, tries = 0;
+    for (int i = 0; i < (int)S->n && w < 0; i++) {
+        AqEnt *Q = &S->e[i];
+        if (Q->st != AQ_WAIT) continue;
+        const int qx = rd16(Q->cmd, 8), qy = rd16(Q->cmd, 10), qz = rd16(Q->cmd, 12);
+        if (!aq_crowded(r, qx, qz, cs)) { w = i; x = qx; z = qz; break; }
+        if (tries < AQ_TRY) {
+            tries++;
+            const int fly = cf_model_bones(r, u32p(Q->cmd + 16)) == 18;
+            if (cl_place_at(r, qx, qy, qz, fly, &x, &z)) { w = i; near = 1; break; }
+        }
+        if (!aq_next_on()) break;                           /* откат: ждут все, пока не встанет первый */
+    }
+    if (w < 0) { s_aq_hold = 10; return; }
+    AqEnt *E = &S->e[w];
+    const int y0 = rd16(E->cmd, 10);
+    if (took) {
+        if (s_aq_nlog++ < 64)
+            fprintf(stderr, "cheats: queue - the body in slot %d (%d mm from Regina) gives its slot to creature %d%c", cs,
+                    (int)sqrt((double)bd), w, 10);
+        aq_take(r, cs);
+    }
+    ClTpl t;
+    t.kind = E->cmd[2]; t.var = E->cmd[3]; t.ai = E->cmd[5]; t.model = u32p(E->cmd + 16); t.motions = u32p(E->cmd + 20);
+    if (!cl_make_at(cpu, r, &t, cs, x, y0, z, E->cmd + 14, 0, (int)(uint16_t)rd16(E->cmd, 6), -(AQ_RO0 + w))) {
+        E->st = AQ_DONE;
+        aq_say("is NOT placed: the game did not take it, slot", w, E->cmd, cs);
+        return;
+    }
+    r[CH_ACT + 608u * (uint32_t)cs + 355] = E->cmd[4];          /* флаг смерти - после постановки */
+    E->st = AQ_OUT; E->slot = (uint8_t)cs; E->fresh = 0;
+    aq_say(near ? "came in near its point (Regina or a creature is there), slot" : "came in at its point, slot", w, E->cmd, cs);
+}
+/* такт игры (func_8008786C): метки поставленных игрой, кто из вышедших убит или пропал, тела, ждущие - в слоты */
+static void aq_tick(CPUState *cpu, uint8_t *r) {
+    aq_visit(r);
+    AqStore *S = aq_store(0);
+    if (!S || !S->n || S->rid != (uint32_t)sp_room_id(r)) return;
+    for (uint32_t s = 0; s < 10u; s++) {
+        if (!aq_is_body(r, CH_ACT + 608u * s)) { s_aq_dead[s] = 0; continue; }
+        s_aq_gone |= 1u << s;
+        if (r[CH_SCREEN] == 3 && s_aq_dead[s] < 30000u) s_aq_dead[s]++;
+    }
+    for (int i = 0; i < (int)S->n; i++) {
+        AqEnt *E = &S->e[i];
+        if (E->st != AQ_OUT || E->slot >= 10u) continue;
+        const uint32_t a = CH_ACT + 608u * E->slot;
+        const int live = r[a + 48] & 1;
+        if (E->fresh) {
+            if (live && r[a + 39] == E->cmd[2]) { r[a + 0x198] = (uint8_t)(-(AQ_RO0 + i)); E->fresh = 0; continue; }
+            E->st = AQ_DONE;
+            aq_say("is NOT placed: the game did not take it, slot", i, E->cmd, E->slot);
+            continue;
+        }
+        if (!live || (int8_t)r[a + 0x198] != -(AQ_RO0 + i)) { E->st = AQ_DONE; aq_say("left its slot", i, E->cmd, E->slot); continue; }
+        if (rd16(r, a + 280) <= 0) { E->st = AQ_DONE; aq_say("is killed, slot", i, E->cmd, E->slot); }
+    }
+    if (r[CH_SCREEN] != 3 || r[CH_MODE] != 1 || scripted(r) || rd16(r, CH_HP) <= 0 || flag_get(r, 1, 2) || flag_get(r, 1, 5)) return;
+    aq_spawn(cpu, r, S);
+}
+/* титул (фаза 0, как cp_title): очередь забывается */
+static void aq_title(CPUState *cpu, const uint8_t *r) {
+    const uint32_t t = ram_at(cpu->gpr[4], 8u);
+    if (!t || r[t + 3u] != 0) return;
+    AqStore *S = aq_store(0);
+    if (S) memset(S, 0, sizeof *S);
+    s_aq_pend = 1;
 }
 
 /* debug_server.c: вход в комнату (func_80047BDC) - число копий и процент берутся заново; вход ожидания кадра (func_8008786C) - не
@@ -2867,21 +5460,36 @@ void dc_cheats_entry(CPUState *cpu, uint32_t fn) {
         s_cl_pending = 1;
         s_sp_pending = 1;
         s_pk_n = 0;
+        s_cp_pend = 1;                                       /* 14.12: трупы - новый визит */
+        s_aq_pend = 1;                                       /* 14.12: очередь сверх 10 - новый визит */
         return;
     case 0x8008786Cu:
-        if (!(s_cl_want || s_gh_want) || !(r = memory_get_ram_ptr())) return;
+        if (!(r = memory_get_ram_ptr())) return;
+        if (s_cp_want) cp_tick(cpu, r);                     /* 14.12: трупы на месте убийства - до копий (слоты им уступают) */
+        if (s_aq_want) aq_tick(cpu, r);                     /* 14.12: очередь существ сверх 10 */
+        if (s_gb_want) gb_tick(r);                     /* 25.12: Give with a full bag - the boxes on the floor */
+        if (!(s_cl_want || s_gh_want)) return;
         if (r[CH_SCREEN] == 6) s_cf_door = 1;               /* дверь: снимок вожаков пойдёт за Региной */
         if (s_cl_pending || s_cl_loads != g_savestate_loads) cl_visit(r);
         cl_tick(cpu, r);
         return;
     case 0x80056F0Cu: case 0x800599ECu: case 0x80059D80u: case 0x8005A60Cu:
         if (!(r = memory_get_ram_ptr())) return;
-        if (s_sp_want) {
-            if (s_sp_pending || s_sp_loads != g_savestate_loads || s_sp_room != sp_room_id(r)) sp_visit(r);
-            if (s_sp_pct < 100) {
-                if (fn == 0x80056F0Cu) sp_actor(cpu, r);
-                else if (fn == 0x8005A60Cu) sp_count(cpu, r);
-                else sp_roster(cpu, r, fn == 0x80059D80u);
+        if (fn == 0x80056F0Cu && s_aq_want && aq_cmd(cpu, r)) return;   /* 14.12: слот 10 и больше - очередь */
+        if (fn == 0x80056F0Cu && s_aq_guard && aq_guard(cpu, r)) return;   /* 14.12 вечер: очереди нет - пропускается */
+        {
+            int held = 0;                                    /* 14.12: погоня - ушедшее из комнаты существо дома не ставится */
+            if (s_gh_want && cl_follow_on() && fw_keep_on()) {
+                if (fn == 0x80056F0Cu) held = fw_home_veto(cpu, r);
+                else if (fn != 0x8005A60Cu) fw_hide_roster(cpu, r, fn == 0x80059D80u);
+            }
+            if (s_sp_want) {
+                if (s_sp_pending || s_sp_loads != g_savestate_loads || s_sp_room != sp_room_id(r)) sp_visit(r);
+                if (s_sp_pct < 100) {
+                    if (fn == 0x80056F0Cu) { if (!held) sp_actor(cpu, r); }
+                    else if (fn == 0x8005A60Cu) sp_count(cpu, r);
+                    else sp_roster(cpu, r, fn == 0x80059D80u);
+                }
             }
         }
         if (s_fo_want && fn == 0x80059D80u) fo_follow(cpu, r);
@@ -2913,7 +5521,11 @@ void dc_cheats_entry(CPUState *cpu, uint32_t fn) {
         { const uint32_t i = cpu->gpr[4] & 0xFFFFu; if (i == 0u || (i >= 10u && i <= 13u)) s_co_have = -1; }
         return;
     case 0x80077D64u:
-        if (s_ul_want && (r = memory_get_ram_ptr())) ul_title(cpu, r);
+        if (!(r = memory_get_ram_ptr())) return;
+        fw_title(cpu, r);                                    /* 14.12: титул - описатель погони забывается */
+        cp_title(cpu, r);                                    /* ... и записи трупов */
+        aq_title(cpu, r);                                    /* ... и очередь сверх 10 */
+        if (s_ul_want) ul_title(cpu, r);
         return;
     case 0x8007825Cu:
         if (s_ul_want && (r = memory_get_ram_ptr())) ul_costume(cpu, r);
@@ -3024,6 +5636,9 @@ void dc_cheats_tick(void) {
     ul_tick(r);                                 /* «Открыть бонусы»: бит Operation Wipe Out - после выбора костюма назад */
     const int ingame = on() && (scr == 3 || scr == 5);
     const int run = ingame && !scripted(r);
+    give_wait_tick(r, run && scr == 3 && r[CH_MODE] == 1, now);      /* 25.12.2026: what was given outside of play */
+    if (!on()) s_gbn = 0;                       /* the cheats are off - what waits is forgotten; what lies on the floor stays */
+    if (s_exe_ok == 1) gb_watch(r);
     static float regen_acc = 0.f;
     if (!ingame) { regen_acc = 0.f; freeze_tick(r, 0); return; }
     if (ev_on(CH_DANGER_ESCAPE) && de_env_on()) de_tick(r);   /* «Вырываться сразу»: и в сцене - DANGER идёт в сценах */

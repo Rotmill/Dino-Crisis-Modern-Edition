@@ -1,0 +1,225 @@
+{
+ "emissive": [
+  {
+   "clut": 32433,
+   "power": 0.43,
+   "rect": [
+    128,
+    224,
+    160,
+    240
+   ],
+   "round": 0,
+   "soft": 1.26,
+   "tpage": 7
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    128,
+    41,
+    0
+   ],
+   "game": 1,
+   "length": 0,
+   "on": true,
+   "pos": [
+    1190,
+    -1850,
+    -570
+   ],
+   "radius": 2470,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 578,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    41,
+    0
+   ],
+   "game": 3,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -1120,
+    -1860,
+    -580
+   ],
+   "radius": 2470,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 578,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    36,
+    36,
+    36
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    123,
+    123,
+    77
+   ],
+   "length": 270,
+   "on": true,
+   "pos": [
+    400,
+    -650,
+    2500
+   ],
+   "radius": 2120,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "aim": [
+    2.548828125,
+    29.0
+   ],
+   "color": [
+    96,
+    96,
+    96
+   ],
+   "dir": [
+    -159,
+    -1988,
+    -3582
+   ],
+   "on": false,
+   "pos": [
+    4700,
+    -2000,
+    -1210
+   ],
+   "type": "directional"
+  },
+  {
+   "color": [
+    109,
+    114,
+    116
+   ],
+   "length": 2710,
+   "on": true,
+   "pos": [
+    2,
+    -2830,
+    -4920
+   ],
+   "radius": 7980,
+   "shape": "capsule",
+   "size": 280,
+   "strength": 787,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    81.0,
+    80.0
+   ],
+   "area": [
+    2582,
+    1493
+   ],
+   "beam": "rect",
+   "color": [
+    81,
+    79,
+    65
+   ],
+   "on": true,
+   "pos": [
+    4,
+    -1803,
+    653
+   ],
+   "radius": 10000,
+   "rot": [
+    93.9000015258789,
+    0.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 1252,
+   "turn": [
+    180.0,
+    -86.0999984741211,
+    -180.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    51.0,
+    51.0
+   ],
+   "area": [
+    559,
+    2750
+   ],
+   "beam": "rect",
+   "color": [
+    132,
+    147,
+    147
+   ],
+   "on": true,
+   "pos": [
+    2,
+    -1690,
+    -1970
+   ],
+   "radius": 3610,
+   "rot": [
+    -90.0,
+    90.0,
+    126.0
+   ],
+   "soft": 7.0,
+   "strength": 1225,
+   "turn": [
+    8.282101811004153e-16,
+    -36.0,
+    -90.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "room": "ST612"
+}

@@ -150,6 +150,60 @@ const char* category_of(const std::string& dir, const std::string& name, bool* s
     return "screens";
 }
 
+// ---------------------------------------------------------------- the game's own disc
+// ⭐ 16.12.2026 (the player: «Надо сделать так, чтобы сторонние моды... поддерживались всеми версиями дисков... при установке уже
+// указываем образ... и он уже распознан... в игре на самом деле все текстуры одинаковые»). S112 took the files from the ISO9660
+// directory and the disc as Dino Crisis only when its boot exe was SLUS_009.22: every PAL disc (SLES_022.07..11), the Japanese
+// ones (SLPS_021.80) and Enterity (ENT_0004.99) were "not Dino Crisis", and a translation that hides its directory (PT-BR v1.3:
+// SYSTEM.CNF, the exe and a filler) had no rooms at all - the import left at once, nothing written, no window, at every start.
+// Now the game gives its own list (dc_mods.c: the files it reads - from the directory, or the version's list setup put into
+// the program): what the directory does not show is taken from it, and the disc is Dino Crisis by its data (ST100.DAT and
+// CORE.DAT), whatever its exe is called. No list (DC_TEXPACKS_GAME_DISC=0) - as S112.
+static std::vector<DiscFile> s_known;
+static bool s_known_on = false;
+static int s_known_added = 0;
+
+void disc_known_files(const char* tsv) {
+    s_known.clear();
+    s_known_on = tsv != nullptr;
+    s_known_added = 0;
+    if (!tsv) return;
+    const char* p = tsv;
+    while (*p) {
+        const char* e = strchr(p, '\n');
+        std::string row = e ? std::string(p, (size_t)(e - p)) : std::string(p);
+        p = e ? e + 1 : p + strlen(p);
+        if (!row.empty() && row.back() == '\r') row.pop_back();
+        if (row.empty() || row[0] == '#') continue;
+        const size_t t1 = row.find('\t'), t2 = t1 == std::string::npos ? t1 : row.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        std::string path = upper(row.substr(0, t1));
+        for (char& c : path) if (c == '\\') c = '/';
+        if (path.empty()) continue;
+        if (path[0] != '/') path = "/" + path;
+        const unsigned long lba = strtoul(row.c_str() + t1 + 1, nullptr, 10), size = strtoul(row.c_str() + t2 + 1, nullptr, 10);
+        const size_t sl = path.rfind('/');
+        if (!lba || !size || sl == std::string::npos || sl + 1 >= path.size()) continue;
+        DiscFile f;
+        f.dir = path.substr(0, sl + 1);
+        f.name = path.substr(sl + 1);
+        f.path = path;
+        const size_t dot = f.name.rfind('.');
+        f.stem = dot == std::string::npos ? f.name : f.name.substr(0, dot);
+        f.lba = (uint32_t)lba;
+        f.size = (uint32_t)size;
+        f.nsec = (f.size + 2047u) / 2048u;
+        bool st = false;
+        const char* c = category_of(f.dir, f.name, &st);
+        f.cat = c ? c : "";
+        f.stream = st;
+        s_known.push_back(f);
+    }
+}
+
+int disc_known_added() { return s_known_added; }
+bool disc_known_on() { return s_known_on; }
+
 // ---------------------------------------------------------------- Disc
 Disc::~Disc() { close(); }
 
@@ -212,6 +266,11 @@ bool Disc::open(const fs::path& path, std::string& err) {
         return false;
     }
     walk(le32(pvd + 156 + 2), le32(pvd + 156 + 10), "/", 0);
+    if (s_known_on) {                                    // 16.12.2026: the game's own list - the files its directory does not show
+        s_known_added = 0;
+        for (const DiscFile& k : s_known)
+            if (!find_path(k.path)) { files.push_back(k); s_known_added++; }
+    }
     std::sort(files.begin(), files.end(), [](const DiscFile& a, const DiscFile& b) { return a.lba < b.lba; });
     // SYSTEM.CNF → имя EXE
     if (const DiscFile* cnf = find_path("/SYSTEM.CNF")) {
@@ -226,8 +285,9 @@ bool Disc::open(const fs::path& path, std::string& err) {
             }
         }
     }
+    // 16.12.2026: the game's own disc (s_known_on) - Dino Crisis by its data, whatever its boot exe is called
     dino_crisis = find_path("/PSX/DATA/ST100.DAT") && find_path("/PSX/DATA/CORE.DAT") &&
-                  (upper(exe_name) == "SLUS_009.22" || find_path("/SLUS_009.22"));
+                  (s_known_on || upper(exe_name) == "SLUS_009.22" || find_path("/SLUS_009.22"));
     return true;
 }
 

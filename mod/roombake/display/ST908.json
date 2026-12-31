@@ -25,7 +25,21 @@
  },
  "made": "2026-11-15 14:33:05",
  "made_by": "DinoCrisisME Studio",
- "marks": [],
+ "marks": [
+  {
+   "by": {
+    "gp": "104890",
+    "i": 419,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "104890",
+   "i": 573,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  }
+ ],
  "orig_cut": [],
  "pieces": [
   {

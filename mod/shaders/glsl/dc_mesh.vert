@@ -119,8 +119,11 @@ layout(location = 8) flat out uint  v_lmid;    // 09.11: запечённый с
 layout(location = 9)      out vec3  v_cn;      // 10.11 ночь: нормаль для света ламп комнаты на персонажах (вид кадра A)
 // 15.11.2026: место в карте света из вершины (dc_raster.vert lmVertex) - у мешей из mods карты нет
 layout(location = 10)      out vec2  v_lmuv;
+layout(location = 10, component = 2) out float v_lmsd;   // 22.12.2026: сторона полигона карты студии (dc_raster.vert)
 layout(location = 11) flat out vec4  v_lmrc;
 layout(location = 12) flat out uvec4 v_lmst;
+layout(location = 13)      out vec2  v_aouv;   // 20.12.2026: запечённый AO статики - у моделей из mods его нет
+layout(location = 14) flat out vec4  v_aorc;
 
 void main() {
     vec3 p, col;
@@ -136,10 +139,11 @@ void main() {
     v_repuv = in_uv;
     v_glint = 0.0;
     v_lmid = 0u;
-    v_lmuv = vec2(0.0); v_lmrc = vec4(0.0); v_lmst = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u);
-    v_cn = (sh.lmc.x > 0.5) ? mesh_normal() : vec3(0.0);   // кадр B: точка для фрагментной ступени - кадра A, нормаль тоже
+    v_lmuv = vec2(0.0); v_lmsd = 0.0; v_lmrc = vec4(0.0); v_lmst = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u); v_aouv = vec2(0.0); v_aorc = vec4(0.0);
+    const bool chl = sh.lmc.x > 0.5 || (sh.pad144_[58].w > 0.5 && (v_info.w & (16 | 8388608)) != 0);   // 24.12.2026: 379 - the characters' light in Characters (gpu_vk_raster.cpp chl_frame)
+    v_cn = chl ? mesh_normal() : vec3(0.0);   // кадр B: точка для фрагментной ступени - кадра A, нормаль тоже
     const vec3 q = p * zmul;                               // видовая точка с множителем глубины (как поток: экран — от p)
-    const bool fx = sh.cfg.x > 0.5 || sh.flp.w > 0.0 || sh.rfc.w > 0.5 || sh.spare.x > 0.5 || sh.spare.y > 0.5;   /* 19.10: и свет текстур, блики */
+    const bool fx = chl || sh.cfg.x > 0.5 || sh.flp.w > 0.0 || sh.rfc.w > 0.5 || sh.spare.x > 0.5 || sh.spare.y > 0.5;   /* 19.10: и свет текстур, блики */
     if (pc.wt.w > 0.5) {                                   // кадр B — как ветка перепроецирования dc_raster.vert
         vec3 b = q;
         const bool actor = (v_info.w & 16) != 0;

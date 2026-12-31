@@ -1,0 +1,174 @@
+{
+ "emissive": [
+  {
+   "clut": 32368,
+   "power": 0.67,
+   "rect": [
+    1,
+    123,
+    126,
+    133
+   ],
+   "round": 0,
+   "soft": 3.84,
+   "tpage": 133
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    50,
+    51,
+    39
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    36,
+    82,
+    70
+   ],
+   "length": 9576,
+   "on": true,
+   "pos": [
+    4950,
+    -260,
+    250
+   ],
+   "radius": 2580,
+   "shape": "capsule",
+   "size": 80,
+   "strength": 975,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    36,
+    82,
+    70
+   ],
+   "length": 7120,
+   "on": true,
+   "pos": [
+    3090,
+    -260,
+    1330
+   ],
+   "radius": 2580,
+   "shape": "capsule",
+   "size": 80,
+   "strength": 975,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    36,
+    82,
+    70
+   ],
+   "length": 9576,
+   "on": true,
+   "pos": [
+    -190,
+    -260,
+    -5190
+   ],
+   "radius": 2580,
+   "shape": "capsule",
+   "size": 80,
+   "strength": 975,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    36,
+    82,
+    70
+   ],
+   "length": 6630,
+   "on": true,
+   "pos": [
+    -1160,
+    -260,
+    -2820
+   ],
+   "radius": 2580,
+   "shape": "capsule",
+   "size": 80,
+   "strength": 975,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    120,
+    112,
+    92
+   ],
+   "length": 9576,
+   "on": true,
+   "pos": [
+    3970,
+    -2693,
+    250
+   ],
+   "radius": 2880,
+   "shape": "capsule",
+   "size": 212,
+   "strength": 1003,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    120,
+    112,
+    92
+   ],
+   "length": 9576,
+   "on": true,
+   "pos": [
+    -1440,
+    -2693,
+    -3990
+   ],
+   "radius": 2880,
+   "shape": "capsule",
+   "size": 212,
+   "strength": 1003,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST50D"
+}

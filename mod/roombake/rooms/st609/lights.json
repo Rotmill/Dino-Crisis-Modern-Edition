@@ -1,0 +1,511 @@
+{
+ "emissive": [
+  {
+   "clut": 32432,
+   "power": 0.79,
+   "rect": [
+    186,
+    130,
+    198,
+    169
+   ],
+   "round": 0,
+   "soft": 2.03,
+   "tpage": 149
+  },
+  {
+   "clut": 32564,
+   "power": 0.73,
+   "rect": [
+    156,
+    144,
+    164,
+    176
+   ],
+   "round": 0,
+   "soft": 1.97,
+   "tpage": 8
+  },
+  {
+   "clut": 32624,
+   "power": 0.25,
+   "rect": [
+    138,
+    250,
+    160,
+    256
+   ],
+   "round": 0,
+   "soft": 2.34,
+   "tpage": 135
+  },
+  {
+   "clut": 32624,
+   "power": 0.76,
+   "rect": [
+    59,
+    169,
+    100,
+    185
+   ],
+   "round": 0,
+   "soft": 1.86,
+   "tpage": 135
+  },
+  {
+   "clut": 32624,
+   "power": 0.69,
+   "rect": [
+    59,
+    160,
+    159,
+    170
+   ],
+   "round": 0,
+   "soft": 1.89,
+   "tpage": 135
+  },
+  {
+   "clut": 32624,
+   "power": 0.46,
+   "rect": [
+    9,
+    128,
+    28,
+    138
+   ],
+   "round": 0,
+   "soft": 5.15,
+   "tpage": 135
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    31,
+    31,
+    31
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "angle": [
+    57.0,
+    58.0
+   ],
+   "area": [
+    2784,
+    3600
+   ],
+   "beam": "rect",
+   "color": [
+    59,
+    125,
+    110
+   ],
+   "on": true,
+   "pos": [
+    -2500,
+    -2479,
+    -2788
+   ],
+   "radius": 5630,
+   "rot": [
+    90.0,
+    90.0,
+    -68.5
+   ],
+   "soft": 7.0,
+   "strength": 657,
+   "turn": [
+    2.6237666104369606e-16,
+    -21.5,
+    90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    57.0,
+    58.0
+   ],
+   "area": [
+    566,
+    2900
+   ],
+   "beam": "rect",
+   "color": [
+    59,
+    116,
+    125
+   ],
+   "on": true,
+   "pos": [
+    -5193,
+    -1107,
+    -750
+   ],
+   "radius": 5630,
+   "rot": [
+    -90.0,
+    0.0,
+    -45.0
+   ],
+   "soft": 7.0,
+   "strength": 657,
+   "turn": [
+    90.0,
+    45.0,
+    90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    57.0,
+    58.0
+   ],
+   "area": [
+    566,
+    6900
+   ],
+   "beam": "rect",
+   "color": [
+    59,
+    116,
+    125
+   ],
+   "on": true,
+   "pos": [
+    -750,
+    -1107,
+    1693
+   ],
+   "radius": 5630,
+   "rot": [
+    -90.0,
+    -90.0,
+    45.0
+   ],
+   "soft": 7.0,
+   "strength": 657,
+   "turn": [
+    -180.0,
+    45.0,
+    -90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "color": [
+    100,
+    100,
+    100
+   ],
+   "length": 5000,
+   "on": true,
+   "pos": [
+    4550,
+    -3160,
+    1000
+   ],
+   "radius": 6350,
+   "shape": "capsule",
+   "size": 230,
+   "strength": 967,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    100,
+    100,
+    100
+   ],
+   "length": 5000,
+   "on": true,
+   "pos": [
+    -320,
+    -3160,
+    -300
+   ],
+   "radius": 6350,
+   "shape": "capsule",
+   "size": 230,
+   "strength": 967,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    100,
+    100,
+    100
+   ],
+   "length": 6130,
+   "on": true,
+   "pos": [
+    -1140,
+    -2870,
+    3040
+   ],
+   "radius": 5260,
+   "shape": "capsule",
+   "size": 230,
+   "strength": 1067,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    119,
+    121,
+    75
+   ],
+   "length": 7407,
+   "on": true,
+   "pos": [
+    -9750,
+    -2445,
+    2160
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 47,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    119,
+    121,
+    75
+   ],
+   "length": 8300,
+   "on": true,
+   "pos": [
+    -10030,
+    -2445,
+    3930
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 47,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    119,
+    121,
+    75
+   ],
+   "length": 2260,
+   "on": true,
+   "pos": [
+    -16660,
+    -2445,
+    3550
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 47,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    94,
+    114,
+    114
+   ],
+   "length": 7157,
+   "on": true,
+   "pos": [
+    -9750,
+    -80,
+    2440
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 90,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    94,
+    114,
+    114
+   ],
+   "length": 7157,
+   "on": true,
+   "pos": [
+    -9610,
+    -80,
+    3670
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 90,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    94,
+    114,
+    114
+   ],
+   "length": 1940,
+   "on": true,
+   "pos": [
+    -16330,
+    -110,
+    3670
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 90,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    94,
+    114,
+    114
+   ],
+   "length": 890,
+   "on": true,
+   "pos": [
+    -14680,
+    -80,
+    4540
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 90,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    63.0,
+    63.0
+   ],
+   "area": [
+    1000,
+    8750
+   ],
+   "beam": "rect",
+   "color": [
+    184,
+    184,
+    147
+   ],
+   "on": true,
+   "pos": [
+    -1125,
+    -1500,
+    3990
+   ],
+   "radius": 5830,
+   "rot": [
+    0.0,
+    180.0,
+    90.0
+   ],
+   "soft": 7.0,
+   "strength": 573,
+   "turn": [
+    180.0,
+    -0.0,
+    -90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    68.0,
+    69.0
+   ],
+   "area": [
+    1000,
+    6000
+   ],
+   "beam": "rect",
+   "color": [
+    122,
+    122,
+    115
+   ],
+   "on": true,
+   "pos": [
+    5490,
+    -1500,
+    1000
+   ],
+   "radius": 6510,
+   "rot": [
+    0.0,
+    -90.0,
+    -90.0
+   ],
+   "soft": 7.0,
+   "strength": 641,
+   "turn": [
+    -90.0,
+    -0.0,
+    90.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "room": "ST609"
+}

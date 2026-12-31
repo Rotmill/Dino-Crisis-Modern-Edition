@@ -1,0 +1,11 @@
+{
+ "about": "The base of every room's look: a number a room does not set itself is this one (DinoCrisisME Studio, All rooms)",
+ "look": {
+  "painted": 0.0,
+  "shadow": 3.0,
+  "smooth": 30.0,
+  "v": 2
+ },
+ "made": "2026-12-13 21:29:29",
+ "made_by": "DinoCrisisME Studio"
+}

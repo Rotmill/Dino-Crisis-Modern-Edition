@@ -1,0 +1,81 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    40,
+    50,
+    46
+   ],
+   "game": 2,
+   "length": 200,
+   "on": true,
+   "pos": [
+    510,
+    -2250,
+    5850
+   ],
+   "radius": 3260,
+   "shape": "capsule",
+   "size": 90,
+   "strength": 1964,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    61,
+    56,
+    52
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    -1870,
+    -2200,
+    160
+   ],
+   "type": "ambient"
+  },
+  {
+   "angle": [
+    49.0,
+    42.0
+   ],
+   "area": [
+    8890,
+    11890
+   ],
+   "beam": "rect",
+   "color": [
+    45,
+    46,
+    46
+   ],
+   "on": true,
+   "pos": [
+    500,
+    -2730,
+    -20
+   ],
+   "radius": 20000,
+   "rot": [
+    90.0,
+    0.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 3008,
+   "turn": [
+    0.0,
+    -90.0,
+    0.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "room": "ST109"
+}

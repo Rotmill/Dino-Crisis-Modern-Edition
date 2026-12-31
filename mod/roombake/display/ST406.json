@@ -59,9 +59,102 @@
    "sig": "6443A411"
   }
  },
- "made": "2026-12-08 17:04:22",
+ "made": "2026-12-23 00:35:45",
  "made_by": "DinoCrisisME Studio",
  "marks": [
+  {
+   "gp": "114368",
+   "i": 45,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "11ABFC",
+   "i": 10,
+   "mark": "keep",
+   "t": "q"
+  },
+  {
+   "gp": "11ABFC",
+   "i": 10,
+   "mark": "push",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "11ABFC",
+   "i": 11,
+   "mark": "push",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "11ABFC",
+   "i": 5,
+   "mark": "push",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "11ABFC",
+   "i": 1,
+   "mark": "push",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "118E0C",
+   "i": 25,
+   "mark": "home",
+   "move": [
+    0,
+    0,
+    0
+   ],
+   "t": "q"
+  },
+  {
+   "gp": "118E0C",
+   "i": 24,
+   "mark": "home",
+   "move": [
+    0,
+    0,
+    0
+   ],
+   "t": "q"
+  },
+  {
+   "gp": "118E0C",
+   "i": 26,
+   "mark": "home",
+   "move": [
+    0,
+    0,
+    0
+   ],
+   "t": "q"
+  },
   {
    "from": "DC_ROOM_DUP_ORDER",
    "gp": "104C04",
@@ -1287,6 +1380,45 @@
    "mark": "hide",
    "modes": "both",
    "shots": [],
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "104C04",
+    "i": 17,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "104C04",
+   "i": 65,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "104C04",
+    "i": 47,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "104C04",
+   "i": 66,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "104C04",
+    "i": 57,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "104C04",
+   "i": 67,
+   "mark": "hide",
+   "modes": "both",
    "t": "q"
   }
  ],

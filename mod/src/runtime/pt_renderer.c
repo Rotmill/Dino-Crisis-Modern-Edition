@@ -9,7 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "dc_platform.h"   /* 13.12.2026: Linux (PR 27) - the Win32 subset over POSIX */
+#endif
 #include "pgxp.h"
 #include "gpu_sw_renderer.h"
 #include "cpu_state.h"
@@ -40,6 +44,8 @@ extern uint8_t *memory_get_ram_ptr(void);
  * Off by default; the reference build is untouched unless DC_POOL_GEOM=1. */
 /* ---- direct body draw ---------------------------------------------- */
 #include "pt_body.h"
+#include "dc_store.h"   /* 25.12.2026: the data of the rooms - read once, when the game starts */
+extern int dc_lamp_piece_out(int room, unsigned gp);   /* 29.12.2026: gpu_vk_lampride.inl */
 
 #define PT_BODY_MAX 4096
 static PtBodyPrim s_bodyp[PT_BODY_MAX];
@@ -1821,8 +1827,31 @@ void pt_poolgeom_vertex(uint32_t packed, float fx, float fy) {
     e->packed = packed; e->stamp = s_pgeo_stamp; e->fx = fx; e->fy = fy;
     g_pvx_put++;
 }
+/* ⭐ 13.12.2026 ночь - ОКНО ВЕРШИН ТЕЛА ТОЛЬКО ДЛЯ ПРОЕКТОРА КОСТЕЙ (игрок, слот 1 ST10D: табличка на воротах в сцене двери).
+ * Хук проектора (pt_dc_proj) стоит ПОСЛЕ его RTPT и открывает окно на 3 следующие проекции - тройку следующей пачки костей.
+ * После последней пачки персонажа окно оставалось открытым, и первые вершины следующей модели (в сцене двери - модель
+ * ворот) ложились в таблицу вершин тела с владельцем пачки (player 1 - Регина). Полигон, все вершины которого нашлись в этой
+ * таблице, растр брал телом и при прямом рисовании тела отбрасывал (gp0_exec_shaded_textured_quad, путь B): табличка пропадала
+ * целиком в 3-4 % кадров (замер c10: путь B, player 1, ctx 0B928C ровно в кадрах без таблички; игра шлёт её в каждом кадре).
+ * Теперь окно берёт только проекции с того же места кода, где стоит RTPT самого проектора (хук узнаёт его сам:
+ * g_gte_proj_pc - место последней RTPS/RTPT, gte.cpp; адресов игры здесь нет), любая другая проекция окно закрывает. Внутри персонажа
+ * и между персонажами без чужих проекций между ними всё как было. DC_PVX_SITE=0 - как было. */
+static int pvx_site_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_PVX_SITE"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "body vertex window: only projections from the bone projector's own RTPT site go into the body vertex table, "
+                        "any other projection shuts the window - %s (DC_PVX_SITE)%c", v ? "on" : "off, as before", 10);
+    }
+    return v;
+}
+extern uint32_t g_gte_proj_pc;                       /* gte.cpp: место последней RTPS/RTPT */
+extern uint32_t dc_gte_site_now(void);               /* gte.cpp: место идущей команды GTE */
+static uint32_t s_pvx_site = 0;                      /* место RTPT проектора, открывшего окно */
+long g_pvx_site_shut = 0;
 void pt_poolgeom_rtps(uint32_t packed, float fx, float fy, float w) {
     if (!pt_poolgeom_enabled() || g_pvx_window <= 0) return;
+    if (pvx_site_on() && dc_gte_site_now() != s_pvx_site) { g_pvx_window = 0; g_pvx_site_shut++; return; }
     g_pvx_window--;
     uint32_t h = pvx_slot(packed);
     PVxEnt *e = &s_pvx[h];
@@ -2093,6 +2122,15 @@ int dc_char_rule_now(void) {                 /* действует ли прав
         v = ((dc_scripted_now() || dc_scene_flag_on() || dc_cut_camera()) && !dc_scene_ourcam_play()) ? 1 : 0; }
     return v;
 }
+/* 26.12.2026: whose body the polygon is by the owner of its bone: 1 - Regina, 2 + k - entry k of the creatures' table (0xB7ACC + 608 k), 0 - not known; the same numbers as ShxList.ck */
+int dc_char_owner_of(uint32_t ctx) {
+    const uint32_t c = ctx & 0x1FFFFFu;
+    if (c >= 0xB9280u && c < 0xB9300u) return 1;
+    if (c < 0xB7ACCu || c >= 0xB7ACCu + 16u * 608u || (c - 0xB7ACCu) % 608u) return 0;
+    const int k = (int)((c - 0xB7ACCu) / 608u);
+    return k == 10 ? 1 : 2 + k;
+}
+int dc_char_owner(void) { return dc_char_owner_of(g_pgeo_last_ctx); }                        /* of the polygon just served from the pool */
 int dc_char_prim_ok(void) {                  /* полигон, только что поданный из пула, — персонажа? */
     static int dbg = -1;
     if (dbg < 0) { const char *e = getenv("DC_CHARCTX_DBG"); dbg = (e && *e == '1') ? 1 : 0; }
@@ -2662,6 +2700,7 @@ void dc_room_note_lba(int lba) {
             if (s_room_by_lba != s_rlba[i].room) {
                 s_room_by_lba = s_rlba[i].room;
                 fprintf(stderr, "room id: now room %d (sector %d)%c", s_room_by_lba, lba, 10);
+                { extern void dc_lmst_room_hint(void); dc_lmst_room_hint(); }   /* 16.12.2026 ночь: карту Full этой комнаты - читать в фоне уже сейчас */
             }
             return;
         }
@@ -2701,6 +2740,7 @@ void dc_room_set_id(int id) {
     if (id < -1 || id >= 200) id = -1;
     if (id != s_room_by_lba) fprintf(stderr, "room id: %d (from the savestate header%s)%c", id, id < 0 ? ": unknown, library vote decides" : "", 10);
     s_room_by_lba = id;
+    if (id >= 0) { extern void dc_lmst_room_hint(void); dc_lmst_room_hint(); }   /* 16.12.2026 ночь: карту Full комнаты сейва - в фоне уже сейчас */
 }
 void dc_room_save_id(void) { }                     /* файл больше не ведём */
 /* комната для решений «по комнате» (бёдра, коллизия): по диску, иначе — победитель
@@ -2883,10 +2923,22 @@ int dc_room_library_index(void) { return s_lib_active; }
 
 /* Called once per frame after the world-tri pass: pick the room with the most
  * exact-tri matches this frame and load it (switch only when it changes). */
+/* 25.12.2026: WHICH ROOM THIS IS, THE DISC SAYS (s_room_by_lba: the sector its data was read from, or the header of the quick save). The polygons are asked - every triangle of the room votes for the exported room
+ * it is in - only while that is not known. DC_ROOM_VOTES=1 - always, as before */
+static int lib_votes_wanted(void) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("DC_ROOM_VOTES"); en = (e && *e == '1') ? 1 : 0; }
+    return en || s_room_by_lba < 0;
+}
 static void roomx_library_tick(void){
     if(s_lib_mode<0){ const char*e=getenv("DC_ROOM_LIBRARY");
         if(e&&*e){ lib_load(e); s_lib_mode=(s_lib_count>0)?1:0; } else s_lib_mode=0; }
     if(s_lib_mode!=1) return;
+    if (!lib_votes_wanted()) {
+        if (s_lib_active != s_room_by_lba) { s_lib_active = s_room_by_lba; memset(s_lib_votes, 0, sizeof s_lib_votes); fprintf(stderr, "room library: -> room %d (by the disc)%c", s_lib_active, 10); }
+        s_lib_miss = 0; s_room_loaded = 1;
+        return;
+    }
     int best=-1,bv=0;
     for(int r=0;r<s_lib_count;r++){ if(s_lib_votes[r]>bv){bv=s_lib_votes[r];best=r;} s_lib_votes[r]=0; }
     if(best>=0 && bv>=6){
@@ -3107,7 +3159,7 @@ int dc_actor_box(int slot, float lo[3], float hi[3], float (*pts)[3], int maxp, 
 void pt_dc_proj(CPUState *cpu, uint32_t modelPtr, uint32_t poolPtr) {
     { extern int dc_burst_nodraw(void); if (dc_burst_nodraw()) return; }   /* 12.10: прогон пропуска - кадры не показываются */
     abox_note(cpu, modelPtr);                            /* 24.09: мировая рамка актёров для камеры (до раннего выхода) */
-    if (pt_poolgeom_enabled()) g_pvx_window = 3;
+    if (pt_poolgeom_enabled()) { g_pvx_window = 3; s_pvx_site = g_gte_proj_pc; }   /* 13.12: место своей RTPT (DC_PVX_SITE) */
     if (!pt_poolgeom_enabled()) return;
     int mid = pt_current_matrix_epoch();
     /* Capture the EXACT matrix that just transformed this batch — live from
@@ -3253,10 +3305,52 @@ void pt_dc_proj(CPUState *cpu, uint32_t modelPtr, uint32_t poolPtr) {
  * the assembled screen verts for the dedup signature. nv = 3 or 4. */
 /* 25.09 ночь: последний полигон персонажа, дошедший до пакета, — по нему pt_dc_poolprim_end узнаёт выброшенные игрой */
 static uint32_t s_pp_acc_prim = 0;
+/* 23.12.2026 (his 00:03: "these flickers of shadows happen in many places ... fix it globally"; ST403, the tyrannosaur passing the camera:
+ * its hide jumped 25 <-> 170 from one frame of the game to the next). A POLYGON OF A CHARACTER AT THE CAMERA WAS THROWN OUT OF THE
+ * CHARACTER'S LIST. The list takes a polygon when each of its exact points lands within 3 px of the word the game packed - and the game's
+ * word has limits: a coordinate is held in -1024..1023, H / depth never passes 2, the depth and the offsets are whole numbers. A point
+ * nearer than half the focal length or far off the screen gives a word at the limit, thousands of px from the exact place: the polygon
+ * was refused and went the game's spare way - in its exact place too, but as a thing of the room: past the room's lamps on the
+ * characters (the game's own paint instead), not in the shadow maps, its back faces dropped. As the body or the camera moved it
+ * went from one way to the other and back. Now the point is held to the same word the game makes, with its limits; a stale word
+ * is still refused. DC_PGEO_NEAR=0 - the exact place alone, as before */
+static int pgeo_near_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_PGEO_NEAR"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "characters: a polygon at the camera is known by the word the game makes for it, with its limits (-1024..1023, H / depth under 2) "
+                        "- it stays in the character's list, lit and casting as the rest of the body (DC_PGEO_NEAR=0 - thrown out, as before): %s%c",
+                        v ? "on" : "off", 10); }
+    return v;
+}
+static int pgeo_word_near(float vx, float vy, float vz, float H, float OFX, float OFY, int sx, int sy) {
+    if (!pgeo_near_on()) return 0;
+    const float sz = vz < 1.f ? 1.f : floorf(vz);
+    float q = H / sz;
+    const int ovf = q > 1.99998f;
+    if (ovf) q = 1.99998f;                                              /* gte_divide: 0x1FFFF / 65536 */
+    const float ox = truncf(vx) * q * dc_ws_sq(), oy = truncf(vy) * q;
+    float ex = floorf(OFX + ox), ey = floorf(OFY + oy);
+    ex = ex < -1024.f ? -1024.f : (ex > 1023.f ? 1023.f : ex);          /* push_sxy */
+    ey = ey < -1024.f ? -1024.f : (ey > 1023.f ? 1023.f : ey);
+    const float tx = 3.f + q + (ovf ? 0.f : fabsf(ox) / sz), ty = 3.f + q + (ovf ? 0.f : fabsf(oy) / sz);   /* a whole unit of depth or offset */
+    return fabsf(ex - (float)sx) <= tx && fabsf(ey - (float)sy) <= ty;
+}
+/* ⭐ 29.12.2026. His words (the first person view, ST201): "can you make it so that the shadow still comes from the whole character? Now the head is simply cut off, and where there are shadows one sees that it is cut off". The eye of
+ * that view is inside her head. The polygons of the head that cross the plane of the eye come to a packet, so they counted as drawn, and the raster cuts away all that is nearer than 2 units (dcvk_push_tri, NC_NEAR) - mostly the whole of
+ * them; the shadow maps, the rays and the floor's mirror had only what was left. Now such a polygon goes whole, by its place in space, into the list of what casts without being drawn (pt_dc_poolprim_end, pt_dc_litprim_end); the picture
+ * itself does not change. And her hands, the weapon and the hair (the game's lit builder) come into that list without the rays too: before, a polygon of the hair turned away from the camera threw no shadow there.
+ * DC_SHADOW_WHOLE=0 - as before */
+static int s_pp_acc_cut = 0;                    /* the last body polygon that came to a packet has a corner nearer than the raster's near plane */
+static int shx_whole_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_SHADOW_WHOLE"); on = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "shadow: a polygon of a body cut at the eye casts whole, the hands, the weapon and the hair cast whole without the rays too: %s (DC_SHADOW_WHOLE=0 - as before)%c", on ? "on" : "off", 10); }
+    return on;
+}
 void pt_dc_poolprim(CPUState *cpu, uint32_t prim, uint32_t poolBase,
                     uint32_t pkt, int nv) {
     { extern int dc_burst_nodraw(void); if (dc_burst_nodraw()) { s_pp_acc_prim = 0; return; } }   /* 12.10: прогон пропуска */
-    s_pp_acc_prim = prim;
+    s_pp_acc_prim = prim; s_pp_acc_cut = 0;
     int ctx_player = ctx_is_player(cpu->gpr[30]);
     if (ctx_player) pps_put(cpu, pkt, nv, 1);       /* her pool primitive (upgraded to 3 below once reconstructed) */
     if (!pt_poolgeom_enabled()) return;
@@ -3368,15 +3462,16 @@ void pt_dc_poolprim(CPUState *cpu, uint32_t prim, uint32_t poolBase,
                  * is garbage too, so the 3-pixel agreement test is skipped for
                  * it - the lookup is keyed by those same words either way. */
                 int nearv = (vz < 2.0f);
+                if (nearv) s_pp_acc_cut = 1;            /* 29.12.2026: the raster draws only the part before the eye (shx_whole_on) */
                 { float vzp = vz; if (vzp > -0.5f && vzp < 0.5f) vzp = (vzp < 0.f) ? -0.5f : 0.5f;
                   fx[k] = OFX + H * vx / vzp * dc_ws_sq();
                   fy[k] = OFY + H * vy / vzp;
-                  fw[k] = vz; }
+                  fw[k] = pgeo_near_on() ? vzp : vz; }   /* 23.12.2026: the depth its place was divided by - the raster multiplies it back */
                 if (nearv) g_pgeo_behind++;
                 else {
                     /* must land on the vertex the game packed */
                     float dx = fx[k] - (float)sx4[k], dy = fy[k] - (float)sy4[k];
-                    if (dx*dx + dy*dy > 9.0f) { g_pgeo_far++; good = 0; break; }
+                    if (dx*dx + dy*dy > 9.0f && !pgeo_word_near(vx, vy, vz, H, OFX, OFY, sx4[k], sy4[k])) { g_pgeo_far++; good = 0; break; }   /* 23.12.2026 */
                 }
                 packed[k] = ((uint32_t)(uint16_t)sy4[k] << 16) | (uint32_t)(uint16_t)sx4[k];
             }
@@ -3599,7 +3694,11 @@ static int lit_bone_now(CPUState *cpu) {
     return f;
 }
 static void ev_lit(CPUState *cpu);    /* 13.11: пропавшие враги - журнал (ниже, у pt_dc_poolprim_end) */
+static uint32_t s_lp_acc_prim = 0, s_lp_col = 0x808080u;      /* 23.12.2026 (pt_dc_litprim_end): the last lit polygon that came to a packet; the light of the game on it */
+static void left_mark(uint32_t prim);     /* 27.12.2026: a piece of the room the game draws itself */
 void pt_dc_prim(CPUState *cpu, uint32_t prim, uint32_t pkt, int nv) {
+    left_mark(prim);
+    s_lp_acc_prim = prim; s_lp_col = cpu->read_word(pkt + 4) & 0xFFFFFFu;
     ev_lit(cpu);
     if (ctx_is_player(cpu->gpr[30])) {
         s_pps_bone_next = lit_bone_now(cpu);       /* 20.10 */
@@ -3894,6 +3993,18 @@ static uint32_t rrm_signature(const uint8_t *ram) {
     uint32_t h = 2166136261u;
     for (int i = 0; i < 9; i++) h = (h ^ rrm_u32(ram, RRM_BASE + i * 4)) * 16777619u;
     h = (h ^ rrm_u32(ram, RRM_BASE + 0x24)) * 16777619u;
+    /* 29.12.2026, night. His words (slot 57): "again there is some loading the first time you look at something ... after a quickload there is no glitch. Everything must stand clearly at once". The name of the room was made of
+     * its header alone, and the header is there with the first sector of its file: what was read of the room in that moment (ST610 - 2 of its 13 groups, ST611 - 5 of 15, ST60C - 7 of 14; the hovercraft of ST610, half of it
+     * still the room before, was taken for the dome of the sky) stayed for the whole visit, and only a quickload, where the room is there as a whole, gave all of it. Now the name has the list of the groups in it: how many
+     * polygons, the first corner and the last one of each - it comes to its end with the last sector, and everything that goes by the name is read again. In play it never changes (276 saves of 90 rooms). DC_ROOM_SIG_WHOLE=0 - as before */
+    static int whole = -1;
+    if (whole < 0) { const char *e = getenv("DC_ROOM_SIG_WHOLE"); whole = (e && *e == '0') ? 0 : 1; }
+    if (whole) for (uint32_t a = 0x1Cu; a + 12u <= 0x100000u;) {
+        const uint32_t nt = rrm_u16(ram, RRM_BASE + a + 8u), nq = rrm_u16(ram, RRM_BASE + a + 10u), t0 = a + 12u, q0 = t0 + nt * 40u, end = q0 + nq * 52u;
+        if (rrm_u32(ram, RRM_BASE + a) != RRM_VADDR + t0 || rrm_u32(ram, RRM_BASE + a + 4u) != RRM_VADDR + q0 || !(nt + nq) || nt + nq > 8000u || end > 0x100000u) break;
+        h = (h ^ (nt | (nq << 16))) * 16777619u; h = (h ^ rrm_u32(ram, RRM_BASE + t0)) * 16777619u; h = (h ^ rrm_u32(ram, RRM_BASE + end - (nq ? 28u : 24u))) * 16777619u; h ^= h >> 15;
+        a = end;
+    }
     return h ? h : 1u;
 }
 
@@ -4264,7 +4375,7 @@ static float fence_near_z(void) {
     if (on < 0) {
         const char *e = getenv("DC_FENCE_NEAR_CUT"); on = (e && *e == '0') ? 0 : 1;
         e = getenv("DC_FENCE_NEAR"); if (e && atof(e) > 0.0) d = (float)atof(e);
-        const char *p = getenv("DC_FENCE_NEAR_ROOMS"); if (!p || !*p) p = "14";
+        const char *p = getenv("DC_FENCE_NEAR_ROOMS"); if (!p || !*p) p = "all";      /* 26.12.2026: every room, not ST10E alone - the camera goes through the fences of ST114, ST10D, ST112 as well */
         if (!strncmp(p, "all", 3)) all = 1;
         else while (*p && nr < 16) { if (*p >= '0' && *p <= '9') { rooms[nr++] = atoi(p); while (*p >= '0' && *p <= '9') p++; } else p++; }
     }
@@ -4329,15 +4440,16 @@ static int dc_rfx_hd_on(void) {
 int dc_refl_behind_on(void) {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("DC_REFL_BEHIND"); on = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "refl behind: glowing and additive room pieces closer than the near plane (behind our camera) are drawn in "
-                        "the floor reflection pass only - %s (DC_REFL_BEHIND)%c", on ? "on" : "off, as before", 10);
+        const char *e = getenv("DC_REFL_BEHIND"); on = (e && (*e == '0' || *e == '2')) ? *e - '0' : 1;
+        fprintf(stderr, "refl behind: room pieces closer than the near plane (behind our camera) are drawn in the floor reflection pass only - %s "
+                        "(DC_REFL_BEHIND; 2 - the glowing and additive ones alone, as before 23.12)%c", on == 1 ? "on, the lights and what closes them" : on ? "the lights alone" : "off", 10);
     }
     return on;
 }
 void pt_rfx_reset(void) { s_rfx_n = 0; s_rfx_over = 0; }   /* gpu_vk_raster.cpp dcvk_frame_reset - вместе с потоком */
 /* кусок треугольника за плоскостью zn (zo <= zn) - в хвост: x, y, zo - точка вида прохода отражения (fx_geom_pass восстанавливает
  * вершины потока из экрана и w: x * h * wsx / (H * ws_sq), y * h / H, w) */
+static float rfx_seq(void);
 static void rfx_add(const RRVert tri[3], float zn, float h, float wsx, const float info[4], int kind, uint32_t tag) {
     extern float g_pt_proj_h;
     const float H = g_pt_proj_h, sq = dc_ws_sq();
@@ -4350,7 +4462,7 @@ static void rfx_add(const RRVert tri[3], float zn, float h, float wsx, const flo
         if ((da < 0.0f) != (db < 0.0f) && n < 4) rr_lerp(&out[n++], a, b, da / (da - db));
     }
     if (n < 3) return;
-    const float kx = h * wsx / (H * sq), ky = h / H;
+    const float kx = h * wsx / (H * sq), ky = h / H, sq0 = rfx_seq();          /* 23.12.2026: its place in the order of the room */
     for (int k = 1; k + 1 < n; k++) {
         if (s_rfx_n >= RFX_MAXTRI) { s_rfx_over++; return; }
         const int idx[3] = { 0, k, k + 1 };
@@ -4358,7 +4470,7 @@ static void rfx_add(const RRVert tri[3], float zn, float h, float wsx, const flo
             const RRVert *s = &out[idx[j]];
             float *o = s_rfx_v[s_rfx_n][j];
             o[0] = s->x * kx; o[1] = s->y * ky; o[2] = s->u; o[3] = s->v;
-            o[4] = s->r; o[5] = s->g; o[6] = s->b; o[7] = 0.f;
+            o[4] = s->r; o[5] = s->g; o[6] = s->b; o[7] = sq0;
             o[8] = info[0]; o[9] = info[1]; o[10] = info[2]; o[11] = info[3];
             o[12] = s->zo;
         }
@@ -4370,11 +4482,132 @@ static void rfx_add(const RRVert tri[3], float zn, float h, float wsx, const flo
         s_rfx_tag[s_rfx_n] = tag; s_rfx_kind[s_rfx_n] = (uint8_t)kind; s_rfx_n++;
     }
 }
+/* ⭐ 21.12.2026 - ИЗНАНКА КОМНАТЫ В ОТРАЖЕНИИ ПОЛА (слот 12, ST113; игрок: «Идешь вперед и крутишь камерой вниз и вверх. На полу
+ * то появляется, то пропадает отражение чего-то, части локации... Такое белое пятно то появляется, то исчезает»). Пятно - отражение
+ * светящейся полосы на дне потолочного светильника (группа 109E98, «сложение»). Камера из-за плеча при наклоне вниз поднимается, и
+ * когда она выше дна светильника, полоса для неё - изнанка: обход её отбрасывает (односторонняя текстура запекания, правило
+ * изнанок), и в поток кадра она не попадает. А проход отражения строится из потока - зеркальная камера под полом видит дно
+ * светильника лицом, но его там нет: отражение пропадало, стоило камере подняться (замер dump_prims и DC_TRACE_REC: на наклоне
+ * 0.30 полоса в потоке, дальше - «dropped ... back face»). Теперь полигон комнаты, повёрнутый изнанкой к нашей камере, но лицом
+ * к зеркальной (наша камера, отражённая плоскостью пола), выше пола, который проход отражения рисует своим цветом (класс
+ * «светится», «сложение», B+F/4), кладётся в хвост отражения, как куски за камерой (rfx_add): основной проход его не видит.
+ * Плоскость - прошлого кадра (dc_refl_frame зовётся после обхода): для знака стороны хватает. DC_REFL_ROOM_BACK=0 - как было. */
+static float s_rfb_pl[4] = { 0.f, 0.f, 0.f, 0.f };
+static int   s_rfb_ok = 0;
+static long  s_rfb_n = 0;
+static int dc_refl_room_back_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DC_REFL_ROOM_BACK"); on = (e && (*e == '0' || *e == '2')) ? *e - '0' : 1;
+        fprintf(stderr, "refl room back: a room polygon showing its back to our camera but its face to the mirrored one (the underside "
+                        "of a ceiling lamp seen from above it) is drawn in the floor reflection pass - %s "
+                        "(DC_REFL_ROOM_BACK=2 - the glowing and additive ones alone, as before 23.12; 0 - none)%c", on == 1 ? "the lights and what closes them" : on ? "the lights alone" : "off", 10);
+    }
+    return on;
+}
+/* 1 - изнанка к нашей камере (начало вида), лицо к зеркальной 2 d n, хоть одна вершина выше пола */
+static int rfb_faces_mirror(const RRVert *p, int n) {
+    if (!s_rfb_ok || n < 3) return 0;
+    const float *pn = s_rfb_pl, pd = s_rfb_pl[3];
+    int above = 0;
+    for (int i = 0; i < n && !above; i++) if (pn[0] * p[i].x + pn[1] * p[i].y + pn[2] * p[i].zo - pd > 0.f) above = 1;
+    if (!above) return 0;
+    const float ax = p[1].x - p[0].x, ay = p[1].y - p[0].y, az = p[1].zo - p[0].zo;
+    const float bx = p[2].x - p[0].x, by = p[2].y - p[0].y, bz = p[2].zo - p[0].zo;
+    const float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+    const float f0 = -(nx * p[0].x + ny * p[0].y + nz * p[0].zo);           /* > 0: площадь на экране < 0, изнанка */
+    const float fm = nx * (2.f * pd * pn[0] - p[0].x) + ny * (2.f * pd * pn[1] - p[0].y) + nz * (2.f * pd * pn[2] - p[0].zo);
+    return f0 > 0.f && fm < 0.f;
+}
+/* ⭐ 23.12.2026 - THE MIRROR SEES THE ROOM WITH ITS OWN EYE (the player, slot 12, ST113: "the spot comes and goes when you tilt the camera"; "find the cause"):
+ * the pass of the mirror is made from the stream of the frame - what OUR camera sees. The lights our camera drops were given to it apart (24.11, 21.12), the
+ * solid polygons that close those lights were not: the underside of a lamp closed the glow only while our camera was under it. Now both go by the mirrored camera
+ * - a solid polygon of the room behind our near plane or with its back to us goes to the tail when the mirrored camera sees its face (rfm_sees). */
+static int rfm_sees(const float (*p)[3], int n, float h, float wsx) {          /* its face to the mirrored camera, above the floor, in the picture (half a screen of margin: the frames between the ticks) */
+    if (!s_rfb_ok || n < 3) return 0;
+    const float *pn = s_rfb_pl, pd = s_rfb_pl[3], kx = h * wsx, ax = 240.f, ay = 180.f;
+    int above = 0, out[5] = { 0, 0, 0, 0, 0 };
+    for (int i = 0; i < n; i++) {
+        const float sd = pn[0] * p[i][0] + pn[1] * p[i][1] + pn[2] * p[i][2] - pd;
+        const float x = (p[i][0] - 2.f * sd * pn[0]) * kx, y = (p[i][1] - 2.f * sd * pn[1]) * h, z = p[i][2] - 2.f * sd * pn[2];
+        above |= sd > 3.f;
+        out[0] += x < -ax * z; out[1] += x > ax * z; out[2] += y < -ay * z; out[3] += y > ay * z; out[4] += z < 8.f;
+    }
+    if (!above || out[0] == n || out[1] == n || out[2] == n || out[3] == n || out[4] == n) return 0;
+    const float a[3] = { p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2] }, c[3] = { p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2] };
+    const float nx = a[1] * c[2] - a[2] * c[1], ny = a[2] * c[0] - a[0] * c[2], nz = a[0] * c[1] - a[1] * c[0];
+    return nx * (2.f * pd * pn[0] - p[0][0]) + ny * (2.f * pd * pn[1] - p[0][1]) + nz * (2.f * pd * pn[2] - p[0][2]) < 0.f;
+}
+static int rfm_sees_v(const RRVert *p, int n, float h, float wsx) {
+    float q[4][3];
+    if (n > 4) n = 4;
+    for (int i = 0; i < n; i++) { q[i][0] = p[i].x; q[i][1] = p[i].y; q[i][2] = p[i].zo; }
+    return rfm_sees((const float (*)[3])q, n, h, wsx);
+}
+enum { RFM_RK = 5, RFM_ROOM = RFX_MAXTRI - 1024 };                             /* the kind of a slot: a solid polygon that only closes; the tail keeps 1024 places for the lights */
+/* the room's number of the order (gpu_vk_raster.cpp ROOM_SEQ_BASE): the tail in its own order, under the numbers of the stream's glass and glows */
+static float rfx_seq(void) { extern int dcvk_static_seq0(void); return (float)(dcvk_static_seq0() + (s_rfx_n < 3800 ? s_rfx_n : 3800)); }
+/* часть перед ближней плоскостью (вершины после обрезки, 3..4) - в хвост веером, как rfx_add */
+static void rfx_add_poly(const RRVert *p, int n, float h, float wsx, const float info[4], int kind, uint32_t tag) {
+    extern float g_pt_proj_h;
+    const float H = g_pt_proj_h, sq = dc_ws_sq();
+    if (!(H > 0.f) || !(sq > 0.f) || n < 3) return;
+    const float kx = h * wsx / (H * sq), ky = h / H, sq0 = rfx_seq();          /* 23.12.2026: its place in the order of the room */
+    for (int k = 1; k + 1 < n; k++) {
+        if (s_rfx_n >= RFX_MAXTRI) { s_rfx_over++; return; }
+        const int idx[3] = { 0, k, k + 1 };
+        for (int j = 0; j < 3; j++) {
+            const RRVert *s = &p[idx[j]];
+            float *o = s_rfx_v[s_rfx_n][j];
+            o[0] = s->x * kx; o[1] = s->y * ky; o[2] = s->u; o[3] = s->v;
+            o[4] = s->r; o[5] = s->g; o[6] = s->b; o[7] = sq0;
+            o[8] = info[0]; o[9] = info[1]; o[10] = info[2]; o[11] = info[3];
+            o[12] = s->zo;
+        }
+        {   extern void dcvk_trep_tri_tail(const float *v, float *rv);
+            if (dc_rfx_hd_on()) dcvk_trep_tri_tail(&s_rfx_v[s_rfx_n][0][0], &s_rfx_rv[s_rfx_n][0][0]);
+            else for (int j = 0; j < 3; j++) {
+                s_rfx_rv[s_rfx_n][j][0] = -1.f; s_rfx_rv[s_rfx_n][j][1] = s_rfx_rv[s_rfx_n][j][2] = s_rfx_rv[s_rfx_n][j][3] = 0.f;
+            } }
+        s_rfx_tag[s_rfx_n] = tag; s_rfx_kind[s_rfx_n] = (uint8_t)kind; s_rfx_n++;
+        s_rfb_n++;
+    }
+}
+/* полигон (обход комнаты rl_emit_poly) - класс текстуры, как у хвоста за камерой; в хвост - только то, что проход отражения рисует
+ * своим цветом: «светится», «сложение», B+F/4 */
+static int rfb_emit(const RRVert *poly, int n, float h, float wsx, int *rfx_tc, uint16_t tp, uint16_t cl, int sub_tp_hi,
+                    int sub_cx_hi, int sub_cy_hi, float flags, int dsl_fl, int semi, const RRVert *v, int nv, uint32_t tag) {
+    if (*rfx_tc == -2) {
+        *rfx_tc = -1;
+        if (!((int)flags & 1024) && !sub_tp_hi) {
+            extern int dc_tex_class_pub(uint16_t tpage, uint16_t cl, const int *u, const int *v, int n);
+            int cu[4], cv[4];
+            for (int kk = 0; kk < nv && kk < 4; kk++) { cu[kk] = (int)v[kk].u; cv[kk] = (int)v[kk].v; }
+            *rfx_tc = dc_tex_class_pub(tp, cl, cu, cv, nv < 4 ? nv : 4);
+        }
+    }
+    const int tc = *rfx_tc;
+    const int rk = semi < 0 ? 0 : semi == 1 ? 1 : semi == 3 ? 2 : 3;
+    if (!((tc >= 0 && (tc & 4)) || rk == 1 || rk == 2) &&                     /* 23.12.2026: a solid one - to close the lights in the mirror (rfm_sees) */
+        !(semi < 0 && dc_refl_room_back_on() == 1 && s_rfx_n < RFM_ROOM && rfm_sees_v(poly, n, h, wsx))) return 0;
+    int tcb = 0;
+    if (tc >= 0) {
+        tcb = ((tc & 3) << 21) | ((tc & 4) ? (1 << 23) : 0);
+        if ((tc & 8) && ((tp >> 7) & 3) != 2) tcb |= 1 << 20;
+        if ((tc & 16) && ((tp >> 7) & 3) != 2) tcb |= 1 << 19;
+    }
+    const float rinfo[4] = { (float)(tp | sub_tp_hi | tcb), (float)(((cl & 0x3F) * 16) | sub_cx_hi),
+                             (float)(((cl >> 6) & 0x1FF) | sub_cy_hi), flags + (float)dsl_fl };
+    rfx_add_poly(poly, n, h, wsx, rinfo, rk, tag);
+    return 1;
+}
+#define RFB_TRY() do { if ((s_rl_target & 1) && g_dc_calc_on != 1 && s_rfb_ok && dc_refl_room_back_on() && rfb_faces_mirror(poly, n)) \
+    (void)rfb_emit(poly, n, h, wsx, &rfx_tc, tp, cl, sub_tp_hi, sub_cx_hi, sub_cy_hi, flags, dsl_fl, semi, v, nv, RL_TAG_NOW()); } while (0)
 /* растр (gpu_vk_raster.cpp, кадр A): хвост по порядку «сложение», B+F/4, прочие; n3 - число вершин этих групп (в третьей - и
  * непрозрачные, и прочие полупрозрачные). Хвост живёт до сброса потока (dcvk_frame_reset -> pt_rfx_reset) */
 int pt_rfx_take(float *dst, uint32_t *tags, float *rv, int maxVerts, int vfloats, int n3[3]) {   /* 08.12: rv - 4 числа */
     n3[0] = n3[1] = n3[2] = 0;
-    if (!dst || vfloats < 13 || s_rfx_n <= 0 || !dc_refl_behind_on()) return 0;
+    if (!dst || vfloats < 13 || s_rfx_n <= 0 || !(dc_refl_behind_on() || dc_refl_room_back_on())) return 0;   /* 21.12: и изнанка */
     static const int ord[4] = { 1, 2, 0, 3 };
     int nv = 0, nhd = 0;                                   /* 08.12.2026: nhd - кусков с HD-картинкой паков */
     for (int oi = 0; oi < 4; oi++)
@@ -4399,8 +4632,8 @@ int pt_rfx_take(float *dst, uint32_t *tags, float *rv, int maxVerts, int vfloats
           if (frames >= next || (dbg == 1 && (frames % 120) == 1)) {
               if (frames >= next) next *= 4;
               fprintf(stderr, "refl behind: frame #%ld with a reflection tail - %d triangles (%d additive, %d B+F/4, %d other), "
-                              "%d with HD pictures of texture packs%c",
-                      frames, nv / 3, n3[0] / 3, n3[1] / 3, n3[2] / 3, nhd, 10);
+                              "%d with HD pictures of texture packs; room backs facing the mirror so far %ld%c",
+                      frames, nv / 3, n3[0] / 3, n3[1] / 3, n3[2] / 3, nhd, s_rfb_n, 10);
           }
       }
       if (s_rfx_over && over_said < 8) { over_said++;
@@ -4483,10 +4716,19 @@ static int      s_rl_semi_n = 0;
  * пар нет вовсе (dc_pair_veto: повтор кадра, как было). DC_PAIR_ROOM=0 - как было. */
 static uint32_t s_rl_ptag = 0;                    /* метка пары для треугольников, которые сейчас выводит обход (0 - нет) */
 static uint32_t s_rl_semi_tag[RL_MAXSEMI];        /* у отложенных полупрозрачных - своя */
+static float    s_rl_semi_dk[RL_MAXSEMI];         /* 23.12.2026: the depth push of the polygon (rl_dpo_on, g_dcvk_room_dk) */
 static int8_t   s_rl_semi_side[RL_MAXSEMI];       /* ⭐ 11.12 вечер: сторона номера порядка (bk_order_side_on, g_dcvk_room_seq_side) */
 /* 09.11.2026 (пункт 3, запечённый свет ламп в модели комнаты - md_lm_*, gpu_vk_raster.cpp lm_*): номер полигона модели комнаты
  * (1..65535, 0 - нет) едет в растр старшими битами той же метки (биты 16..31; пара - биты 0..14, растр их маскирует) */
 static uint32_t s_rl_lmid = 0;
+/* 26.12.2026 - ONE LAW OF LIGHT FOR WHAT IS NOT IN THE MAP AT ITS PLACE, WHOEVER DRAWS IT. His slots: 21 (ST402: "some crates are light, some are dark ... this very crate: light at first, you start to move it, it becomes dark"),
+ * 0 (ST10F: "when I move the batteries their faces become sharply lighter"), 11 (ST30C: "it is overlit, it stands out"), 17 (ST300: the pressed keys get dull). A piece the model of the room does not draw had one light when the
+ * walk drew it (number 0 - the raw paint of the game, no light of the room at all) and another as a thing on its own path (65535 - the lamps live, nothing of the shade and the tone the walls have), and a push took it from one to
+ * the other. Now a polygon with no number of its own is 65535 on every path but the lamp plates and the indicators, and the live light goes by one law (gpu_vk_raster.cpp lt_make, dc_raster.frag rlLawTone): times what the map gives
+ * this very polygon at home over the live light there (0xF000 | its number), and where the map does not know it - times its paint by the room's own measure. s_rl_law - for the piece in hand, s_rl_law_w - for the walk */
+static int s_rl_law = 0, s_rl_law_w = 0;
+static int s_rl_law_rt = 0;                                    /* 27.12.2026: 1 - it is the light of the rays (Full) the pieces of this walk take, by that law (rl_law_rays) */
+static int s_rl_rest = 0;                      /* 26.12.2026: the piece in hand is a plain piece of the room (type 0, no parent): at rest the model draws it with the light of the map */
 #define RL_TAG_NOW() (s_rl_ptag | (s_rl_lmid << 16))
 /* ⭐ 30.10.2026 - КУСКИ ТУННЕЛЯ МЕЖДУ ТАКТАМИ (игрок: «Туда тиранозавра. Да.»). Погоня тиранозавра (комната 89, ST611) - беговая
  * дорожка: камера стоит, а игра сама двигает куски туннеля 10001C (слоты 13, 14) и 1057E8 (15) ~400 ед. за такт мимо платформы
@@ -4508,6 +4750,7 @@ static uint32_t s_rl_lmid = 0;
 typedef struct { int pass, passN, n, tread; float D[9], T[3]; uint8_t ok[PW_SLOTS]; uint32_t gp[PW_SLOTS];
                  float Ra[PW_SLOTS][9], Ta[PW_SLOTS][3], Rn[PW_SLOTS][9], Tn[PW_SLOTS][3]; } PwSnap;
 static PwSnap s_pw[PW_RING];
+static uint32_t s_rl_ptag; static int s_rl_prow; void dc_rl_lead(uint32_t *tag, int *row) { *tag = s_rl_ptag & 0xFFFFu; *row = s_rl_prow; }      /* 29.12.2026 (gpu_vk_raster.cpp lm_mover): what leads the piece the walk is at between two ticks */
 static int s_rl_prow = -1;                        /* строка куска для треугольников, которые сейчас выводит обход (-1 - нет) */
 int pt_piece_warp_on(void) {
     static int v = -1;
@@ -4544,13 +4787,74 @@ static int pw_slot_moved(const uint8_t *ram, uint32_t e, int slot, uint32_t gp, 
     memcpy(s_pw_pl[slot], c6, sizeof c6); s_pw_plpass[slot] = passno; s_pw_plgp[slot] = gp; s_pw_plmv[slot] = mv;
     return mv;
 }
+/* ⭐ 24.12.2026 - A PIECE THE GAME SHAKES AT ITS PLACE IS ONE THING IN EVERY TICK (the player, slot 57, ST30B: "the engine right in front of you ... we start it in the puzzle and it begins to shake ...
+ * a terrible flicker ... it has to be made a dynamic object so that it does not behave like that. There are two rooms with such an engine"). Measured: the script of the room puts entry 21 one tick at (0,0,0), the next one at
+ * (0,16,0), for ever; in ST10F - at (0,8,0), the pieces of the wreck in ST404 and a machine of ST408 tremble the same way. Who drew it was decided by where it stood in that very tick: with the room's body at (0,0,0) - in the
+ * light the game painted (in the light of the studio's map by the room model, if it had stood before), 16 mm lower - as a thing apart, by the lamps live, with another place in the depth. Two looks, fifteen times a second each;
+ * the brightness of its body 30 and 26 without the rays, 30 and 18 in Full.
+ * THE RULE, for every room: a piece the script turns back within one step of the light's map (SHK_STEP, the map knows no places nearer than that) is drawn on its own path in every tick, wherever it stands in it; the room
+ * model takes it back when it has not turned for SHK_KEEP ticks. And a piece nearer than that step to a place the model draws its group at keeps the light the map has for it there (dc_lmst_ride_now), so that it looks shaking as
+ * it looks at rest. What goes one way - a door, a lift - never turns back within the step: as before. A piece of the room's body the model does not draw at all (the bake has it by the script - that engine) keeps in the same
+ * way what it has at rest: the light the game painted, with the smooth normals of the bake; in Full - the light of the rays (rlbody_full). DC_ROOM_SHAKE=0 - as before */
+#define SHK_STEP 48
+#define SHK_KEEP 90
+typedef struct { uint32_t gp; int16_t p[3], d[3], lo[3], hi[3]; long pass, back; int o0, zs; float zd; } ShkRec;      /* o0: at the room's zero itself the walk draws it as a thing (the game's rounding of its record) */
+static ShkRec  s_shk[PW_SLOTS];
+static uint8_t s_shk_ok[PW_SLOTS];                /* this walk: the model draws this entry when it stands (md_prewalk) */
+static uint8_t s_shk_zn[PW_SLOTS];                /* this walk: it stands where the room's body does (no place, no turn of its own) or less than a step off */
+static long    s_rl_passno;                       /* the number of the walk (below) */
+static int shk_env(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ROOM_SHAKE"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "room shake: a piece the script shakes at its place (it turns back within %d mm - an engine that runs) is a thing of its own in every tick and keeps the light the room's map has for "
+                                 "it at its place: %s (DC_ROOM_SHAKE=0 - it goes from the room's body to a thing and back with every tick, as before)%c", SHK_STEP, v ? "on" : "off", 10); }
+    return v;
+}
+static void shk_roll(const uint8_t *ram, uint32_t S) {                        /* once a walk */
+    extern int g_savestate_loads; static int ld = -1;
+    if (!shk_env()) return;
+    if (ld != g_savestate_loads) { ld = g_savestate_loads; memset(s_shk, 0, sizeof s_shk); }
+    for (int k = 0; k < PW_SLOTS; k++) {
+        const uint32_t e = S + 0x7CDCu + 136u * (uint32_t)k; ShkRec *s = &s_shk[k];
+        if (e + 136u > 0x200000u) break;
+        const uint32_t gp = rrm_u32(ram, e + 60u) & 0x1FFFFFu, ob = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu;
+        const int16_t c[3] = { rrm_s16(ram, e + 32u), rrm_s16(ram, e + 34u), rrm_s16(ram, e + 36u) };
+        s_shk_zn[k] = (uint8_t)(!ram[e + 46u] && (!ob || ob == ((S + 180u) & 0x1FFFFFFFu)) && abs(c[0]) <= SHK_STEP && abs(c[1]) <= SHK_STEP && abs(c[2]) <= SHK_STEP &&
+                                !(rrm_u16(ram, e + 40u) | rrm_u16(ram, e + 42u) | rrm_u16(ram, e + 44u)));
+        if ((rrm_u32(ram, e + 48u) & 3u) != 3u || gp < 0x100000u || s->pass == s_rl_passno) continue;
+        if (gp != s->gp || s_rl_passno - s->pass > 4 || s_rl_passno < s->pass) {
+            memset(s, 0, sizeof *s); s->gp = gp; s->back = s_rl_passno - 10 * SHK_KEEP;
+            for (int q = 0; q < 3; q++) s->p[q] = s->lo[q] = s->hi[q] = c[q];
+        } else if (memcmp(c, s->p, sizeof c)) {
+            int back = 0, off = 0; int16_t d[3];
+            for (int q = 0; q < 3; q++) {
+                d[q] = (int16_t)(c[q] - s->p[q]); back += (int)d[q] * (int)s->d[q];
+                if (c[q] < s->lo[q]) s->lo[q] = c[q];
+                if (c[q] > s->hi[q]) s->hi[q] = c[q];
+                off |= s->hi[q] - s->lo[q] > SHK_STEP;
+            }
+            if (off) for (int q = 0; q < 3; q++) { s->lo[q] = c[q] < s->p[q] ? c[q] : s->p[q]; s->hi[q] = c[q] > s->p[q] ? c[q] : s->p[q]; if (s->hi[q] - s->lo[q] > SHK_STEP) back = 1; }
+            if (back < 0) {
+                if (s_rl_passno - s->back > SHK_KEEP) { static int said = 0; if (said < 40) { said++;
+                    fprintf(stderr, "room shake: slot %d grp %06X - the script shakes it at its place (%d, %d, %d mm): its own path in every tick till it has stood for %d (DC_ROOM_SHAKE=0 off)%c", k, gp,
+                            s->hi[0] - s->lo[0], s->hi[1] - s->lo[1], s->hi[2] - s->lo[2], SHK_KEEP, 10); } }
+                s->back = s_rl_passno;
+            } else if (off) s->back = s_rl_passno - 10 * SHK_KEEP;           /* it goes away */
+            memcpy(s->d, d, sizeof d); memcpy(s->p, c, sizeof c);
+        }
+        s->pass = s_rl_passno;
+    }
+}
+static int shk_hot(int k, uint32_t gp) {
+    return k >= 0 && k < PW_SLOTS && shk_env() && s_shk[k].gp == (gp & 0x1FFFFFu) && s_shk[k].pass == s_rl_passno && s_rl_passno - s_shk[k].back <= SHK_KEEP;
+}
 int pt_piece_tread(int passA, int passN) {        /* gpu_vk_raster.cpp: 1 - снимок кусков кадра A - комната дорожки */
     const PwSnap *s = &s_pw[passA & (PW_RING - 1)];
     return (s->n > 0 && s->pass == passA && s->passN == passN) ? s->tread : 0;
 }
 static int pw_room_on(void) {                     /* комната из DC_PIECE_WARP_ROOMS (по умолчанию 89 и 90) */
     static int n = -1, rooms[16];
-    if (n < 0) { n = 0; const char *e = getenv("DC_PIECE_WARP_ROOMS"); if (!e) e = "89,90";
+    if (n < 0) { n = 0; const char *e = getenv("DC_PIECE_WARP_ROOMS"); if (!e) e = "";      /* 26.12.2026: no room by its number - what runs past is known by the script (pt_belt.inl); "89,90" was: these two had no model, so no light of the studio */
                  while (*e && n < 16) { if (*e >= '0' && *e <= '9') { rooms[n++] = atoi(e); while (*e >= '0' && *e <= '9') e++; } else e++; } }
     extern int dc_room_current(void);
     const int r = dc_room_current();
@@ -4578,7 +4882,38 @@ static float    s_rl_liftm[36][3];                /* подъём записи �
  * s_rl_cont_build); 2 - запись живого обхода для сверки (команда порта room_calc), вывод как обычно */
 int g_dc_calc_on = 0;
 extern void dcvk_calc_count(int n);
+/* 25.12.2026 - THE ROOM AS READY MESHES: pt_room_mesh.inl (before md_emit; DC_STATIC_MESH). Here - what the walk above it needs */
+/* the sum of the keys of the Z-fight tables "hide" and "keep two-sided" (the order they were put in means nothing) */
+static uint64_t s_smx_zfx = 0;
+static inline uint64_t smx_zfmix(uint32_t rec, uint32_t kind) { return ((uint64_t)rec * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(kind + 1u) * 0xC2B2AE3D27D4EB4Full + (uint64_t)rec); }
+typedef struct RmCall {                                     /* a piece of the room at its place of this tick */
+    const uint8_t *mem; uint32_t tri, quad; int nt, nq;     /* its records */
+    const float *R, *TR, *D, *T; float h, ofx, ofy, wsx;    /* its matrix, the turn of the view, the projection (rl_emit_poly) */
+    int world, cls;                                         /* world_space and is_object of rl_emit_poly */
+    int lmb; const uint32_t *ids; uint32_t lm1;             /* the light of its polygons: ids[q]; or md_lmid(lmb + q) (lmb >= 0), 65535 (-2), one number lm1 (-1) */
+    const uint8_t *twm; uint32_t two;                       /* not NULL: a see-through copy another group has drawn is not drawn again (md_semi_twin): the records of twm at rec - two */
+} RmCall;
+static int rl_disc_has(uint32_t rec);                       /* 29.12.2026: a polygon of a flat piece the script spins in its own plane - the blades of a fan */
+static int rm_piece(const RmCall *A);                       /* 1 - drawn, 0 - polygon by polygon by the caller, as before */
+static const uint32_t *rm_ids_body(const uint8_t *ram, const void *map, uint32_t tri, int nt, uint32_t quad, int nq);
+static const uint32_t *rm_ids_obj(const uint8_t *ram, const void *map, uint32_t tri, int nt, uint32_t quad, int nq, const float *R, const float *TR, int plate, const float *zero);
+static int smx_bb_max(void) {   /* a see-through quad of so small a piece may be a halo turned to the camera (rl_billboard_quad, ga_is_glow) - not a still thing */
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("DC_BB_ROOM_MAXPOLY"); m = e ? atoi(e) : 2; if (m < 2) m = 2; }
+    return m;
+}
+static int s_smx_dl_on = 0, s_smx_dl_val = 0; static uint32_t s_smx_dl_rec = 0u;   /* the check (DC_STATIC_MESH=2): the duplicate's answer already asked for this polygon (it has a memory) */
+struct RmTap; static struct RmTap *s_rm_cap = NULL;         /* ... and what rl_emit_poly sends */
+static void rm_cap_push(const float *vv, int semi, uint32_t tag, const uint32_t *oct);
+static void rm_stat_print(int nticks);
+static int s_rm_log = -1; static double s_rm_bms = 0.0;     /* DC_STATIC_MESH_LOG=1: the counts, the time of the walk */
+static struct { const char *src; long n; } s_rm_by[24];     /* how many polygons a tick still go one by one, by who draws them */
+static void rm_by_note(const char *src) {
+    int i = 0; while (i < 24 && s_rm_by[i].src && s_rm_by[i].src != src) i++;
+    if (i < 24) { s_rm_by[i].src = src; s_rm_by[i].n++; }
+}
 static void rl_push_tagged(const float *vv, int semi, uint32_t tag) {
+    if (s_rm_cap) rm_cap_push(vv, semi, tag, NULL);
     if (g_dc_calc_on == 1) { dcvk_calc_count(3); return; }
     if (!tag) { dcvk_push_tri(vv, semi, 1); return; }
     const unsigned pq[3] = { tag, tag, tag };
@@ -4606,6 +4941,7 @@ static uint32_t rl_oct16(float x, float y, float z) {           /* та же у�
     return (uint32_t)(qu | (qv << 8));
 }
 static void rl_push_tagged_n(const float *vv, int semi, uint32_t tag, const uint32_t oct[3]) {
+    if (s_rm_cap) rm_cap_push(vv, semi, tag, oct);
     if (g_dc_calc_on == 1) { dcvk_calc_count(3); return; }
     const unsigned pq[3] = { (tag & 0xFFFFu) | (oct[0] << 16), (tag & 0xFFFFu) | (oct[1] << 16), (tag & 0xFFFFu) | (oct[2] << 16) };
     dcvk_pair_next(pq);
@@ -4675,9 +5011,14 @@ static int rl_tread(int bk, uint32_t gp, const float *Q, float *c, int *wrap) {
         const float sl = sqrtf(t->s[0] * t->s[0] + t->s[1] * t->s[1] + t->s[2] * t->s[2]);
         const float j[3] = { c[0] - t->s[0], c[1] - t->s[1], c[2] - t->s[2] };
         const float jl = sqrtf(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
-        if (sl > 50.f) {
+        /* 26.12.2026 (his slot 51, ST611): the throw was known only against the step before it. Met first - the step before it was not seen, or was one itself - the throw became the step: 3600 back, and the step of 400 that followed it "the
+         * throw": the walls went 3600 aside between two ticks, in every second picture. Of two moves along one line, one long and one short, the long one is the throw, whichever came first and whichever way it goes.
+         * DC_TREAD_JUMP=0 - as before */
+        static int tj = -1; if (tj < 0) { const char *e = getenv("DC_TREAD_JUMP"); tj = (e && *e == '0') ? 0 : 1; }
+        const float dj = j[0] * t->s[0] + j[1] * t->s[1] + j[2] * t->s[2], cl = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+        if (sl > (tj ? 30.f : 50.f)) {
             if (room_t && jl <= 4.f + 0.02f * sl) res = 1;                  /* ход прошлого такта (комнаты дорожки) */
-            else if (jl > 1500.f && j[0] * t->s[0] + j[1] * t->s[1] + j[2] * t->s[2] < -0.999f * jl * sl) {   /* перескок назад */
+            else if (jl > 1500.f && (tj ? fabsf(dj) : -dj) > 0.999f * jl * sl && (!tj || cl >= sl)) {   /* перескок */
                 res = 1; *wrap = 1;
                 for (int q = 0; q < 3; q++) c[q] = t->s[q];
                 static int nlog = 0;
@@ -4787,10 +5128,11 @@ static int rl_moves_with(const float *Q, const float *c, const float *Ra, const 
  * Прогон следующего такта прошлой сборки и есть прогон кадра A этой, если матрица та же: тогда берём его метку и ключ
  * (второй прогон с тем же ключом в проходе спутал бы пары). Иначе ключ новый: с солью прохода. 0 - прогона нет. */
 typedef struct { int passN; uint32_t key, tagA, tagN, gp; float M[9], t[3]; } RlPairMem;
-static RlPairMem s_rl_pm[37];                      /* 0..35 - записи таблицы, 36 - тело комнаты */
+static RlPairMem s_rl_pm[38];      /* 30.12.2026: 37 - the zero of the room (pt_belt.inl) */
+                      /* 0..35 - записи таблицы, 36 - тело комнаты */
 static uint32_t rl_ptag_of(int slot, uint32_t key0, uint32_t gp, const float *Ra, const float *Ta, const float *Rn, const float *Tn) {
     extern int g_dc_pass_id, g_dc_dma_pass;
-    if (slot < 0 || slot > 36) return 0u;
+    if (slot < 0 || slot > 37) return 0u;
     RlPairMem *m = &s_rl_pm[slot];
     if (m->passN == g_dc_pass_id && m->gp == gp) return m->tagA;
     uint32_t key, tA;
@@ -4829,6 +5171,26 @@ static int rl_pdk_on(void) {
         fprintf(stderr, "pair depth: in frames between ticks with piece pairs a polygon whose depth our walk pushed by k goes with its own "
                         "pair - the same matrices, both shifts times k (exact for its point k times further) - %s (DC_PAIR_DEPTH_PUSH=0 - "
                         "the plain pair, as before)%c", v ? "on" : "off", 10);
+    }
+    return v;
+}
+/* ⭐ 23.12.2026 - A PUSH FOR THE DRAWING ORDER ACTS ON THE DEPTH TEST ALONE, THE POINT STAYS (his slot 22, ST309, the lift and the dinosaur: "a shadow
+ * on the wall flickers"; "fix it globally"). The raster takes the polygon's point from its place on the screen and its w; the room's body under the
+ * characters (DC_SCENE_BODY_UNDER: ST309 - twice, room 84 - 15 %) and the console's painter push (op_push) were multiplied into w, and the light map, the
+ * baked contact shade, the characters' shadows, the haze of the lamps and the floor reflection were taken at a point that many times further than the
+ * wall stands. Now w goes out divided by the push and the push itself - as a factor of the depth test (gpu_vk_raster.cpp g_dcvk_room_dk): the depth of
+ * every pixel is what it was. DC_DEPTH_PUSH_ONLY=0 - through w, as before */
+extern float g_dcvk_room_dk;
+static int rl_dpo_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        /* 27.12.2026 - AND SO DOES EVERY OTHER PUSH. His words (slot 11, ST309, full rays): "the leaves flicker when the dinosaur appears". For two ticks of the swing the leaf comes to the ceiling, and the rule of a moving piece before a fixed one
+         * (mvo_*) draws it 1.5 percent nearer - through w: the point the rays (and the light map, the lamps, the reflections) take from the picture was some cm off the leaf, in the ceiling, with the tone and the light of the ceiling. The same with a twin
+         * put under its pair, another view's side, the console's order, the studio's depth. Now the whole factor of a triangle goes to the depth test and w is the depth of its own place, for every rule at once; what the test compares is the same number as
+         * before. The pairs with a factor (rl_ptag_depth, 22.11) are needed no more. Left in w: the tie-break of the room's body (up to 8), the F8 offset of a sign. =1 - the two pushes of 23.12 alone, =0 - all through w */
+        const char *e = getenv("DC_DEPTH_PUSH_ONLY"); v = (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : 2;
+        fprintf(stderr, "room depth: a push for the drawing order acts on the depth test alone, the light, the shadows, the rays and the reflections are taken at the polygon's own point - %s (DC_DEPTH_PUSH_ONLY)%c",
+                v == 2 ? "on, every push" : v ? "the room's body under the characters in a scene and the console's painter alone" : "off, as before", 10);
     }
     return v;
 }
@@ -4877,7 +5239,7 @@ static uint32_t rl_ptag_depth(uint32_t base, float k) {
 #define RL_MAXOBJ 48
 typedef struct { float R[9], TR[3], Dm[9], Dt[3]; uint32_t tri, quad; int n_tri, n_quad; int plate; float dim;
                  int ot_mode, ot_slot, ot_order; int glint; int live_k, oc_k; uint32_t ptag; int prow; int md;
-                 float cw[3]; int cwv; } RLObj;   /* cw: 01.12 ночь - камера мира куска (DC_GAME_GLOW_CAMPAIR), cwv - она есть */   /* glint: 12.10 - предмет (секция типа 2), блеск; prow: 30.10 - s_rl_prow */   /* ot_*: порядок консоли для двойников (15.09 ночь) */
+                 float cw[3]; int cwv; float pl[3]; } RLObj;   /* cw: 01.12 ночь - камера мира куска (DC_GAME_GLOW_CAMPAIR), cwv - она есть */   /* glint: 12.10 - предмет (секция типа 2), блеск; prow: 30.10 - s_rl_prow */   /* ot_*: порядок консоли для двойников (15.09 ночь) */
 static RLObj    s_rl_obj[RL_MAXOBJ];
 static int      s_rl_obj_n = 0;
 static int      s_md_live = 0;                  /* 08.11 (M4): модель рисует копию живой записи таблицы (zc: live) */
@@ -4994,6 +5356,34 @@ static uint32_t rl_piece_hash(const uint8_t *ram, uint32_t tri_ptr, int n_tri,
         for (uint32_t a = quad_ptr; a < end; a++) h = (h ^ ram[a]) * 16777619u;
     return h;
 }
+/* 25.12.2026 - WHAT A PIECE IS AS A WHOLE IS LOOKED AT ONCE. Is it a flat sheet of signs, what is its name in the list of the plates - for that every polygon of every piece of the room was read on every
+ * tick. The records of a room do not change their corners while it stands: the answer is kept for the room's data and the load. DC_ROOM_SHAPE_ONCE=0 - as before. */
+extern int g_savestate_loads;
+static uint32_t s_rrm_sig;
+static int rl_shape_once(const uint8_t *ram, uint32_t tri, int nt, uint32_t quad, int nq, uint32_t *name) {
+    typedef struct { const uint8_t *ram; uint32_t tri, quad, sig, name; int nt, nq, loads, plate, used; } Ent;
+    static Ent e[512]; static int on = -1, chk = 0;
+    if (on < 0) { const char *v = getenv("DC_ROOM_SHAPE_ONCE"); on = (v && *v == '0') ? 0 : 1; v = getenv("DC_STATIC_MESH"); chk = v && *v == '2'; }
+    if (!on) { if (name) *name = rl_piece_hash(ram, tri, nt, quad, nq); return rl_piece_is_plate(ram, tri, nt, quad, nq); }
+    uint32_t h = ((tri ^ (quad * 31u) ^ ((uint32_t)nt << 20) ^ ((uint32_t)nq << 9)) * 2654435761u) >> 23;
+    Ent *q = NULL;
+    for (int p = 0; p < 24; p++, h = (h + 1u) & 511u) {
+        q = &e[h];
+        if (!q->used || (q->ram == ram && q->tri == tri && q->quad == quad && q->nt == nt && q->nq == nq)) break;
+    }
+    if (!(q->used && q->ram == ram && q->tri == tri && q->quad == quad && q->nt == nt && q->nq == nq && q->sig == s_rrm_sig && q->loads == g_savestate_loads)) {
+        q->used = 1; q->ram = ram; q->tri = tri; q->quad = quad; q->nt = nt; q->nq = nq; q->sig = s_rrm_sig; q->loads = g_savestate_loads;
+        q->plate = rl_piece_is_plate(ram, tri, nt, quad, nq); q->name = rl_piece_hash(ram, tri, nt, quad, nq);
+    } else if (chk) {
+        static int said = 0;
+        if ((q->plate != rl_piece_is_plate(ram, tri, nt, quad, nq) || q->name != rl_piece_hash(ram, tri, nt, quad, nq)) && said++ < 40)
+            fprintf(stderr, "room mesh: DIFFERS - ST0 shape %06X (piece %d + %d): what a piece is has changed 1; plate %d, name %08X%c", tri & 0xFFFFFFu, nt, nq, q->plate, q->name, 10);
+    }
+    if (name) *name = q->name;
+    return q->plate;
+}
+static int rl_plate_of(const uint8_t *ram, uint32_t tri, int nt, uint32_t quad, int nq) { return rl_shape_once(ram, tri, nt, quad, nq, NULL); }
+static uint32_t rl_name_of(const uint8_t *ram, uint32_t tri, int nt, uint32_t quad, int nq) { uint32_t n = 0u; (void)rl_shape_once(ram, tri, nt, quad, nq, &n); return n; }
 /* the live list the F8 panel shows, rebuilt at every flush */
 static struct { uint32_t hash; int npoly, pull; } s_plview[32];
 static int      s_plview_n = 0;
@@ -5001,6 +5391,12 @@ static uint32_t s_pl_ping_hash = 0;
 static int      s_pl_ping_left = 0;
 static float    s_cur_plate_pull_units = 0.f;   /* read by rl_emit_poly */
 static float    s_rl_dim = 1.f;                 /* 14.09 вечер: множитель цвета куска (стробируемый индикатор = 0.5) */
+/* 26.12.2026 (pt_belt.inl): the paint of the piece in hand goes dark along a way: times a + g * (the corner of its model), held in 0..1 (on 2 - it alone, on the neutral paint: the light of the studio takes the place of the game's paint); s_rl_belt: 1 - a piece of the scenery that runs past, 2 - a far one, not for the lists of the walk;
+ * s_rl_ever - a piece a routine of the script keeps in motion for ever: no light of one place */
+static struct { int on; float a, g[3]; } s_rl_fd;
+static int s_rl_belt = 0, s_rl_ever = 0;
+static inline void rl_fd_put(float *r, float *g, float *b, float fd) { if (s_rl_fd.on == 2) *r = *g = *b = 128.f * fd; else { *r *= fd; *g *= fd; *b *= fd; } }
+static inline float rl_fd(float x, float y, float z) { const float f = s_rl_fd.a + s_rl_fd.g[0] * x + s_rl_fd.g[1] * y + s_rl_fd.g[2] * z; return f < 0.f ? 0.f : f > 1.f ? 1.f : f; }
 /* 15.09 (игрок, слот 3: «в дебаге постоянно что-то появляется и убирается»): списки F8
  * (плашки, группы декалей) пересобираются каждым обходом, а однополигонный кусок (индикатор)
  * после фикса сползающих ламп рисует и регистрирует только достройка, и то в кадры включённого
@@ -5107,8 +5503,10 @@ static int dcl_register(uint32_t key) {
     }
     return off;
 }
+static unsigned s_f8_ask = 0u;                    /* 25.12.2026: when the open window of F8 last asked for the list of the small polygons */
 int dc_decals_view(unsigned int* keys, int* npolys, int* offs, int max) {
     extern unsigned int SDL_GetTicks(void);
+    s_f8_ask = SDL_GetTicks() | 1u;
     unsigned now = SDL_GetTicks(); int n = 0;
     for (int i = 0; i < s_dclui_n && n < max; i++) {
         if (now - s_dclui[i].last > 1000u) continue;
@@ -5179,7 +5577,7 @@ void dc_decals_ping(unsigned int key) {
 #define ZF_MAXP  16000
 #define ZF_HN    32768
 typedef struct { uint32_t rec; float n[3]; float d; float v[4][2]; int nv; float area; int ax; uint32_t qn; int piece;
-                 int alpha; float dens; uint16_t tp, cl; int dith; int tu0, tv0, tu1, tv1; } ZfPoly;   /* 13.09: альфа-маска, плотность текселей (тексель/ед.), страница/CLUT; 14.09: дизеринг-маска */
+                 int alpha; float dens; uint16_t tp, cl; int dith; int tu0, tv0, tu1, tv1; uint32_t gp; } ZfPoly;   /* 13.09: альфа-маска, плотность текселей (тексель/ед.), страница/CLUT; 14.09: дизеринг-маска */
 static ZfPoly   s_zfp[ZF_MAXP];
 static int      s_zfp_n = 0;
 static uint32_t s_zf_key[ZF_HN];       /* адрес записи накрытого полигона, 0 = пусто */
@@ -5197,6 +5595,20 @@ static int      s_zf_pc_n = 0;
 static uint32_t s_zf_seen[ZF_HN];
 static uint8_t  s_zf_drawn[ZF_MAXP];   /* DC_ZF_DBG: полигон набора рисовался игрой */
 static int      s_zf_dirty = 0, s_zf_room_id = -2;
+/* 25.12.2026 - THE DECISIONS OF THE OVERLAPS ARE WORKED OUT ONCE, WHEN THE ROOM IS LOADED (his words: "they must all be read at once, when the game starts";
+ * "static data read in real time"). Before: the set of the polygons grew with what the picture happened to show - the pieces of the table and every polygon the
+ * game itself drew, creatures and animated things among them, each a new key - and with every new one the whole room was compared again, polygon by polygon, and
+ * its chain-link looked for again: in the first 90 walks at once, later up to twice a second for as long as the player stood there (ST60B: 106 times in 11 s,
+ * half of the time of its walk). Now the set is the data of the room - every group its bake, its table and its script know (zf_room_data in pt_room_mesh.inl) -
+ * and it is worked out before the first polygon is drawn; what the game draws adds nothing. DC_ZF_STATIC=0 - as before. */
+static int      s_zfr_ok = 0;              /* the set is the data of the room */
+static int      s_zf_cov = 0;              /* the last analysis has looked for the covered ones too (the list of F8 only) */
+static int zf_static_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ZF_STATIC"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "zfight: the overlaps of the room - %s (DC_ZF_STATIC)%c", v ? "worked out once, from its data, when it is loaded" : "again with every new polygon, as before", 10); }
+    return v;
+}
 static uint64_t s_zf_last_run = 0;
 /* ⭐ 22.10.2026 - НОВАЯ КОМНАТА ГОТОВА К ПЕРВОМУ ПОКАЗУ (игрок: «нельзя ли сразу подгружать все фиксы, глубины и так далее при
  * входе в новую комнату? в конце перехода ещё несколько кадров нужно, чтобы всё применилось - особенно с пропуском дверей»).
@@ -5268,7 +5680,7 @@ static void zf_hide_insert(uint32_t rec) {
     for (int p = 0; p < 16; p++) {
         uint32_t i = (h + (uint32_t)p) & (ZF_HN - 1);
         if (s_zf_hidekey[i] == rec) return;
-        if (s_zf_hidekey[i] == 0) { s_zf_hidekey[i] = rec; s_zf_hide_n++; return; }
+        if (s_zf_hidekey[i] == 0) { s_zf_hidekey[i] = rec; s_zf_hide_n++; s_smx_zfx ^= smx_zfmix(rec, 0u); return; }
     }
 }
 /* 15.09.2026 поздняя ночь (игрок, слот 9: «в сцене не появляется забор за солдатом»): ЛИЦО И ИЗНАНКА С РАЗНЫМИ
@@ -5302,14 +5714,15 @@ static void zf_keep_insert(uint32_t rec) {
     for (int p = 0; p < 16; p++) {
         uint32_t i = (h + (uint32_t)p) & (ZF_HN - 1);
         if (s_zf_keepkey[i] == rec) return;
-        if (s_zf_keepkey[i] == 0) { s_zf_keepkey[i] = rec; s_zf_keep_n++; return; }
+        if (s_zf_keepkey[i] == 0) { s_zf_keepkey[i] = rec; s_zf_keep_n++; s_smx_zfx ^= smx_zfmix(rec, 1u); return; }
     }
 }
 static void zf_reset_all(void) {
     memset(s_zf_key, 0, sizeof s_zf_key); memset(s_zf_seen, 0, sizeof s_zf_seen);
     memset(s_zf_hidekey, 0, sizeof s_zf_hidekey); s_zf_hide_n = 0;
     memset(s_zf_keepkey, 0, sizeof s_zf_keepkey); s_zf_keep_n = 0;
-    s_zf_n = 0; s_zfp_n = 0; s_zf_sig = 0; s_zf_dirty = 0;
+    s_smx_zfx = 0;   /* SMX */
+    s_zf_n = 0; s_zfp_n = 0; s_zf_sig = 0; s_zf_dirty = 0; s_zfr_ok = 0; s_zf_cov = 0;
 }
 static int      s_zf_show = 0;         /* F8: подсветка найденных */
 static float    s_zf_tol = -1.f;       /* DC_ZF_TOL */
@@ -5487,47 +5900,14 @@ static void zb_path(const char *name, char *out, size_t n, int dir_only) {   /* 
     else snprintf(out, n, "%szfight\\%s.txt", base, name);
 }
 /* файл комнаты -> статика в памяти (слиянием: ключи добавляются, страница рабицы из файла - записанная первой - остаётся) */
-#ifdef DCME_RELEASE   /* ME 1.08 z-fight decisions of the rooms: our data from the program (dc_pak.c) */
-#include "dc_pak.h"
-#pragma push_macro("GetFileAttributesExA")
-#undef GetFileAttributesExA
-#pragma push_macro("FILE")
-#undef FILE
-#pragma push_macro("fopen")
-#undef fopen
-#pragma push_macro("fgets")
-#undef fgets
-#pragma push_macro("fread")
-#undef fread
-#pragma push_macro("fclose")
-#undef fclose
-#pragma push_macro("_stat64")
-#undef _stat64
-#pragma push_macro("_findfirst")
-#undef _findfirst
-#pragma push_macro("_findnext")
-#undef _findnext
-#pragma push_macro("_findclose")
-#undef _findclose
-#define GetFileAttributesExA(p, lvl, fa) dcme_file_attr((p), (fa))
-#define FILE DcMemFile
-#define fopen(p, m) dc_mf_open(p)
-#define fgets(b, n, f) dc_mf_gets((b), (n), (f))
-#define fread(d, s, c, f) dc_mf_read((d), (s), (c), (f))
-#define fclose(f) dc_mf_close(f)
-#define _stat64(p, st) dcme_stat64((p), (st))
-#define _findfirst(p, fd) dcme_findfirst((p), (fd))
-#define _findnext(h, fd) dcme_findnext((h), (fd))
-#define _findclose(h) dcme_findclose(h)
-#endif
 static int zb_read(const char *name) {
     char path[640];
     zb_path(name, path, sizeof path, 0);
-    FILE *f = fopen(path, "r");
+    DcSF *f = dc_sf_open(path, "r");
     if (!f) return 0;
     char line[200];
     int n = 0;
-    while (fgets(line, sizeof line, f)) {
+    while (dc_sf_gets(line, sizeof line, f)) {
         unsigned a = 0, b = 0, c = 0;
         int wu = 0, wv = 0, sc = 0;
         if (line[0] == 'S' && sscanf(line + 1, "%u %x %d %d %d %x", &a, &b, &wu, &wv, &sc, &c) == 6 && a < 32u) {
@@ -5539,31 +5919,9 @@ static int zb_read(const char *name) {
         else if (line[0] == 'K' && sscanf(line + 1, "%x", &a) == 1) { zb_add(s_zb_keep, &s_zb_keep_n, a); n++; }
         else if (line[0] == 'C' && sscanf(line + 1, "%x %x", &a, &b) == 2) { zb_cov_add(a, b); n++; }
     }
-    fclose(f);
+    dc_sf_close(f);
     return 1;
 }
-#ifdef DCME_RELEASE   /* ME 1.08 z-fight decisions of the rooms: end */
-#undef GetFileAttributesExA
-#pragma pop_macro("GetFileAttributesExA")
-#undef FILE
-#pragma pop_macro("FILE")
-#undef fopen
-#pragma pop_macro("fopen")
-#undef fgets
-#pragma pop_macro("fgets")
-#undef fread
-#pragma pop_macro("fread")
-#undef fclose
-#pragma pop_macro("fclose")
-#undef _stat64
-#pragma pop_macro("_stat64")
-#undef _findfirst
-#pragma pop_macro("_findfirst")
-#undef _findnext
-#pragma pop_macro("_findnext")
-#undef _findclose
-#pragma pop_macro("_findclose")
-#endif
 #ifndef DCME_RELEASE
 static void zb_write(void) {                              /* только дев: статика комнаты -> её файл (слиянием с файлом) */
     if (!s_zb_name[0] || !s_zb_dirty) return;
@@ -5593,7 +5951,7 @@ static void zb_write(void) {                              /* только дев
         fprintf(stderr, "zfight bake: %s - could not write %s%c", s_zb_name, path, 10);
         return;
     }
-    s_zb_file = 1;
+    s_zb_file = 1; dc_store_touch(path);
     fprintf(stderr, "zfight bake: %s - written to %s: %d chain-link pages, %d hidden grates, %d two-sided, %d covered%c",
             s_zb_name, path, s_zb_sub_n, s_zb_hide_n, s_zb_keep_n, s_zb_cov_n, 10);
 }
@@ -5864,6 +6222,54 @@ static int rsub_walk(const uint8_t *b, uint32_t len, RsubRecFn fn, void *ctx) {
     return (int)ng;
 }
 
+/* 24.12.2026: THE SKY IS A PICTURE ABOVE THE ROOM, NOT A PART OF IT (the player: "separate the sky ... it must not count in the ray tracing ... and in the light as a whole it must not count. It must be as in
+ * the original, about the same tone, and that is all ... no separate shines on it"). In 13 rooms it is one group of polygons, a dome from one edge of the game's coordinates to the other (x from below -30000 to
+ * above 30000); no other group of the game goes so far. Its polygons are drawn with the bit 2048 of the flags (dc_raster.frag F_SKY) and without a number of the light map: a texel x the colours of its corners,
+ * as the game draws it. No light, no shadow, no shade of the corners falls on it; the rays do not have it (pt_rt_room.inl), and the mean light of the room is counted without it (gpu_vk_raster.cpp lmst_read).
+ * DC_SKY_LIT=1 - the picture as before */
+#define SKY_X 30000
+typedef struct { uint32_t a, b; int nt, nq; } SkyRange;               /* the records of such a group: from a up to b */
+static struct { SkyRange r[8]; int n; uint32_t sig; } s_sky[2];       /* 0 - the room in the memory of the game, 1 - the block of the room shown in its place (s_rsub_mem) */
+int dc_sky_lit(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_SKY_LIT"); v = (e && *e == '1') ? 1 : 0;
+                 fprintf(stderr, "sky: the dome of the sky %s (DC_SKY_LIT=1 - as before)%c", v ? "takes the light of the room" : "is drawn as the game paints it - no light, no shadow, no ray", 10); }
+    return v;
+}
+static void sky_sync(const uint8_t *ram) {                            /* once a walk: the groups from the first on; looked through again when they are others */
+    for (int w = 0; w < 2; w++) {
+        const uint32_t base = w ? RSUB_BASE : RRM_BASE, len = w ? s_rsub_len : 0x100000u; const uint8_t *b = w ? s_rsub_mem : ram;
+        if (!b || len < 64u) { s_sky[w].n = 0; s_sky[w].sig = 0u; continue; }
+        b += base;
+        uint32_t sig = 2166136261u;
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass) { if (sig == s_sky[w].sig) break; s_sky[w].sig = sig; s_sky[w].n = 0; }
+            for (uint32_t a = 0x1Cu; a + 12u <= len;) {
+                const uint32_t tri = rrm_u32(b, a), quad = rrm_u32(b, a + 4u), nt = rrm_u16(b, a + 8u), nq = rrm_u16(b, a + 10u), t0 = a + 12u, q0 = t0 + nt * 40u, end = q0 + nq * 52u;
+                if (tri != RRM_VADDR + t0 || quad != RRM_VADDR + q0 || !(nt + nq) || nt + nq > 8000u || end > len) break;
+                if (!pass) {                                          /* how many, its first corner and the last one */
+                    sig = (sig ^ (nt | (nq << 16))) * 16777619u; sig = (sig ^ rrm_u32(b, t0)) * 16777619u; sig = (sig ^ rrm_u32(b, end - (nq ? 28u : 24u))) * 16777619u; sig ^= sig >> 15;
+                } else {
+                    int lo = 0, hi = 0;
+                    for (uint32_t i = 0; i < nt; i++) for (uint32_t k = 0; k < 3u; k++) { const int x = rrm_s16(b, t0 + i * 40u + k * 8u); if (x < lo) lo = x; if (x > hi) hi = x; }
+                    for (uint32_t i = 0; i < nq; i++) for (uint32_t k = 0; k < 4u; k++) { const int x = rrm_s16(b, q0 + i * 52u + k * 8u); if (x < lo) lo = x; if (x > hi) hi = x; }
+                    if (lo < -SKY_X && hi > SKY_X && s_sky[w].n < 8) { SkyRange *r = &s_sky[w].r[s_sky[w].n++]; r->a = base + t0; r->b = base + end; r->nt = (int)nt; r->nq = (int)nq; }
+                }
+                a = end;
+            }
+            if (pass && s_sky[w].n) {
+                static uint32_t said[64]; static int ns = 0; int f = 0; for (int q = 0; q < ns; q++) if (said[q] == sig) f = 1;
+                if (!f && ns < 64) { said[ns++] = sig; fprintf(stderr, "sky: the dome of this room - %d polygons at %06X%s%c", s_sky[w].r[0].nt + s_sky[w].r[0].nq, (unsigned)(s_sky[w].r[0].a - 12u), w ? " of the block of its source" : "", 10); }
+            }
+        }
+    }
+}
+static int sky_rec(const uint8_t *mem, uint32_t rec) {                /* the record of a polygon belongs to the dome */
+    const int w = s_rsub_mem && mem == s_rsub_mem; const uint32_t r = w ? rec : rec & 0x1FFFFFu;
+    for (int i = 0; i < s_sky[w].n; i++) if (r >= s_sky[w].r[i].a && r < s_sky[w].r[i].b) return 1;
+    return 0;
+}
+
 static uint64_t rsub_key(const uint8_t *r, int nv) {
     uint64_t h = 1469598103934665603ull ^ (uint64_t)nv;
     uint32_t sz = (nv == 3) ? 40u : 52u;
@@ -6053,6 +6459,7 @@ static const uint8_t *zf_vptr(uint32_t addr, int nv) {
     const uint8_t *ram = memory_get_ram_ptr();
     return ram ? ram + p : NULL;
 }
+static uint32_t s_zf_gp_now = 0u;                 /* 25.12.2026: the group being read (DC_ZF_DBG tells it) */
 static void zf_add_poly(const uint8_t *vp, int nv, int piece) {
     if (s_zfp_n >= ZF_MAXP || !vp) return;
     uint32_t rec = zf_vkey(vp, nv);
@@ -6078,7 +6485,7 @@ static void zf_add_poly(const uint8_t *vp, int nv, int piece) {
     nx /= nl; ny /= nl; nz /= nl;
     if (nz < 0.f || (nz == 0.f && (ny < 0.f || (ny == 0.f && nx < 0.f)))) { nx = -nx; ny = -ny; nz = -nz; }
     ZfPoly *p = &s_zfp[s_zfp_n];
-    p->rec = rec; p->nv = nv; p->piece = piece;
+    p->rec = rec; p->nv = nv; p->piece = piece; p->gp = s_zf_gp_now;
     p->n[0] = nx; p->n[1] = ny; p->n[2] = nz;
     p->d = nx * m[0][0] + ny * m[0][1] + nz * m[0][2];
     float ax_ = fabsf(nx), ay_ = fabsf(ny), az_ = fabsf(nz);
@@ -6149,6 +6556,7 @@ static void zf_note_v(const uint8_t *vp, int nv) {
     extern int dc_room_current(void);
     int room = dc_room_current();
     if (room != s_zf_room_id) { zf_reset_all(); s_zf_room_id = room; zb_room_enter(room); }   /* 12.12: DC_ZF_BAKE */
+    if (s_zfr_ok) return;                                      /* 25.12.2026: the set is the data of the room */
     zf_add_poly(vp, nv, 0);
 }
 static void zf_analyze(void) {
@@ -6156,11 +6564,15 @@ static void zf_analyze(void) {
     memset(s_zf_key, 0, sizeof s_zf_key);
     memset(s_zf_hidekey, 0, sizeof s_zf_hidekey); s_zf_hide_n = 0; s_zf_hide_dith_n = 0;
     memset(s_zf_keepkey, 0, sizeof s_zf_keepkey); s_zf_keep_n = 0;
+    s_smx_zfx = 0;   /* SMX */
     s_zf_n = 0;
     zb_pre();                                     /* 12.12: решения комнаты из её статики (DC_ZF_BAKE) */
     s_zf_room_polys = s_zfp_n;
     qsort(s_zfp, (size_t)s_zfp_n, sizeof s_zfp[0], zf_cmp);
     const float tol = s_zf_tol;
+    static int zdbg = -1; if (zdbg < 0) { const char *e = getenv("DC_ZF_DBG"); zdbg = (e && *e == '1') ? 1 : 0; }
+    const int cov_all = !s_zfr_ok || s_zf_show || zdbg || zb_new_env();      /* 25.12.2026: a solid polygon under another one means nothing here - its list is for F8; only the grates have something to decide */
+    s_zf_cov = cov_all;
     int i0 = 0;
     while (i0 < s_zfp_n) {
         int i1 = i0;
@@ -6168,6 +6580,7 @@ static void zf_analyze(void) {
         /* группа одной нормали, отсортирована по d */
         for (int a = i0; a < i1; a++) {
             ZfPoly *P = &s_zfp[a];
+            if (!cov_all && !P->alpha) continue;
             float aP = fabsf(P->area);
             for (int b = i0; b < i1; b++) {
                 if (b == a) continue;
@@ -6320,6 +6733,7 @@ static void zf_analyze(void) {
                 if (ox > 0.f && oy > 0.f) { covered += ox * oy; why = 2; if (twin && ntw < 16) twins[ntw++] = Q->rec; }
             }
             { static int dd2 = -1; if (dd2 < 0) { const char *e = getenv("DC_ZF_DBG"); dd2 = (e && *e == '1') ? 1 : 0; }
+              if (dd2 && (whole || covered > 0.f)) { fprintf(stderr, "zfight: under it %08X of group %06X piece %d, over it:", P->rec, P->gp & 0xFFFFFFu, P->piece); for (int b = 0; b < s_zfp_n; b++) { const ZfPoly *Q = &s_zfp[b]; if (b != a && Q->alpha && !Q->dith && Q->ax == P->ax && fabsf(P->n[0]*Q->n[0] + P->n[1]*Q->n[1] + P->n[2]*Q->n[2]) >= 0.95f && fabsf(fabsf(P->d) - fabsf(Q->d)) <= gap) fprintf(stderr, " %08X/%06X/%d", Q->rec, Q->gp & 0xFFFFFFu, Q->piece); } fprintf(stderr, "%c", 10); }
               if (dd2 && (whole || covered > 0.f)) fprintf(stderr, "zfight: underlay %08X tp %04X dens %.3f bbox %.0f covered %.0f (%.0f%%) whole %d why %d%c", P->rec, P->tp, P->dens, pbb, covered, 100.f * covered / pbb, whole, why, 10);
               if (dd2 && P->dith && !whole && covered <= 0.f) {   /* почему не нашлась пара: ближайший по плоскости альфа-полигон */
                   const ZfPoly *B = NULL; float bd = 1e9f;
@@ -6336,8 +6750,11 @@ static void zf_analyze(void) {
         }
     }
     zb_take();                                    /* 12.12: новые решения - в статику комнаты (DC_ZF_BAKE) */
-    fprintf(stderr, "zfight: room analysed - %d polygons, %d covered, %d hidden grates (%d of them dither twins; tol %.0f); %d two-sided from front/back pairs%c",
-            s_zfp_n, s_zf_n, s_zf_hide_n, s_zf_hide_dith_n, tol, s_zf_keep_n, 10);
+    { uint32_t pgh = 2166136261u;
+      for (int i = 0; i < 32; i++) if (s_subst[i].valid) { const uint32_t q[5] = { (uint32_t)i, s_subst[i].cl, (uint32_t)s_subst[i].wu, (uint32_t)s_subst[i].wv, (uint32_t)s_subst[i].scale4 }; for (int k = 0; k < 5; k++) pgh = (pgh ^ q[k]) * 16777619u; }
+      fprintf(stderr, "zfight: room analysed - %d polygons, %d covered%s, %d hidden grates (%d of them dither twins; tol %.0f); %d two-sided from front/back pairs; room %s, decisions %016llX, pages %08X%s%c",
+            s_zfp_n, s_zf_n, cov_all ? "" : " (not looked for)", s_zf_hide_n, s_zf_hide_dith_n, tol, s_zf_keep_n, dc_room_name(s_zf_room_id) ? dc_room_name(s_zf_room_id) : "?", (unsigned long long)s_smx_zfx, pgh,
+            s_zfr_ok ? " - once, from its data" : "", 10); }
     /* 14.09: дизеринг-решётки БЕЗ двойника — почему: ближайшая по плоскости
      * альфа-решётка той же нормали (Δd, кусок, площади, вершины внутри?) */
     { static int dd = -1;
@@ -6408,11 +6825,22 @@ static void zf_walk_end(const uint8_t *ram) {
     zf_env();
     int room = dc_room_current();
     if (room != s_zf_room_id) { zf_reset_all(); s_zf_room_id = room; zb_room_enter(room); }   /* 12.12: DC_ZF_BAKE */
+    if (s_zfr_ok) {                                            /* 25.12.2026: worked out when the room was loaded; again only when F8 asks for its list or its switch is turned */
+        if (s_zf_dirty > 0 || (s_zf_show && !s_zf_cov)) { zf_analyze(); s_zf_dirty = 0; }
+        s_zf_pc_n = 0; zb_tick();
+        return;
+    }
     uint32_t sig = 2166136261u;
     for (int i = 0; i < s_zf_pc_n; i++) {
         sig = (sig ^ s_zf_pc[i].tri) * 16777619u;  sig = (sig ^ (uint32_t)s_zf_pc[i].ntri) * 16777619u;
         sig = (sig ^ s_zf_pc[i].quad) * 16777619u; sig = (sig ^ (uint32_t)s_zf_pc[i].nquad) * 16777619u;
     }
+    { static int zd = -1; static int zn = 0;   /* SMX, временно: какие куски меняют состав от такта к такту (DC_SMX_ZFDBG=1) */
+      if (zd < 0) { const char *e = getenv("DC_SMX_ZFDBG"); zd = (e && *e == '1') ? 1 : 0; }
+      if (zd && s_zf_pc_n > 0 && sig != s_zf_sig && zn < 8) { zn++;
+          fprintf(stderr, "smx zfdbg: pieces %d sig %08X (was %08X):", s_zf_pc_n, sig, s_zf_sig);
+          for (int i = 0; i < s_zf_pc_n && i < 120; i++) fprintf(stderr, " %06X/%d/%d", s_zf_pc[i].tri & 0xFFFFFFu, s_zf_pc[i].ntri, s_zf_pc[i].nquad);
+          fprintf(stderr, "%c", 10); } }
     if (s_zf_pc_n > 0 && sig != s_zf_sig) { s_zf_sig = sig; zf_gather_pieces(ram); }
     if (s_zf_dirty > 0 && ((s_frame_count - s_zf_last_run) >= 30ull || rs_fresh())) {   /* 22.10: новая комната - сразу */
         s_zf_last_run = s_frame_count; s_zf_dirty = 0;
@@ -6745,13 +7173,209 @@ static int   bk_game_depth_live(void);                          /* ⭐ 01.12 н�
 static int   bk_game_depth(uint32_t rec, const uint8_t *vp, uint32_t key, int nv, const float *fx, const float *fy, const float *w, float *amt);
 static int   bk_nogpick_on(void);
 static int   bk_nodecal_on(void);                               /* 16.11 ночь, позже: сдвиги групп наклеек F8 молчат у полигонов запекания */
+/* ⭐ 13.12.2026 вечер, ночь - ПОЛИГОНЫ ИГРЫ В ОДНОЙ ПЛОСКОСТИ: СВЕРХУ ТОТ, КОГО КОНСОЛЬ РИСУЕТ ПОЗЖЕ (игрок, слот 1 ST10D:
+ * «Вот эта дверь, на ней есть Z-Fighting... надписи на двери с самой дверью. Нужно немного офсетнуть эту табличку. Сделать
+ * пуш, собственно, физически»). Разбор (WORKS\WORK_2026-12-13_SLOTS\README_slots01.md, замеры s01\evidence c7-c11): в сцене двери ворота
+ * рисует сама игра своей моделью двери, которой нет в бейке студии. В плоскости z -10 модели 8 непрозрачных квадов рабицы
+ * встык (без наложения) и табличка 7EAD0501: она больше любого квада, лежит на четырёх сразу и рисуется после всех восьми -
+ * консоль кладёт её поверх. У нас глубина у них одна - спор. Набор разбора z-fight (zf_analyze) тут не помогает: в сцене
+ * двери игра уже в следующей комнате, обход комнаты не идёт (замер 13.12: set=60/0).
+ * ПРАВИЛО (проверка при рисовании, кадр за кадром: порядок команд видеочипа и есть порядок консоли). Полигон записи,
+ * который рисует игра, лежит в плоскости полигонов записей, которые игра нарисовала РАНЬШЕ в этом же кадре (нормали до
+ * 3.6 градуса, расстояние до DC_ZF_TOL), и перекрывает их по площади (не меньше 16 ед² и 1 % меньшего: стык краями не
+ * в счёт; та же площадь на том же месте, 95 % большего, - двойник, не в счёт), и НА ЭКРАНЕ: их полигоны на экране
+ * перекрываются (не меньше 0,25 пикселя² и 1 % меньшего) и в месте перекрытия у них одна глубина (разница не больше слоя
+ * консоли; 1/w плоского полигона линейна по x, y экрана) - ровно условие спора z-буфера. Без глубины у вершин - не двигать.
+ * Проверка по экрану отсекает копии одной заготовки, которые игра рисует одной моделью в разных местах кадра (обход 8 сейвов
+ * 13.12: полупрозрачный квад 4494649B рисуется 3 раза за кадр, копии в пространстве модели совпадали на 94 % и поднимались
+ * одна над другой). Если всё так - консоль рисует его поверх, и он
+ * придвигается к глазу на слой консоли выше самого высокого из них (zc_shift_units: тот же физический сдвиг вершин
+ * вдоль луча взгляда, что у порядка консоли: на экране ничего не сдвигается, зазоров нет; не выше ZCL_MAXLV).
+ * Первая версия вечера брала только полигон целиком внутри большего - табличка на четырёх квадах туда не попадала.
+ * Кадр - счётчик смен экрана (gpu_flip_seq). Свой слой порядка консоли у полигона - остаётся он. Выключатель консоли F8
+ * (console) выключает и это. DC_ZF_COVER_LIFT=0 - как было; DC_ZF_COVER_LOG=1 - журнал каждого подъёма. */
+static int zcl_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_ZF_COVER_LIFT"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "zfight cover lift: a game polygon drawn after game polygons in its plane that it overlaps (not just at the edges, "
+                        "and on screen at the same depth) "
+                        "is moved one console layer to the eye above the highest of them (the console draws the later one on top) - %s "
+                        "(DC_ZF_COVER_LIFT)%c", v ? "on" : "off, as before", 10);
+    }
+    return v;
+}
+static int zc_clip(const float (*subj)[2], int ns, const float (*clip)[2], int nc, float (*out)[2]);   /* ниже, у набора zc_* */
+#define ZCL_MAXE  4096
+#define ZCL_HB    2048
+#define ZCL_MAXLV 3
+typedef struct { float n[3], d, v[4][2], sarea, area, s[4][2], ssa; double pa, pb, pc; uint32_t key; int nv, ax, next, lv, sw; } ZclE;
+static ZclE     s_zcl_e[ZCL_MAXE];
+static int      s_zcl_en = 0;
+static int      s_zcl_head[ZCL_HB];
+static uint32_t s_zcl_hgen[ZCL_HB];
+static uint32_t s_zcl_cur = 0;
+static uint32_t zcl_bucket(uint32_t qn, int db) { return ((qn * 2654435761u) ^ ((uint32_t)db * 40503u)) & (ZCL_HB - 1); }
+static void zcl_proj(const float *a, int ax, float *o) {
+    if (ax == 0)      { o[0] = a[1]; o[1] = a[2]; }
+    else if (ax == 1) { o[0] = a[2]; o[1] = a[0]; }
+    else              { o[0] = a[0]; o[1] = a[1]; }
+}
+/* 1/w плоского полигона линейна по экрану: 1/w = pa*x + pb*y + pc (наименьшие квадраты по вершинам, у треугольника - точно);
+ * 0 - на экране вырожден */
+static int zcl_plane(const float (*s)[2], const double *iw, int n, double *pa, double *pb, double *pc) {
+    double cx = 0.0, cy = 0.0, ci = 0.0;
+    for (int k = 0; k < n; k++) { cx += s[k][0]; cy += s[k][1]; ci += iw[k]; }
+    cx /= (double)n; cy /= (double)n; ci /= (double)n;
+    double sxx = 0.0, sxy = 0.0, syy = 0.0, sxi = 0.0, syi = 0.0;
+    for (int k = 0; k < n; k++) {
+        const double x = s[k][0] - cx, y = s[k][1] - cy, i = iw[k] - ci;
+        sxx += x * x; sxy += x * y; syy += y * y; sxi += x * i; syi += y * i;
+    }
+    const double det = sxx * syy - sxy * sxy;
+    if (!(fabs(det) > 1e-6)) return 0;
+    *pa = (sxi * syy - syi * sxy) / det; *pb = (syi * sxx - sxi * sxy) / det; *pc = ci - *pa * cx - *pb * cy;
+    return 1;
+}
+static int zcl_level(const uint8_t *vp, int nv, uint32_t pkey, const float *fx, const float *fy, const float *w, int have_w) {
+    /* слой консоли к глазу, 0 - не двигать; fx, fy, w - экран и глубина вершин в порядке команды видеочипа */
+    extern uint64_t gpu_flip_seq(void);
+    const uint32_t g = (uint32_t)gpu_flip_seq() + 1u;
+    /* 20.12.2026: the buckets' generation is our own counter, not the flip counter itself. A quick load puts the flip
+     * counter back to the save's value (it is in the save), a value this run has already had: the buckets filled in that
+     * earlier frame counted as this frame's, their heads pointed at records of the new frame and a record got linked to
+     * itself - the walk below never ended (the game hung on the load, his slot 15 in ST404). DC_ZF_COVER_GEN=0 - as before. */
+    static int zgen = -1;
+    static uint32_t zseen = 0;
+    if (zgen < 0) { const char *e = getenv("DC_ZF_COVER_GEN"); zgen = (e && *e == '0') ? 0 : 1; }
+    if (!zgen) { if (g != s_zcl_cur) { s_zcl_cur = g ? g : 1u; s_zcl_en = 0; } }
+    else if (g != zseen || !s_zcl_cur) {
+        zseen = g; s_zcl_en = 0;
+        if (++s_zcl_cur == 0u) { s_zcl_cur = 1u; memset(s_zcl_hgen, 0, sizeof s_zcl_hgen); }
+    }
+    static const int ord4[4] = { 0, 1, 3, 2 }, ord3[3] = { 0, 1, 2 };
+    const int *ord = (nv == 4) ? ord4 : ord3;
+    float m[4][3];
+    for (int k = 0; k < nv; k++) {                                     /* обход по контуру (у квада полоса 0,1,3,2) */
+        const uint8_t *q = vp + ord[k] * 8;
+        m[k][0] = (float)(int16_t)(q[0] | (q[1] << 8)); m[k][1] = (float)(int16_t)(q[2] | (q[3] << 8)); m[k][2] = (float)(int16_t)(q[4] | (q[5] << 8));
+    }
+    /* экран: контур в том же обходе и плоскость 1/w (вершина за камерой или на ней - экран не судим, подъёма нет) */
+    float sr[4][2], ssa = 0.f;
+    double spa = 0.0, spb = 0.0, spc = 0.0;
+    int sw = 0;
+    if (have_w && fx && fy && w) {
+        double iw[4];
+        int okw = 1;
+        for (int k = 0; k < nv; k++) {
+            sr[k][0] = fx[ord[k]]; sr[k][1] = fy[ord[k]];
+            if (!(w[ord[k]] >= 1.f)) { okw = 0; iw[k] = 0.0; } else iw[k] = 1.0 / (double)w[ord[k]];
+        }
+        for (int k = 0; k < nv; k++) ssa += sr[k][0] * sr[(k + 1) % nv][1] - sr[(k + 1) % nv][0] * sr[k][1];
+        ssa = fabsf(ssa) * 0.5f;
+        if (okw && ssa >= 0.25f) sw = zcl_plane((const float (*)[2])sr, iw, nv, &spa, &spb, &spc);
+    }
+    float nx = 0.f, ny = 0.f, nz = 0.f;
+    for (int i = 0; i < nv; i++) {
+        const float *a = m[i], *c = m[(i + 1) % nv];
+        nx += (a[1] - c[1]) * (a[2] + c[2]); ny += (a[2] - c[2]) * (a[0] + c[0]); nz += (a[0] - c[0]) * (a[1] + c[1]);
+    }
+    const float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (nl < 1e-3f) return 0;                                          /* вырожденный */
+    nx /= nl; ny /= nl; nz /= nl;
+    if (nz < 0.f || (nz == 0.f && (ny < 0.f || (ny == 0.f && nx < 0.f)))) { nx = -nx; ny = -ny; nz = -nz; }
+    const float d = nx * m[0][0] + ny * m[0][1] + nz * m[0][2], area = 0.5f * nl;
+    const float ax_ = fabsf(nx), ay_ = fabsf(ny), az_ = fabsf(nz);
+    const int ax = (ax_ >= ay_ && ax_ >= az_) ? 0 : (ay_ >= az_ ? 1 : 2);
+    const uint32_t qn = ((uint32_t)((int)lroundf(nx * 32.f) + 40)) | ((uint32_t)((int)lroundf(ny * 32.f) + 40) << 8) |
+                        ((uint32_t)((int)lroundf(nz * 32.f) + 40) << 16);
+    const int db = (int)floorf(d / 8.f);
+    zf_env();
+    const float tol = s_zf_tol;
+    static int lg = -1;
+    if (lg < 0) { const char *e = getenv("DC_ZF_COVER_LOG"); lg = (e && *e == '1') ? 1 : 0; }
+    int lv = 0; uint32_t by = 0; float share = 0.f, sshare = 0.f;
+    float ring[4][2], cut[16][2], scut[16][2];
+    for (int dd = -1; dd <= 1; dd++) {
+        const uint32_t h = zcl_bucket(qn, db + dd);
+        if (s_zcl_hgen[h] != s_zcl_cur) continue;
+        for (int j = s_zcl_head[h]; j >= 0; j = s_zcl_e[j].next) {
+            const ZclE *Q = &s_zcl_e[j];
+            if (Q->lv + 1 <= lv) continue;                             /* выше уже найденного не поднимет */
+            if (fabsf(Q->d - d) > tol) continue;
+            if (Q->n[0] * nx + Q->n[1] * ny + Q->n[2] * nz < 0.998f) continue;
+            for (int k = 0; k < nv; k++) zcl_proj(m[k], Q->ax, ring[k]);   /* оба - в проекции Q */
+            float sp = 0.f;
+            for (int k = 0; k < nv; k++) sp += ring[k][0] * ring[(k + 1) % nv][1] - ring[(k + 1) % nv][0] * ring[k][1];
+            sp = fabsf(sp) * 0.5f;
+            const float sq = fabsf(Q->sarea);
+            const int nc = zc_clip((const float (*)[2])ring, nv, (const float (*)[2])Q->v, Q->nv, cut);
+            if (nc < 3) continue;
+            float ar = 0.f;
+            for (int k = 0; k < nc; k++) ar += cut[k][0] * cut[(k + 1) % nc][1] - cut[(k + 1) % nc][0] * cut[k][1];
+            ar = fabsf(ar) * 0.5f;
+            const float amin = sp < sq ? sp : sq, amax = sp < sq ? sq : sp;
+            if (ar < 16.f || ar < 0.01f * amin) continue;              /* стык краями, не наложение */
+            if (ar >= 0.95f * amax) continue;                          /* та же площадь на том же месте - двойник, не сюда */
+            /* на экране: перекрываются и в месте перекрытия одна глубина (условие спора z-буфера) */
+            if (!sw || !Q->sw) continue;
+            const int ns = zc_clip((const float (*)[2])sr, nv, (const float (*)[2])Q->s, Q->nv, scut);
+            if (ns < 3) continue;                                      /* в разных местах экрана - копии одной заготовки */
+            float as = 0.f;
+            for (int k = 0; k < ns; k++) as += scut[k][0] * scut[(k + 1) % ns][1] - scut[(k + 1) % ns][0] * scut[k][1];
+            as = fabsf(as) * 0.5f;
+            const float smin = ssa < Q->ssa ? ssa : Q->ssa;
+            if (as < 0.25f || as < 0.01f * smin) continue;            /* на экране только краями */
+            int same = 1;
+            for (int k = 0; k < ns && same; k++) {
+                const double ip = spa * scut[k][0] + spb * scut[k][1] + spc, iq = Q->pa * scut[k][0] + Q->pb * scut[k][1] + Q->pc;
+                if (!(ip > 0.0 && iq > 0.0)) { same = 0; break; }
+                const double wp = 1.0 / ip, wq = 1.0 / iq;
+                if (fabs(wp - wq) > (double)zc_shift_units(1, 0, (float)wq)) same = 0;   /* дальше слоя консоли - решает z-буфер */
+            }
+            if (!same) continue;
+            lv = Q->lv + 1; by = Q->key; share = amin > 0.f ? ar / amin : 0.f; sshare = smin > 0.f ? as / smin : 0.f;
+        }
+    }
+    if (lv > ZCL_MAXLV) lv = ZCL_MAXLV;
+    if (lv) {
+        static uint32_t logged[64]; static int nlog = 0;
+        int seen = 0;
+        for (int i = 0; i < nlog; i++) if (logged[i] == pkey) { seen = 1; break; }
+        if ((!seen && nlog < 64) || lg) {
+            if (!seen && nlog < 64) logged[nlog++] = pkey;
+            static long nl3 = 0;
+            if (nl3++ < 400) fprintf(stderr, "zfight cover lift: f%u game polygon %08X to console layer %d - it overlaps %08X drawn "
+                                             "before it in the same plane (%.0f%% of the smaller), on screen at the same depth (%.0f%%)%c",
+                                     (unsigned)(g - 1u), (unsigned)pkey, lv, (unsigned)by, share * 100.f, sshare * 100.f, 10);
+        }
+    }
+    if (s_zcl_en < ZCL_MAXE) {                                         /* нарисован в этом кадре */
+        ZclE *E = &s_zcl_e[s_zcl_en];
+        E->n[0] = nx; E->n[1] = ny; E->n[2] = nz; E->d = d; E->area = area; E->key = pkey; E->nv = nv; E->ax = ax;
+        { const int kl = zc_key_level(pkey); E->lv = (kl > 0) ? kl : lv; }   /* слой, который он получит (свой слой порядка консоли - он) */
+        float sa = 0.f;
+        for (int k = 0; k < nv; k++) zcl_proj(m[k], ax, E->v[k]);
+        for (int k = 0; k < nv; k++) { const float *a = E->v[k], *c = E->v[(k + 1) % nv]; sa += a[0] * c[1] - c[0] * a[1]; }
+        E->sarea = sa * 0.5f;
+        E->sw = sw; E->ssa = ssa; E->pa = spa; E->pb = spb; E->pc = spc;
+        if (sw) for (int k = 0; k < nv; k++) { E->s[k][0] = sr[k][0]; E->s[k][1] = sr[k][1]; }
+        if (fabsf(E->sarea) >= 1.f) {
+            const uint32_t h = zcl_bucket(qn, db);
+            if (s_zcl_hgen[h] != s_zcl_cur) { s_zcl_hgen[h] = s_zcl_cur; s_zcl_head[h] = -1; }
+            E->next = s_zcl_head[h]; s_zcl_head[h] = s_zcl_en; s_zcl_en++;
+        }
+    }
+    return lv;
+}
 int dc_zf_active(void) {
     zf_env();
     zfs_load();                                  /* 15.09: выбранные в F8 — сразу при запуске, не с первого открытия панели */
     zfs_room_tick();                             /* 17.09 день: комната для списка F8 (раз на кадр) */
     return s_zf_show || s_zfs_n > 0 || s_zf_pick_req || s_zf_ping_left > 0 || s_zf_hide_n > 0 ||
            zc_active() ||                        /* 16.09: выдвинутые по порядку консоли — и в сценах, где комнату рисует игра */
-           bk_game_depth_live();                 /* ⭐ 01.12 ночь: метки сдвига запекания студии у полигонов, которые рисует игра */
+           bk_game_depth_live() ||               /* ⭐ 01.12 ночь: метки сдвига запекания студии у полигонов, которые рисует игра */
+           (zcl_on() && zc_on_get());            /* ⭐ 13.12 вечер: полигон игры поверх нарисованных раньше в его плоскости (DC_ZF_COVER_LIFT) */
 }
 /* 15.09 поздняя ночь: NCLIP (gte.cpp) на родной камере — полигон, чьи вершины грузились с адреса src (начало записи
  * или её копии в скретчпаде), оставшийся из пары лицо/изнанка (s_zf_keepkey)? Число вершин NCLIP не
@@ -6806,6 +7430,9 @@ int dc_zf_game_poly(uint32_t rec, int nv, const float *fx, const float *fy,
     if (si >= 0) sh += (float)s_zfs[si].off;
     /* 16.09: выдвинутый по порядку консоли (ключ по содержимому — запись та же, что у эмиттера) */
     int zlv = zc_on_get() ? zc_key_level(pkey) : 0;
+    /* ⭐ 13.12.2026 вечер, ночь: перекрывает полигоны игры в своей плоскости, нарисованные раньше в этом кадре, - на слой консоли
+     * выше них (разбор у zcl_on); у кого уже есть свой слой порядка консоли - остаётся он */
+    if (zc_on_get() && zcl_on()) { const int cl = zcl_level(vp, nv, pkey, fx, fy, w, have_w); if (zlv <= 0 && cl > 0) zlv = cl; }
     float zsh = 0.f;
     if (zlv > 0 && have_w) { float dep = 0.f; for (int i = 0; i < nv; i++) dep += w[i]; zsh = zc_shift_units(zlv, 0, dep / (float)nv); sh += zsh; }
     /* ⭐ 01.12.2026 ночь: решение глубины запекания студии (метка pull / push) - и у полигона, который рисует сама игра (разбор у
@@ -6918,27 +7545,47 @@ static int      s_rl_lamp_k = -1;               /* слот голоса кам�
 static uint32_t s_rl_lamp_gp = 0u;
 static int      s_rl_lamp_mode = 0;             /* 0 - перенос крупнейшего, 1 - одно тело (его перенос), 2 - камера мира голосом */
 static float    s_rl_lamp_tshare = 1.f, s_rl_lamp_cshare = 1.f;
+static uint8_t s_lcv_tn[RL_LCV_N]; static float s_lcv_tol[RL_LCV_N];      /* 29.12.2026: the piece is turned by its record; how far its camera may be off */
 static void rl_lcv_add_raw(int k, uint32_t gp, long w, const float *R, const float *T, const float *C) {
     if (s_lcv_n >= RL_LCV_N || w <= 0) return;
     const int i = s_lcv_n++;
-    s_lcv_w[i] = (float)w; s_lcv_k[i] = k; s_lcv_gp[i] = gp;
+    s_lcv_w[i] = (float)w; s_lcv_k[i] = k; s_lcv_gp[i] = gp; s_lcv_tn[i] = 0; s_lcv_tol[i] = 0.f;
     for (int q = 0; q < 9; q++) s_lcv_R[i][q] = R[q];
     for (int q = 0; q < 3; q++) { s_lcv_T[i][q] = T[q]; s_lcv_C[i][q] = C[q]; }
 }
+/* 29.12.2026, night. His words (slot 59, the boat, the scene before the fight and the fight): "the light at the switches of the scenes and the shots blinks and changes a little". A picture of the moment, by his own journal (odd_16.bmp): the last shot of the
+ * scene is dark and one tick at its end is bright. The boat rocks: its record has a turn of its own, and the camera of the world by such a piece was its bare transfer, without its place - and the boat is 53 % of what is drawn, so the whole shot was lit from
+ * 13 m aside; in the tick of the cut the turn is 0 and the light stood right. The same with the rows of ST611 the script turns round (84 % of the picture): the lamps of the bodies, the shadows and the rays went after one of them, then another. Now the turn is
+ * taken off: the camera is the rotation without the turn of the record, the transfer less that rotation times the place - of the same record the matrix is of; a piece that is not turned names the camera, a turned one only votes for it (its matrix is rounded
+ * twice: a millimetre in a metre). DC_LAMP_TURNED_CAM=0 - as before */
+static void bp_rot(int rx, int ry, int rz, float *M);
+static int16_t s_rl_vRO[3], s_rl_best_RO[3], s_rl_pairprev_RO[3], s_rl_prevRO[90][3];      /* the turn of the record the piece is drawn with now, of the pair, of the pair of the build before, of the history of a slot */
+static int rl_lcv_turned_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_LAMP_TURNED_CAM"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "lamps: a piece with a turn of its own votes for the camera of the world by its place, the turn taken off: %s (DC_LAMP_TURNED_CAM=0 - by its bare transfer, as before)%c", v ? "on" : "off", 10); }
+    return v;
+}
+static int rl_lcv_place(const uint8_t *ram, uint32_t e, int k, const float *R, float *Rc, float *pl, int lift_ok) {      /* pl - its place, the lift taken off; 1 - the piece is turned: Rc - the camera's rotation, R - its own over it */
+    const int on = rl_lcv_turned_on(), tn = on ? (s_rl_vRO[0] | s_rl_vRO[1] | s_rl_vRO[2]) != 0 : (rrm_u16(ram, e + 40u) | rrm_u16(ram, e + 42u) | rrm_u16(ram, e + 44u)) != 0;
+    if (tn && !on) { pl[0] = pl[1] = pl[2] = 0.f; return 0; }
+    if (lift_ok && k >= 0 && k < 36) for (int q = 0; q < 3; q++) pl[q] -= s_rl_liftm[k][q];
+    if (!tn) return 0;
+    float M[9]; bp_rot(s_rl_vRO[0], s_rl_vRO[1], s_rl_vRO[2], M);
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) Rc[r * 3 + c] = R[r * 3] * M[c * 3] + R[r * 3 + 1] * M[c * 3 + 1] + R[r * 3 + 2] * M[c * 3 + 2];
+    return 1;
+}
 static void rl_best_cw_set(const uint8_t *ram, uint32_t e, int k, uint32_t gp, const float *R, const float *TR, const float *trP, int lift_ok) {
-    float pl[3] = { trP[0], trP[1], trP[2] };
-    if (rrm_u16(ram, e + 40u) | rrm_u16(ram, e + 42u) | rrm_u16(ram, e + 44u)) pl[0] = pl[1] = pl[2] = 0.f;   /* свой поворот - как было */
-    else if (lift_ok && k >= 0 && k < 36) for (int q = 0; q < 3; q++) pl[q] -= s_rl_liftm[k][q];
+    float pl[3] = { trP[0], trP[1], trP[2] }, Rc[9]; if (rl_lcv_place(ram, e, k, R, Rc, pl, lift_ok)) R = Rc;
     for (int q = 0; q < 3; q++) s_rl_best_Cw[q] = TR[q] - (R[q * 3] * pl[0] + R[q * 3 + 1] * pl[1] + R[q * 3 + 2] * pl[2]);
     s_rl_best_cwk = k; s_rl_best_cwgp = gp;
 }
 /* голос куска: его перенос и его камера мира (тот же расчёт, что выше) */
 static void rl_lcv_add(const uint8_t *ram, uint32_t e, int k, uint32_t gp, long w, const float *R, const float *TR, const float *trP, int lift_ok) {
-    float pl[3] = { trP[0], trP[1], trP[2] }, C[3];
-    if (rrm_u16(ram, e + 40u) | rrm_u16(ram, e + 42u) | rrm_u16(ram, e + 44u)) pl[0] = pl[1] = pl[2] = 0.f;
-    else if (lift_ok && k >= 0 && k < 36) for (int q = 0; q < 3; q++) pl[q] -= s_rl_liftm[k][q];
+    float pl[3] = { trP[0], trP[1], trP[2] }, C[3], Rc[9]; const int n0 = s_lcv_n, tn = rl_lcv_place(ram, e, k, R, Rc, pl, lift_ok); if (tn) R = Rc;
     for (int q = 0; q < 3; q++) C[q] = TR[q] - (R[q * 3] * pl[0] + R[q * 3 + 1] * pl[1] + R[q * 3 + 2] * pl[2]);
     rl_lcv_add_raw(k, gp, w, R, TR, C);
+    if (tn && s_lcv_n > n0) { s_lcv_tn[n0] = 1; s_lcv_tol[n0] = 0.001f * (fabsf(pl[0]) + fabsf(pl[1]) + fabsf(pl[2])); }
 }
 /* после обхода: камера ламп прохода */
 static float rl_lcv_d3(const float *a, const float *b) { return fabsf(a[0] - b[0]) + fabsf(a[1] - b[1]) + fabsf(a[2] - b[2]); }
@@ -6967,13 +7614,14 @@ static void rl_lcv_pick(int have_best) {
     if (W <= 0.f) return;
     /* перенос, общий для большей части геометрии (тело комнаты), и камера мира, на которой сходится больше геометрии */
     int ti = -1, ci = -1; float tg = 0.f, cg = 0.f;
+    int even = 0; for (int i = 0; i < s_lcv_n; i++) even |= ok[i] && !s_lcv_tn[i];      /* 29.12.2026: there is a piece that is not turned: such a one names the camera */
     for (int i = 0; i < s_lcv_n; i++) {
-        if (!ok[i]) continue;
+        if (!ok[i] || (even && s_lcv_tn[i])) continue;
         float gt = 0.f, gc = 0.f;
         for (int j = 0; j < s_lcv_n; j++) {
             if (!ok[j]) continue;
             if (rl_lcv_d3(s_lcv_T[j], s_lcv_T[i]) <= 1.5f) gt += s_lcv_w[j];
-            if (rl_lcv_d3(s_lcv_C[j], s_lcv_C[i]) <= 2.0f) gc += s_lcv_w[j];
+            if (rl_lcv_d3(s_lcv_C[j], s_lcv_C[i]) <= 2.0f + s_lcv_tol[i] + s_lcv_tol[j]) gc += s_lcv_w[j];
         }
         if (ti < 0 || gt > tg + 0.5f || (fabsf(gt - tg) <= 0.5f && s_lcv_w[i] > s_lcv_w[ti])) { ti = i; tg = gt; }
         if (ci < 0 || gc > cg + 0.5f || (fabsf(gc - cg) <= 0.5f && s_lcv_w[i] > s_lcv_w[ci])) { ci = i; cg = gc; }
@@ -6983,8 +7631,17 @@ static void rl_lcv_pick(int have_best) {
         s_rl_best_cwk = s_lcv_k[ci]; s_rl_best_cwgp = s_lcv_gp[ci];
     }
     s_rl_lamp_tshare = tg / W; s_rl_lamp_cshare = cg / W;
-    const int vi = (tg * 2.f >= W) ? ti : ci;
-    s_rl_lamp_mode = (tg * 2.f >= W) ? 1 : 2;             /* 1 - комната едет одним телом: его перенос, как было; 2 - камера мира */
+    /* 29.12.2026 - THE LAMPS STAND IN THE WORLD, WHATEVER THE MOST OF THE PICTURE IS. A transfer is the camera and the place of the piece: the boat of ST60C (54 % of what is drawn) is made at (0,-2550,-25800), so by "the room moves as one body" the
+     * lamps stood 25 m off, where they lit nobody, and in the tick the script hid the boat they jumped to their places: one bright tick in the scene of her death. The same with the pieces of ST611 and ST614 made at (0,-2550,0), ST610 (-500,0,1500), ST409
+     * (0,4000,0): the lamps too high, or beside. And a lamp that rides (dc_lampride.h) has the way of its piece already - here it was counted twice. The world camera as much of the geometry agrees on is the one the file of the light is written in; a room the
+     * script shifts as a whole (ST405, ST509) is counted from its own zero (DC_ROOM_SHIFTED). A body made at the zero - all the other rooms - it is the same camera. DC_LAMP_BODY_CAM=1 - as before */
+    static int bodyCam = -1;
+    if (bodyCam < 0) { const char *e = getenv("DC_LAMP_BODY_CAM"); bodyCam = (e && *e == '1') ? 1 : 0;
+                       fprintf(stderr, "lamps: the place a piece is made at is not the lamps' - where the most of the picture is one piece or pieces with a place of their own (the boat of ST60C, ST611, ST614, ST610, ST409) the lamps keep to the world: %s "
+                                       "(DC_LAMP_BODY_CAM=1 - they go by the transfer of that piece, as before)%c", bodyCam ? "off" : "on", 10); }
+    const int body = tg * 2.f >= W && (bodyCam || cg + 0.5f < tg);
+    const int vi = body || (tg * 2.f >= W && rl_lcv_d3(s_lcv_C[ti], s_lcv_C[ci]) <= 2.0f) ? ti : ci;      /* the body itself names that camera: by its numbers, not by those of a small piece rounded another way - nothing moves by a unit where nothing was wrong */
+    s_rl_lamp_mode = body ? 1 : 2;                        /* 1 - комната едет одним телом: его перенос, как было; 2 - камера мира */
     for (int q = 0; q < 3; q++) s_rl_lamp_T[q] = (s_rl_lamp_mode == 1) ? s_lcv_T[vi][q] : s_lcv_C[vi][q];
     for (int q = 0; q < 9; q++) s_rl_lamp_R[q] = s_lcv_R[vi][q];
     s_rl_lamp_k = s_lcv_k[vi]; s_rl_lamp_gp = s_lcv_gp[vi];
@@ -7015,8 +7672,8 @@ static void rl_best_cw_note(void) {
                 (unsigned long long)gpu_flip_seq(), room, s_rl_lamp_T[0], s_rl_lamp_T[1], s_rl_lamp_T[2], 100.f * s_rl_lamp_tshare,
                 s_rl_lamp_k, s_rl_lamp_gp & 0xFFFFFFu, s_rl_best_T[0], s_rl_best_T[1], s_rl_best_T[2], 10);
     else
-        fprintf(stderr, "lamps: f=%llu room %d - the drawn pieces stand at different places of one world (no transfer is shared by half the drawn "
-                        "geometry, the most - %.0f%%; the largest piece's %.0f,%.0f,%.0f): the lamp camera is the world camera %.0f,%.0f,%.0f %.0f%% of it agrees on "
+        fprintf(stderr, "lamps: f=%llu room %d - the drawn pieces stand at different places of one world (one transfer is shared by "
+                        "%.0f%% of the drawn geometry at the most; the largest piece's %.0f,%.0f,%.0f): the lamp camera is the world camera %.0f,%.0f,%.0f %.0f%% of it agrees on "
                         "(slot %d grp %06X) (DC_LAMP_WORLD_CAM=0 - the largest piece's transfer)%c",
                 (unsigned long long)gpu_flip_seq(), room, 100.f * s_rl_lamp_tshare, s_rl_best_T[0], s_rl_best_T[1], s_rl_best_T[2],
                 s_rl_lamp_T[0], s_rl_lamp_T[1], s_rl_lamp_T[2], 100.f * s_rl_lamp_cshare, s_rl_lamp_k, s_rl_lamp_gp & 0xFFFFFFu, 10);
@@ -7068,7 +7725,7 @@ static long     s_rl_best_w = 0;
  * their material; drawing them ourselves put them UNDER the wall and froze the
  * animation. They are a handful of polygons, so there is nothing to gain. */
 #define RL_MAXLEAVE 64
-static uint32_t s_rl_leave_lo[RL_MAXLEAVE], s_rl_leave_hi[RL_MAXLEAVE];
+static uint32_t s_rl_leave_lo[RL_MAXLEAVE], s_rl_leave_hi[RL_MAXLEAVE]; static short s_rl_leave_k[RL_MAXLEAVE];      /* 27.12.2026: s_rl_leave_k - whose */
 static int      s_rl_leave_n = 0;
 
 long g_rl_taken = 0, g_rl_missed = 0;
@@ -7229,6 +7886,46 @@ int dc_room_owed(void) {
     return (P >= 0 && s_rl_supp_ring[P & 7] == P) ? P + 1 : 0;   /* проход + 1: перенос — не больше раза на проход */
 }
 
+/* 27.12.2026 (his slot 52, ST610: "RTX on the boat - the light and shade glitch"): A PIECE OF THE ROOM LEFT TO THE GAME - WHAT OF IT THE GAME HAS DRAWN, AND WHERE. The copy of such a piece that casts (rl_left_casters, 26.12) held all its polygons, the drawn
+ * ones too, and stood by the places of the table - those are of the next tick, and the boat sways on its water. For the rays each drawn face had a second one some mm over it: dark shapes with round holes on the hood, one of two panes black. Now the
+ * builder of the game tells what it has built (pt_dc_prim), and the copy holds the rest alone - what is past the edge or turned away, as with the bodies; it stands by the very matrix of the piece, taken at the door of the builder (dc_meshrep.cpp
+ * dc_meshrep_group; the table has none for a piece that hangs on another one), and goes with it between two ticks. DC_LEFT_PLACE=0 - all of it, by the places of the table, as before */
+typedef struct { int pass, re, nt, nq; uint32_t tri, quad; float R[9], Tr[3], Dn[9], Tn[3]; int32_t rt[9], tr[3]; uint32_t drawn[250]; } LeftAt;      /* drawn - a bit a polygon: the triangles, then the quads */
+static LeftAt s_left_at[2][36], *s_left_cur = NULL;                           /* s_left_cur - the piece the builder goes through now */
+static int left_place_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_LEFT_PLACE"); on = (e && *e == '0') ? 0 : 1; fprintf(stderr, "shadow: the whole copy of a piece left to the game stands where the game draws it, and goes with it between two ticks: %s (DC_LEFT_PLACE=0 - by the places of the table, as before)%c", on ? "on" : "off", 10); }
+    return on;
+}
+static void left_mark(uint32_t prim) {                                      /* the game has built this polygon (pt_dc_prim) */
+    LeftAt *a = s_left_cur; const uint32_t rec = prim & 0x1FFFFFFFu; uint32_t i;
+    if (!a) return;
+    if (rec >= a->tri && rec < a->tri + 40u * (uint32_t)a->nt) i = (rec - a->tri) / 40u;
+    else if (rec >= a->quad && rec < a->quad + 52u * (uint32_t)a->nq) i = (uint32_t)a->nt + (rec - a->quad) / 52u;
+    else return;
+    if (i < 8000u) a->drawn[i >> 5] |= 1u << (i & 31u);
+}
+void pt_left_group(CPUState *cpu, uint32_t arr) {
+    extern int g_dc_pass_id, dc_nots_get_delta(float D[9], float T[3]); void pt_gte_read_matrix(CPUState *cpu, float r9[9], float tr3[3]);
+    s_left_cur = NULL;
+    if (rl_disc_has(arr)) {                                      /* 29.12.2026: the blades of a fan: the pairs between two ticks are told of their matrix (gte.cpp) */
+        extern void dc_pair_spin_mark(const int32_t rt[9], const int32_t tr[3]); int32_t rs[9], ts[3];
+        for (int q = 0; q < 9; q++) rs[q] = (int16_t)(cpu->gte_ctrl[q >> 1] >> (16 * (q & 1)));
+        for (int q = 0; q < 3; q++) ts[q] = (int32_t)cpu->gte_ctrl[5 + q];
+        dc_pair_spin_mark(rs, ts);
+    }
+    if (s_rl_leave_n <= 0 || !left_place_on()) return;
+    const uint32_t want = arr & 0x1FFFFFFFu; int32_t rt[9], tr[3]; int have = 0;
+    for (int i = 0; i < s_rl_leave_n; i++) {
+        if (want < s_rl_leave_lo[i] || want >= s_rl_leave_hi[i] || s_rl_leave_k[i] < 0) continue;
+        if (!have) { have = 1; for (int q = 0; q < 9; q++) rt[q] = (int16_t)(cpu->gte_ctrl[q >> 1] >> (16 * (q & 1))); for (int q = 0; q < 3; q++) tr[q] = (int32_t)cpu->gte_ctrl[5 + q]; }
+        LeftAt *a = &s_left_at[g_dc_pass_id & 1][s_rl_leave_k[i]];
+        if (a->pass == g_dc_pass_id) { if (!memcmp(a->rt, rt, sizeof rt) && !memcmp(a->tr, tr, sizeof tr)) { s_left_cur = a; return; } continue; }      /* its other list; else - another slot with the same group */
+        a->pass = g_dc_pass_id; memcpy(a->rt, rt, sizeof rt); memcpy(a->tr, tr, sizeof tr); pt_gte_read_matrix(cpu, a->R, a->Tr); a->re = dc_nots_get_delta(a->Dn, a->Tn);
+        a->tri = s_rl_leave_lo[i & ~1]; a->nt = (int)((s_rl_leave_hi[i & ~1] - a->tri) / 40u); a->quad = s_rl_leave_lo[i | 1]; a->nq = (int)((s_rl_leave_hi[i | 1] - a->quad) / 52u); memset(a->drawn, 0, sizeof a->drawn); s_left_cur = a;
+        return;
+    }
+}
 int dc_room_taken(uint32_t data_ptr) {
     { static long calls = 0, last = -1;
       static int st = -1;
@@ -8074,16 +8771,15 @@ static void ge_snap(GeFx *fx, int be, const float bw[3], const float bq[3], cons
                                     wn[0] = e1[1] * e2[2] - e1[2] * e2[1]; wn[1] = e1[2] * e2[0] - e1[0] * e2[2]; wn[2] = e1[0] * e2[1] - e1[1] * e2[0];
                                 }
                                 const float wl = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
-                                const int behind = face && wl > 1e-3f && wn[0] * v[0] + wn[1] * v[1] + wn[2] * v[2] < 0.f;   /* точка - за лицевой стороной грани */
-                                if (!behind || !gfront) {
-                                    if (tn[0] * v[0] + tn[1] * v[1] + tn[2] * v[2] > 0.f) tl = -tl;     /* v - от точки к грани: нормаль - против */
-                                } else {
+                                /* ⭐ 23.12.2026: ONE RULE FOR THE SIDE - the face's own (the order of its corners, as the game's NCLIP). Before: towards the
+                                 * effect point, but a point behind the face and a point on the face itself were taken apart (two patches of one guess); a
+                                 * point in front of the face gives the same side. No face under the plate - towards the point */
+                                if (gfront && face && wl > 1e-3f) {
                                     for (int a = 0; a < 3; a++) tn[a] = wn[a];
-                                    tl = -wl;                                                          /* лицевая сторона: -(e1 x e2) по v0 v1 v2 */
-                                    fprintf(stderr, "game glow: %s - lamp plate %d: its effect point lies behind the face the game draws under it "
-                                                    "(inside an object) - the plate sits on the drawn side of that face (DC_GAME_GLOW_FRONT=0 - "
-                                                    "on the effect point's side, as before)%c", dc_room_name(rm), be, 10);
-                                }
+                                    tl = -wl;                                                          /* the drawn side: -(e1 x e2) by v0 v1 v2 */
+                                    fprintf(stderr, "game glow: %s - lamp plate %d sits on the drawn side of the face under it (DC_GAME_GLOW_FRONT=0 - on its effect "
+                                                    "point's side)%c", dc_room_name(rm), be, 10);
+                                } else if (tn[0] * v[0] + tn[1] * v[1] + tn[2] * v[2] > 0.f) tl = -tl;     /* v - от точки к грани: нормаль - против */
                                 float nw[3], nl;
                                 for (int b = 0; b < 3; b++) nw[b] = (gp[b] * tn[0] + gp[3 + b] * tn[1] + gp[6 + b] * tn[2]) / tl;
                                 nl = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]); if (!(nl > 1e-6f)) nl = 1.f;
@@ -9835,6 +10531,7 @@ static float rv_share(void) { static float v = -1.f; if (v < 0.f) { const char *
 static int   rv_bake_env(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ROOM_PAINTED_BAKE"); v = (e && *e == '0') ? 0 : 1; } return v; }
 static int      bk_poly_hidden_now(uint32_t rec, int nv);    /* 1 - запекание прячет полигон в текущем режиме (ниже, у bk_poly) */
 static uint32_t bk_rv_key(void);                             /* состояние запекания для пересчёта (ниже) */
+static uint64_t rvc_bake_state(void);                        /* 22.12: everything the bake's answer for a polygon depends on (below, rvc_*) */
 static long     s_rv_bkh_n = 0;                              /* полигонов, спрятанных запеканием, при последнем пересчёте */
 #define RV_KEYS 32768u
 static uint32_t s_rv_key[RV_KEYS]; static int s_rv_n = 0;
@@ -10139,6 +10836,7 @@ static int rv_seam_on(void) {
 static float rv_seam_eps(void) { static float v = -1.f; if (v < 0.f) { const char *e = getenv("DC_ROOM_PAINTED_SEAM_EPS"); v = e ? (float)atof(e) : 2.f; if (v < 0.f) v = 0.f; } return v; }
 static uint32_t s_rv_raw[RV_KEYS], s_rv_rawp[RV_KEYS];        /* ключи, закрашенные строгой проверкой: этот и прошлый пересчёт */
 static long s_rv_raw_pass = -10, s_rv_rawp_pass = -10; static int s_rv_held_n = 0; static long s_rv_held_log = 0;
+static long s_rv_raw_n = 0, s_rv_rawp_n = 0;                  /* 22.12: keys put into them (an empty set is not cleared again) */
 static void rvs_add(uint32_t *set, uint32_t key) {
     if (!key) key = 1u; uint32_t i = (key * 2654435761u) & (RV_KEYS - 1u);
     for (uint32_t n = 0; n < RV_KEYS; n++) { if (!set[i]) { set[i] = key; return; } if (set[i] == key) return; i = (i + 1u) & (RV_KEYS - 1u); }
@@ -10203,7 +10901,250 @@ static int rv_floor_lift(const uint8_t *ram, uint32_t S, int k, uint32_t gp, flo
     const int l = rf_lift(ram, S, k, e, gp);
     return l < 0 ? l : 0;
 }
+/* ===== 22.12.2026 (fork, speed) - A SECTION THAT STANDS STILL IS READ ONCE (rvc_*) =====
+ * The rule below is counted again when any mode-2 section changes its place, its slot or its gate. In ST30B entry 21 moves on every tick,
+ * and the whole room was read and tried again: 1-2 ms of the walk for the same answer. Kept per entry of the table: the polygons as rv_load
+ * read them, with everything they were read from (place, records, the VRAM blocks of the texels, the state of the bake). Kept per pair of
+ * entries: the answer of rv_point for the points of the earlier one, asked in the same order and only when it is needed. A section that
+ * changed gets a new number, and the answers with the old number are asked again. The answer of the rule is the same to the bit.
+ * DC_ROOM_PAINTED_CACHE=0 - everything again each time, as before; DC_ROOM_PAINTED_CACHE_CHK=1 - both ways, compared. */
+typedef struct {
+    uint32_t id, gp, rrm; float pos[3]; uint64_t bk;          /* id - the number of this reading, 0 - nothing is kept */
+    RvPoly *p; int np; float lo[3], hi[3]; long bkh;
+    uint8_t *snap; uint32_t snapn, snapcap, tri, quad, tn, qn;  /* the records as they were read: head of the group, triangles, quads */
+    uint64_t blk[8]; unsigned seen; long chg; uint8_t raw;    /* the blocks of VRAM; raw - texels inside the frame buffers, their changes are not counted */
+} RvcSec;
+typedef struct { uint32_t ide, idt; uint8_t *r; int cap; uint8_t far_; } RvcPair;   /* r - 5 answers a polygon, 255 - not asked yet */
+static RvcSec  s_rvc[36];
+static RvcPair s_rvcp[36][36];
+static uint32_t s_rvc_id = 0;
+static int s_rvc_use = 0;                                     /* this count goes by what is kept */
+static long s_rvc_nread = 0, s_rvc_nkept = 0, s_rvc_nask = 0; /* for the check's line */
+static int rvc_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ROOM_PAINTED_CACHE"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "room painted: a section that did not change is not read again, only the pairs with the one that moved are tried: %s "
+                                 "(DC_ROOM_PAINTED_CACHE)%c", v ? "on" : "off - the whole room on every change, as before", 10); }
+    return v;
+}
+static int rvc_chk(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ROOM_PAINTED_CACHE_CHK"); v = (e && *e == '1') ? 1 : 0; } return v; }
+static void rvc_block(RvcSec *c, int x0, int x1, int y0, int y1) {      /* texels x0..x1, y0..y1 of VRAM */
+    if (x0 < 320 && y0 < 496) c->raw = 1;
+    if (x1 > 1023 || y1 > 511) c->raw = 1;                    /* over the edge - not worth the care */
+    for (int r = y0 >> 4; r <= (y1 >> 4) && r < 32; r++)
+        for (int q = x0 >> 6; q <= (x1 >> 6) && q < 16; q++) { const int b = r * 16 + q; c->blk[b >> 6] |= 1ull << (b & 63); }
+}
+/* 1 - what the section was read from is the same now */
+static int rvc_same(RvcSec *c, const uint8_t *ram, const RvSec *sc, uint64_t bk) {
+    extern unsigned dc_vg_now(void); extern const unsigned *dc_vg_blocks(void);
+    if (!c->id || c->raw || c->gp != sc->gp || c->rrm != s_rrm_sig || c->bk != bk) return 0;
+    if (c->pos[0] != sc->pos[0] || c->pos[1] != sc->pos[1] || c->pos[2] != sc->pos[2]) return 0;
+    if (memcmp(ram + c->gp, c->snap, 12u) || memcmp(ram + c->tri, c->snap + 12, c->tn) || memcmp(ram + c->quad, c->snap + 12 + c->tn, c->qn)) return 0;
+    if (s_rv_pass - c->chg <= 2) return 0;                    /* its place of VRAM has just changed: read two more times */
+    const unsigned now = dc_vg_now();
+    if (c->seen != now) {
+        const unsigned *vb = dc_vg_blocks();
+        for (int w = 0; w < 8; w++) for (uint64_t m = c->blk[w]; m; m &= m - 1) {
+            int b = 0; { uint64_t t = m & (~m + 1); while (t >>= 1) b++; }
+            if (vb[w * 64 + b] > c->seen) return 0;
+        }
+        c->seen = now;
+    }
+    return 1;
+}
+static void rvc_read(const uint8_t *ram, RvSec *sc, uint64_t bk) {
+    extern unsigned dc_vg_now(void); extern const unsigned *dc_vg_blocks(void);
+    RvcSec *c = &s_rvc[sc->k];
+    if (rvc_same(c, ram, sc, bk)) {
+        sc->p = c->p; sc->np = c->np; s_rv_bkh_n += c->bkh; s_rvc_nkept++;
+        for (int q = 0; q < 3; q++) { sc->lo[q] = c->lo[q]; sc->hi[q] = c->hi[q]; }
+        return;
+    }
+    /* did its place of VRAM change since the last reading (or is it the first one) - then it is read two more times: the texels may still be
+     * on their way */
+    int chg = !c->id || c->gp != sc->gp || c->rrm != s_rrm_sig;
+    { const unsigned *vb = dc_vg_blocks();
+      for (int b = 0; b < 512 && !chg; b++) if (((c->blk[b >> 6] >> (b & 63)) & 1ull) && vb[b] > c->seen) chg = 1; }
+    if (chg) c->chg = s_rv_pass;
+    s_rvc_nread++;
+    free(c->p); c->p = NULL;
+    const long b0 = s_rv_bkh_n;
+    sc->p = NULL; sc->np = 0;
+    rv_load(ram, sc);
+    c->p = sc->p; c->np = sc->np; c->bkh = s_rv_bkh_n - b0;
+    for (int q = 0; q < 3; q++) { c->lo[q] = sc->lo[q]; c->hi[q] = sc->hi[q]; c->pos[q] = sc->pos[q]; }
+    c->gp = sc->gp; c->rrm = s_rrm_sig; c->bk = bk; c->seen = dc_vg_now(); c->raw = 0; memset(c->blk, 0, sizeof c->blk);
+    if (!++s_rvc_id) s_rvc_id = 1u;
+    c->id = s_rvc_id;
+    /* the records and the blocks of VRAM it was read from */
+    const uint32_t tri = rrm_u32(ram, c->gp) & 0x1FFFFFu, quad = rrm_u32(ram, c->gp + 4) & 0x1FFFFFu;
+    const uint32_t nt = rrm_u16(ram, c->gp + 8), nq = rrm_u16(ram, c->gp + 10);
+    c->tri = tri; c->quad = quad; c->tn = nt * 40u; c->qn = nq * 52u;
+    if (nt > 8000u || nq > 8000u || tri < 0x100000u) c->tn = c->qn = 0u;
+    if (c->tri > 0x200000u - c->tn) c->tn = 0x200000u - c->tri;
+    if (c->quad > 0x200000u - c->qn) c->qn = 0x200000u - c->quad;
+    c->snapn = 12u + c->tn + c->qn;
+    if (c->snapn > c->snapcap) {
+        uint8_t *s = (uint8_t *)realloc(c->snap, c->snapn + 4096u);
+        if (!s) { c->id = 0; c->snapn = 0; return; }          /* no memory: read again next time (sc keeps the polygons, c->p owns them) */
+        c->snap = s; c->snapcap = c->snapn + 4096u;
+    }
+    memcpy(c->snap, ram + c->gp, 12u); memcpy(c->snap + 12, ram + c->tri, c->tn); memcpy(c->snap + 12 + c->tn, ram + c->quad, c->qn);
+    for (int i = 0; i < c->np && !c->raw; i++) {
+        const RvPoly *p = &c->p[i]; const int nv = p->nv;
+        const uint16_t tp = rrm_u16(ram, p->rec + (nv == 3 ? 24u : 32u)), cl = rrm_u16(ram, p->rec + (nv == 3 ? 26u : 34u));
+        int u0 = 255, u1 = 0, w0 = 255, w1 = 0;
+        for (int q = 0; q < nv; q++) { const int uu = ram[p->rec + (uint32_t)q * 8u + 6u], ww = ram[p->rec + (uint32_t)q * 8u + 7u];
+            if (uu < u0) u0 = uu; if (uu > u1) u1 = uu; if (ww < w0) w0 = ww; if (ww > w1) w1 = ww; }
+        if ((rrm_u32(ram, p->rec + (nv == 3 ? 28u : 36u)) >> 25) & 1u) continue;      /* see-through: its texels are not asked */
+        const int px = (tp & 15) * 64, py = ((tp >> 4) & 1) * 256, md = (tp >> 7) & 3, cx = (cl & 0x3F) * 16, cy = (cl >> 6) & 0x1FF;
+        const int sh = md == 0 ? 2 : md == 1 ? 1 : 0;
+        rvc_block(c, px + (u0 >> sh), px + (u1 >> sh), py + w0, py + w1);
+        if (md <= 1) rvc_block(c, cx, cx + (md ? 255 : 15), cy, cy);
+    }
+}
+/* the answers of section E (earlier) on section T (later); NULL - no memory */
+static RvcPair *rvc_pair(const RvSec *E, const RvSec *T, float D) {
+    const RvcSec *ce = &s_rvc[E->k], *ct = &s_rvc[T->k];
+    RvcPair *q = &s_rvcp[E->k][T->k];
+    if (q->r && q->ide == ce->id && q->idt == ct->id) return q;
+    const int n = E->np * 5;
+    if (n > q->cap) { uint8_t *r = (uint8_t *)realloc(q->r, (size_t)n + 256u); if (!r) return NULL; q->r = r; q->cap = n + 256; }
+    q->ide = ce->id; q->idt = ct->id;
+    /* rv_point gives 0 for a point farther than D from the box of T; a point of E lies in the box of E (a unit for the rounding) */
+    q->far_ = 0;
+    for (int a = 0; a < 3; a++) if (E->lo[a] > T->hi[a] + D + 1.f || E->hi[a] < T->lo[a] - D - 1.f) q->far_ = 1;
+    if (!q->far_) memset(q->r, 255, (size_t)n);
+    return q;
+}
+/* the classes of the polygons of sec[si], as the loop of rv_build counts them; 0 - no memory, count as before */
+static int rvc_classes(const RvSec *sec, int ns, int si, float D, int live_pairs, int *live_used, uint8_t *cls, double *a_all, double *a_par) {
+    const RvSec *E = &sec[si];
+    const RvSec *tt[36]; uint8_t *tr[36]; int nt = 0;
+    if (!rvo_camsort(E->k))
+        for (int ti = si + 1; ti < ns; ti++) {
+            const RvSec *T = &sec[ti];
+            if (T->nopaint || rvo_camsort(T->k)) continue;
+            if (!rvo_coexist(E->gp, T->gp)) {
+                if (!(live_pairs && (!rvo_known(E->gp) || !rvo_known(T->gp)))) continue;
+                *live_used = 1;
+            }
+            if (T->np <= 0) continue;
+            const RvcPair *q = rvc_pair(E, T, D); if (!q) return 0;
+            if (q->far_) continue;
+            tt[nt] = T; tr[nt++] = q->r;
+        }
+    double all = 0.0, par = 0.0;
+    for (int i = 0; i < E->np; i++) {
+        const RvPoly *p = &E->p[i];
+        if (p->bkh) continue;
+        all += p->area;
+        if (!nt) continue;                                    /* cls[i] is 0 */
+        int worst = 2, hc = 0; float c[3] = { 0.f, 0.f, 0.f };
+        for (int t = 0; t <= p->nv && worst; t++) {
+            int best = 0, hp = 0; float pt[3];
+            for (int j = 0; j < nt && best < 2; j++) {
+                uint8_t *r = &tr[j][i * 5 + t];
+                if (*r == 255) {
+                    if (!hc) { hc = 1;
+                        for (int q = 0; q < p->nv; q++) { c[0] += p->v[q][0]; c[1] += p->v[q][1]; c[2] += p->v[q][2]; }
+                        c[0] /= (float)p->nv; c[1] /= (float)p->nv; c[2] /= (float)p->nv; }
+                    if (!hp) { hp = 1;
+                        if (t == 0) { pt[0] = c[0]; pt[1] = c[1]; pt[2] = c[2]; }
+                        else for (int a = 0; a < 3; a++) pt[a] = p->v[t - 1][a] + 0.1f * (c[a] - p->v[t - 1][a]); }
+                    *r = (uint8_t)rv_point(tt[j], pt, p->n, D, 0.f); s_rvc_nask++;
+                }
+                if (*r > best) best = *r;
+            }
+            if (best < worst) worst = best;
+        }
+        cls[i] = (uint8_t)worst;
+        if (worst == 2) par += p->area;
+    }
+    *a_all = all; *a_par = par;
+    return 1;
+}
+static void rv_build_as(const uint8_t *ram, uint32_t S);
+/* 25.12.2026 (gpu_vk_lampride.inl; the studio's S197, rides.cpp ride_painted with "only"): IS THE PIECE OF THE SLOT k PAINTED OVER WHOLE IN THE TABLE THE GAME HAS NOW. The rule below (s_rv_full) answers for the
+ * picture - the table of the tick before (frame A), and the lamps that ride are worked out a tick ahead of it: in the tick the upper wall of ST60F is put to the bottom of the shaft the spare one behind it was
+ * still "painted over", so the lamps went out and came up again for 20 ticks. While the two tables differ by a step of a ride alone the answer is the rule's; a piece put elsewhere, shown or hidden in this tick -
+ * asked here: the polygons the rule has just read (s_rvc), at the places of now; the first one that is seen ends it. The very edge of a polygon counts as on it (the seam of a riding stack, 11.12) */
+static const RvcSec *rv_now(const uint8_t *ram, uint32_t S, int k, float *d, int *slot) {
+    const uint32_t e = S + 0x7CDCu + 136u * (uint32_t)k; if (e + 136u > 0x200000u) return NULL;
+    const uint32_t gp = rrm_u32(ram, e + 60u) & 0x1FFFFFFFu, obj = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu; const RvcSec *c = &s_rvc[k];
+    if ((rrm_u32(ram, e + 48u) & 3u) != 3u || ram[e + 72u] != 2 || (obj && obj != ((S + 180u) & 0x1FFFFFFFu)) || (rrm_u16(ram, e + 40u) | rrm_u16(ram, e + 42u) | rrm_u16(ram, e + 44u))) return NULL;
+    if (!c->id || c->gp != gp || c->rrm != s_rrm_sig || !c->p || c->np <= 0) return NULL;
+    for (int q = 0; q < 3; q++) d[q] = (float)rrm_s16(ram, e + 32u + 2u * (uint32_t)q) - c->pos[q];
+    *slot = rrm_u16(ram, e + 74u); return c;
+}
+int dc_room_slot_covered(int k) {
+    const uint8_t *ram = memory_get_ram_ptr(); const uint32_t S = s_rv_S; int same = 1;
+    if (!ram || !S || k < 0 || k >= 36 || !rv_env() || !s_rv_built) return 0;
+    for (int j = 0; j < 36 && same; j++) {
+        const TbRow *a = tb_prev(j), *b = &s_tb_cur[j]; if (!a) continue;                               /* no table before - the rule went by the one of now */
+        const int ra = (a->fl & 3u) == 3u && a->mode == 2, rb = (b->fl & 3u) == 3u && b->mode == 2;
+        if ((ra || rb) && (ra != rb || a->gp != b->gp || a->slot != b->slot || abs(a->pos[0] - b->pos[0]) + abs(a->pos[1] - b->pos[1]) + abs(a->pos[2] - b->pos[2]) > 500)) same = 0;
+    }
+    if (same || !s_rvc_use) return rv_full(k);
+    const RvcSec *T[36]; float dt[36][3], de[3]; int nt = 0, at = 0, sl = 0; const int live = rv_live_pairs();
+    const RvcSec *E = rvo_camsort(k) ? NULL : rv_now(ram, S, k, de, &at); if (!E) return 0;
+    for (int j = 0; j < 36; j++) {                         /* the ones the console draws after it: a smaller slot of the order, in the same one - a smaller number */
+        if (j == k || rvo_camsort(j)) continue;
+        const RvcSec *c = rv_now(ram, S, j, dt[nt], &sl); if (!c || sl > at || (sl == at && j > k)) continue;
+        if (!rvo_coexist(E->gp, c->gp) && !(live && (!rvo_known(E->gp) || !rvo_known(c->gp)))) continue;
+        T[nt++] = c;
+    }
+    double all = 0.0, par = 0.0;
+    for (int i = 0; i < E->np && nt; i++) {
+        const RvPoly *p = &E->p[i]; if (p->bkh) continue;
+        float c[3] = { 0.f, 0.f, 0.f }; int worst = 2;
+        for (int q = 0; q < p->nv; q++) for (int a = 0; a < 3; a++) c[a] += p->v[q][a] / (float)p->nv;
+        for (int t = 0; t <= p->nv && worst; t++) {
+            int best = 0; float pt[3]; for (int a = 0; a < 3; a++) pt[a] = (t ? p->v[t - 1][a] + 0.1f * (c[a] - p->v[t - 1][a]) : c[a]) + de[a];
+            for (int j = 0; j < nt && best < 2; j++) {
+                const RvcSec *L = T[j]; RvSec w; w.p = L->p; w.np = L->np; float q[3];
+                for (int a = 0; a < 3; a++) { w.lo[a] = L->lo[a]; w.hi[a] = L->hi[a]; q[a] = pt[a] - dt[j][a]; }
+                const int r = rv_point(&w, q, p->n, rv_dist(), rv_seam_eps()); if (r > best) best = r;
+            }
+            if (best < worst) worst = best;
+        }
+        if (!worst) return 0;
+        all += p->area; if (worst == 2) par += p->area;
+    }
+    return all > 0.0 && par / all >= (double)rv_share();
+}
 static void rv_build(const uint8_t *ram, uint32_t S) {
+    if (!rvc_on() || !rvc_chk() || !rv_env()) { s_rvc_use = rvc_on(); rv_build_as(ram, S); return; }
+    /* the check: first as before, then by what is kept, from the same state */
+    typedef struct { uint32_t key[RV_KEYS], raw[RV_KEYS], rawp[RV_KEYS]; uint64_t full; long raw_pass, rawp_pass, pass, first, bkh, raw_n, rawp_n;
+                     uint32_t sig, S; int n, built, again, held; } RvState;
+    static RvState *a = NULL, *b = NULL; static long nchk = 0, nbad = 0;
+    if (!a) { a = (RvState *)malloc(sizeof *a); b = (RvState *)malloc(sizeof *b); }
+    if (!a || !b) { s_rvc_use = 1; rv_build_as(ram, S); return; }
+#define RVC_KEEP(x) do { memcpy((x)->key, s_rv_key, sizeof s_rv_key); memcpy((x)->raw, s_rv_raw, sizeof s_rv_raw); memcpy((x)->rawp, s_rv_rawp, sizeof s_rv_rawp); \
+    (x)->full = s_rv_full; (x)->raw_pass = s_rv_raw_pass; (x)->rawp_pass = s_rv_rawp_pass; (x)->pass = s_rv_pass; (x)->first = s_rv_first; (x)->bkh = s_rv_bkh_n; \
+    (x)->raw_n = s_rv_raw_n; (x)->rawp_n = s_rv_rawp_n; (x)->sig = s_rv_sig; (x)->S = s_rv_S; (x)->n = s_rv_n; (x)->built = s_rv_built; (x)->again = s_rv_again; (x)->held = s_rv_held_n; } while (0)
+    RVC_KEEP(a);
+    s_rvc_use = 0; rv_build_as(ram, S);
+    const int counted = s_rv_built && (s_rv_sig != a->sig || s_rv_again != a->again || !a->built);
+    RVC_KEEP(b);
+    memcpy(s_rv_key, a->key, sizeof s_rv_key); memcpy(s_rv_raw, a->raw, sizeof s_rv_raw); memcpy(s_rv_rawp, a->rawp, sizeof s_rv_rawp);
+    s_rv_full = a->full; s_rv_raw_pass = a->raw_pass; s_rv_rawp_pass = a->rawp_pass; s_rv_pass = a->pass; s_rv_first = a->first; s_rv_bkh_n = a->bkh;
+    s_rv_raw_n = a->raw_n; s_rv_rawp_n = a->rawp_n; s_rv_sig = a->sig; s_rv_S = a->S; s_rv_n = a->n; s_rv_built = a->built; s_rv_again = a->again; s_rv_held_n = a->held;
+    s_rvc_use = 1; rv_build_as(ram, S);
+    if (!counted) return;
+    nchk++;
+    const int bad = s_rv_full != b->full || s_rv_n != b->n || s_rv_held_n != b->held || s_rv_bkh_n != b->bkh || memcmp(s_rv_key, b->key, sizeof s_rv_key) ||
+                    memcmp(s_rv_raw, b->raw, sizeof s_rv_raw) || memcmp(s_rv_rawp, b->rawp, sizeof s_rv_rawp);
+    if (bad && ++nbad <= 40)
+        fprintf(stderr, "room painted: kept against counted anew DIFFER - room %d pass %ld: %d keys / %d, whole %llX / %llX, held %d / %d, hidden by the bake %ld / %ld%c",
+                dc_room_current(), s_rv_pass, s_rv_n, b->n, (unsigned long long)s_rv_full, (unsigned long long)b->full, s_rv_held_n, b->held, s_rv_bkh_n, b->bkh, 10);
+    if (nchk == 1 || nchk % 200 == 0)
+        fprintf(stderr, "room painted: kept against counted anew - room %d, %ld counts, %ld differ; sections read %ld, kept %ld, points tried %ld (DC_ROOM_PAINTED_CACHE_CHK)%c",
+                dc_room_current(), nchk, nbad, s_rvc_nread, s_rvc_nkept, s_rvc_nask, 10);
+#undef RVC_KEEP
+}
+static void rv_build_as(const uint8_t *ram, uint32_t S) {
     tb_sync(ram, S);                                       /* 10.12 вечер: снимок таблицы прохода (кадр A - прошлый такт) */
     if (!rv_env()) { s_rv_built = 0; return; }
     s_rv_pass++;
@@ -10263,11 +11204,15 @@ static void rv_build(const uint8_t *ram, uint32_t S) {
     int again = (!s_rv_again && s_rv_built && s_rv_pass - s_rv_first > 90);
     if (s_rv_built && sig == s_rv_sig && !again) return;
     if (again) s_rv_again = 1;
-    s_rv_sig = sig; s_rv_built = 1; s_rv_n = 0; s_rv_full = 0ull; memset(s_rv_key, 0, sizeof s_rv_key);
+    if (again) for (int k = 0; k < 36; k++) s_rvc[k].id = 0;                /* 22.12: the texels are asked again - for the kept sections too */
+    if (s_rv_n || !s_rvc_use) memset(s_rv_key, 0, sizeof s_rv_key);
+    s_rv_sig = sig; s_rv_built = 1; s_rv_n = 0; s_rv_full = 0ull;
     /* 11.12 (DC_ROOM_PAINTED_SEAM_HOLD): закрашенное строгой проверкой на прошлом пересчёте - для шва едущей стопки */
     const int seam = rv_seam_on(); long n_held = 0;
-    if (seam) { memcpy(s_rv_rawp, s_rv_raw, sizeof s_rv_raw); s_rv_rawp_pass = s_rv_raw_pass;
-                memset(s_rv_raw, 0, sizeof s_rv_raw); s_rv_raw_pass = s_rv_pass; }
+    if (seam) { if (s_rv_raw_n || s_rv_rawp_n || !s_rvc_use) memcpy(s_rv_rawp, s_rv_raw, sizeof s_rv_raw);
+                s_rv_rawp_pass = s_rv_raw_pass; s_rv_rawp_n = s_rv_raw_n;
+                if (s_rv_raw_n || !s_rvc_use) memset(s_rv_raw, 0, sizeof s_rv_raw);
+                s_rv_raw_pass = s_rv_pass; s_rv_raw_n = 0; }
     const int seam_prev = seam && s_rv_rawp_pass >= 0 && s_rv_pass - s_rv_rawp_pass <= 2;
     s_rv_held_n = 0;
     if (ns < 2) return;
@@ -10279,7 +11224,8 @@ static void rv_build(const uint8_t *ram, uint32_t S) {
         RvSec tmp = sec[b]; sec[b] = sec[b-1]; sec[b-1] = tmp;
     }
     s_rv_bkh_n = 0;
-    for (int i = 0; i < ns; i++) rv_load(ram, &sec[i]);
+    if (s_rvc_use) { const uint64_t bst = rvc_bake_state(); for (int i = 0; i < ns; i++) rvc_read(ram, &sec[i], bst); }
+    else for (int i = 0; i < ns; i++) rv_load(ram, &sec[i]);
     const float D = rv_dist(), SH = rv_share();
     char log[600]; int ln = 0; log[0] = 0; long total = 0;
     /* 11.12 (DC_ROOM_PAINTED_UNDER_FLOOR): неподвижная секция целиком под консольной плоскостью опущенного пола, в его площади,
@@ -10314,7 +11260,8 @@ static void rv_build(const uint8_t *ram, uint32_t S) {
         if ((uf_mask >> E->k) & 1ull) continue;                /* 11.12: под опущенным полом - уже снята целиком */
         uint8_t *cls = (uint8_t *)calloc((size_t)E->np, 1); if (!cls) break;
         double a_all = 0.0, a_par = 0.0;
-        for (int i = 0; i < E->np; i++) {
+        const int kept = s_rvc_use && rvc_classes(sec, ns, si, D, live_pairs, &live_used, cls, &a_all, &a_par);
+        for (int i = 0; i < E->np && !kept; i++) {
             const RvPoly *p = &E->p[i];
             if (p->bkh) continue;                              /* 13.11 (ST307): спрятан запеканием - не в счёт */
             a_all += p->area;
@@ -10336,7 +11283,7 @@ static void rv_build(const uint8_t *ram, uint32_t S) {
             long hid = 0, held = 0;
             for (int i = 0; i < E->np; i++) {
                 const uint32_t key = (E->p[i].rec & 0x1FFFFFu) | ((uint32_t)E->k << 21);
-                if (cls[i]) { rv_add(key); if (seam) rvs_add(s_rv_raw, key); hid++; continue; }
+                if (cls[i]) { rv_add(key); if (seam) { rvs_add(s_rv_raw, key); s_rv_raw_n++; } hid++; continue; }
                 /* 11.12 (DC_ROOM_PAINTED_SEAM_HOLD): на прошлом пересчёте закрашен, сейчас все точки лишь на краю закрашивающих */
                 if (!seam_prev || E->p[i].bkh || !rvs_has(s_rv_rawp, key)) continue;
                 const RvPoly *p = &E->p[i];
@@ -10434,12 +11381,21 @@ static void rv_build(const uint8_t *ram, uint32_t S) {
         }
     }
     s_rv_held_n = (int)n_held;                                /* 11.12: держали шов - следующий проход пересчитывается */
-    for (int i = 0; i < ns; i++) free(sec[i].p);
+    if (!s_rvc_use) for (int i = 0; i < ns; i++) free(sec[i].p);   /* 22.12: the kept ones belong to s_rvc */
     char fal[120]; fal[0] = 0;
     if (n_fa || n_gone) snprintf(fal, sizeof fal, " [frame A: %d slots by the last tick's record, %d with the gate gone this tick]", n_fa, n_gone);
     char ufs[400]; ufs[0] = 0;
     if (uf_mask) snprintf(ufs, sizeof ufs, " [under a floor drawn on the player's plane, the console paints it with the floor:%s - not drawn "
                                            "(DC_ROOM_PAINTED_UNDER_FLOOR=0 off)]", uflog);
+    /* 22.12.2026: in a room where a piece moves the line was written on every tick - now when the answer is another one */
+    { static uint32_t said = 0u; uint32_t h = 2166136261u;
+#define RVC_L(x) h = (h ^ (uint32_t)(x)) * 16777619u
+      RVC_L(dc_room_current()); RVC_L(ns); RVC_L(total); RVC_L(s_rv_bkh_n); RVC_L(live_used); RVC_L((uint32_t)s_rv_full); RVC_L((uint32_t)(s_rv_full >> 32));
+      for (const char *q = log; *q; q++) RVC_L((uint8_t)*q);
+      for (const char *q = uflog; *q; q++) RVC_L((uint8_t)*q);
+#undef RVC_L
+      if (s_rvc_use && h == said) return;
+      if (!(rvc_chk() && !s_rvc_use)) said = h; }
     fprintf(stderr, "room painted: room %d - %d mode-2 sections, %ld polys of painted-over versions hidden (ordering table: slot, then entry; D=%.0f, %u ms):%s%s%s%s; "
                     "%ld polys the bake hides paint nothing and are not counted (DC_ROOM_PAINTED_BAKE=0 off) (DC_ROOM_PAINTED=0 off)%c",
             dc_room_current(), ns, total, (double)D, SDL_GetTicks() - t0, ln ? log : (uf_mask ? "" : " none"),
@@ -10667,12 +11623,17 @@ static uint64_t rl_ot_prio(const float vv[][3], int nv, const float *TR, uint32_
  * текселями (решётка) — изнанки отбрасываются, как NCLIP консоли, иначе обе двусторонние спорят.
  * DC_ZF_CONSOLE=0 / DC_ZF_CONSOLE_TWIN=0 — выкл; галки в F8 (dc_zfopt_user.cfg: console, twincull). */
 #define ZC_MAXP    8192
+#if defined(__SSE2__) || defined(_M_X64)                     /* 22.12: mvo_rows_near, four boxes at a time */
+#include <emmintrin.h>
+#define DC_MVO_SSE 1
+#endif
 #define ZC_HN      16384
 #define ZC_MAXPAIR 8192
 #define ZC_DN      16384
 typedef struct {
     uint32_t id, key, rec, hslot;   /* id = адрес записи; hslot — своя ячейка в таблице поиска */
     uint8_t  nv, obj, alpha, live, level, twin, big, dup, inpair;   /* dup — двойник, закрытый победителем: отодвинуть */
+    uint8_t  hl, mvd;            /* 27.12.2026: zc_holed_on - the layers of the pictures with holes under it; the studio has shifted it */
     uint8_t  objnow;             /* 28.09 (7): как полигон выводится СЕЙЧАС (объект — без DC_ROOM_ZBIAS); obj — как при занесении */
     uint16_t tp, cl;
     int16_t  ord;                /* 23.11: порядок вывода куска, занёсшего полигон (s_rl_ot_order) - см. zc_id */
@@ -10699,12 +11660,24 @@ static uint32_t  s_mvo_qgp[ZC_MAXP];
 static long      s_mvo_lay_eq[36];              /* 29.11 вечер: на каком обходе полигоны записи ушли за подвижный в споре (mvo_regroup_on) */
 static uint32_t  s_mvo_lay_egp[36];             /*              и какой группы они были */
 static int       s_zc_n = 0, s_zc_room = -2, s_zc_dirty = 0;
+static float     s_zc_bx[6][ZC_MAXP]; static int s_zc_bxn = 0;     /* 22.12: the boxes of the set in rows (mvo_rows_*), and how many of them are filled */
 /* ГОРЯЧИЙ ПУТЬ (зовётся на каждый полигон обхода) держится на трёх мелких таблицах: id в ячейке, номер полигона и его
  * флаги. Большой массив ZcPoly (1.7 МБ) трогается только у участников пар — иначе каждый полигон стоил промаха кэша
  * (замер 16.09: sim 4.8 -> 5.2 мс на кадр, после — 4.8). Флаги: 0..3 слой, 4 изнанка, 5 двойник, 6 тело над объектом,
  * 7 участник пары (обновлять приоритет консоли). */
 static uint32_t  s_zc_hid[ZC_HN];
 static uint8_t   s_zc_flags[ZC_HN];
+/* 27.12.2026. His words (slot 18, ST403): "the hatch's picture there ahead on the floor disappears, though all is set right in the studio". The round cover is a square with clear corners that lies on the floor in its very plane. In a room baked by the
+ * studio the console's order is silent (the studio's shifts decide there), nothing shifts this pair, and equal depths went by their rounding: the cover was there from 6 to 10 m and gone nearer and farther. A picture with holes that lies WHOLLY on solid
+ * polygons in their plane and that the console draws over them is there to be seen: under them it never could be. It gets the console's layer (0.12 % of the depth to the eye) in such a room too, and what lies on it by the same order - one more. Solid
+ * on solid, and a pair the studio has shifted, stay as they are. DC_ZF_HOLED=0 - as before */
+static uint8_t   s_zc_hol[ZC_HN];
+static int       s_zc_hl = 0, s_zc_mvd = 0;      /* the layers of the polygon that has just passed zc_note (as s_zc_cur); the caller's word: the studio has shifted it */
+static int zc_holed_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ZF_HOLED"); v = (e && *e == '0') ? 0 : 1; fprintf(stderr, "room depth: a picture with holes that lies wholly on solid polygons in their plane is seen in a room baked by the studio too - %s (DC_ZF_HOLED)%c", v ? "on" : "off, as before", 10); }
+    return v;
+}
 static int32_t   s_zc_hash[ZC_HN];
 static ZcPair    s_zcp[ZC_MAXPAIR];
 static int       s_zcp_n = 0;
@@ -10728,6 +11701,25 @@ static int16_t   s_zcm_pl[36][3];
 static uint32_t  s_zcm_gp[36];
 static uint8_t   s_zcm_hold[36];
 static int       s_zc_dirty_mv = 0;
+/* 25.12.2026 - THE PAIRS OF THE STILL GEOMETRY ARE SEARCHED ONCE. Before: with every new polygon, and every eighth tick while anything at all rode, all the
+ * polygons of the room were compared with each other again (ST60A, ST611, ST612: up to 36 times in 1.7 s). Now what stands keeps its pairs; a piece that has come or
+ * has moved brings only its own ones: it is taken out of the order, put at its new place, and compared with its neighbours. The answer is the same, pair for pair
+ * (DC_ZF_PAIRS_INC=2 - both ways, compared). =0 - as before. */
+static int      *s_zc_ord = NULL; static int s_zc_ordn = 0;   /* the polygons in the order of the search */
+static uint8_t   s_zc_ch[ZC_MAXP];                            /* new, or moved since the last search */
+static long      s_zc_stat_full = 0, s_zc_stat_inc = 0;
+/* 25.12.2026 - A LOADED ROOM IS KNOWN ON ITS FIRST WALK. The pairs of the things that have a place of their own waited for the seventh walk after any change of the camera (after a cut the records of the
+ * pieces are for some ticks those of the camera before), and after a quickload the picture was held for them: 276 ms, up to 410. But a load brings the records and the camera of one and the same
+ * tick - nothing is mixed; the second walk, a whole tick of the game later, already gives in every room the answers the room keeps (measured in 52 of them against those of a second later). Now it
+ * counts as a settled one, till the camera changes. DC_ZF_FIRST_WALK=0 - as before. */
+static long      s_zc_load_pass = -1000;                      /* the walk that saw the load, or the first one in a room entered by a door */
+static int       s_zc_load_door = 0;                          /* ... it was a door */
+static int       s_zc_new = 0;                                /* polygons no search has seen yet: the picture waits for them, not for what rides (its pairs of the last tick stand) */
+static int zc_first_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ZF_FIRST_WALK"); v = e ? atoi(e) : 2; if (v < 0 || v > 6) v = 2; } return v; }
+static int zc_first_room(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ZF_FIRST_ROOM"); v = (e && *e == '0') ? 0 : 1; } return v; }      /* the same for a room entered by a door */
+static int zc_stable(void) { const long n = s_rl_passno - s_zc_load_pass; return (s_rl_passno - s_zc_cut_pass) > 6 || (n < 7 && zc_first_on() && (!s_zc_load_door || zc_first_room()) && n >= zc_first_on() - 1 && s_zc_cut_pass <= s_zc_load_pass + zc_first_on() - 1); }
+static void zc_first_check(void);
+static int zc_inc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ZF_PAIRS_INC"); v = e ? atoi(e) : 1; if (v < 0 || v > 2) v = 1; } return v; }
 static int       s_zc_decide_soon = 0;   /* 18.10: пары пересчитаны по сдвигу - решить на следующем обходе (приоритеты уже свежие) */
 static int zcm_env(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ZF_CONSOLE_MOVERS"); v = (e && *e == '0') ? 0 : 1; } return v; }
 static int zcm_moved(int k) { return (k >= 0 && k < 36 && s_zcm_hold[k]) ? 1 : 0; }
@@ -10789,9 +11781,10 @@ void dc_zf_twincull_set(int on)  { zc_env(); s_zc_twin_on = on ? 1 : 0; zfopt_sa
 static uint32_t s_zci_seen[16];                 /* 23.11: журнал zc_id - куски, получившие свой полигон в этой комнате */
 static int      s_zci_n = 0, s_zci_lines = 0;
 static void zc_reset(void) {
-    s_zc_n = 0; s_zcp_n = 0; s_zc_dirty = 0; s_zci_n = 0;
+    s_zc_bxn = 0;                                            /* 22.12: mvo_rows_* */
+    s_zc_n = 0; s_zcp_n = 0; s_zc_dirty = 0; s_zci_n = 0; s_zc_ordn = 0; s_zc_new = 0; memset(s_zc_ch, 0, sizeof s_zc_ch);
     memset(s_zc_hash, 0, sizeof s_zc_hash); memset(s_zcd, 0, sizeof s_zcd);
-    memset(s_zc_hid, 0, sizeof s_zc_hid); memset(s_zc_flags, 0, sizeof s_zc_flags);
+    memset(s_zc_hid, 0, sizeof s_zc_hid); memset(s_zc_flags, 0, sizeof s_zc_flags); memset(s_zc_hol, 0, sizeof s_zc_hol);
     memset(s_zc_klev, 0, sizeof s_zc_klev); memset(s_zc_kkey, 0, sizeof s_zc_kkey);
     s_zc_stat_pairs = s_zc_stat_moved = s_zc_stat_twin = s_zc_stat_maxlev = s_zc_stat_auth = 0;
     memset(s_zcm_gp, 0, sizeof s_zcm_gp); memset(s_zcm_hold, 0, sizeof s_zcm_hold); s_zc_dirty_mv = 0;   /* 18.10: сдвинувшиеся секции */
@@ -10814,7 +11807,7 @@ static int zc_hash_put(uint32_t id, int idx) {
     uint32_t h = (id * 2654435761u) >> 18;
     for (int p = 0; p < 64; p++) {
         uint32_t i = (h + (uint32_t)p) & (ZC_HN - 1);
-        if (!s_zc_hash[i]) { s_zc_hash[i] = idx + 1; s_zc_hid[i] = id; s_zc_flags[i] = 0x80; return (int)i; }
+        if (!s_zc_hash[i]) { s_zc_hash[i] = idx + 1; s_zc_hid[i] = id; s_zc_flags[i] = 0x80; s_zc_hol[i] = 0; return (int)i; }
     }
     return -1;
 }
@@ -10937,17 +11930,20 @@ static int zc_geom_refresh(ZcPoly *z, const uint8_t *ram, uint32_t rec, int nv, 
  * вернуть флаги полигона (0 — не в наборе): 0..3 слой, 4 изнанка, 5 двойник, 6 тело над объектом */
 static int zc_note(const uint8_t *ram, uint32_t rec, int nv, const int mm[][3], const float vv3[][3],
                    const float *R, const float *TR, int is_object, int semi, uint16_t tp, uint16_t cl, uint32_t coff) {
-    s_zc_cur = -1;
+    s_zc_cur = -1; s_zc_hl = 0;
     if (!s_zc_on && !s_zc_twin_on) return 0;
     if (!s_zc) { s_zc = (ZcPoly *)calloc(ZC_MAXP, sizeof *s_zc); if (!s_zc) return 0; }
-    const int stable = (s_rl_passno - s_zc_cut_pass) > 6;
+    const int stable = zc_stable();
     (void)R; (void)TR;
     uint32_t id = zc_id(rec, is_object, nv, vv3);
     int slot = zc_slot(id);
     /* 18.10: секция сдвинулась (створки лифта ST50B) - свежая геометрия занесённого объектом полигона, пары пересчитать */
     if (slot >= 0 && is_object && stable && s_rl_best_w > 0 && zcm_moved(s_rl_ot_order)) {
         ZcPoly *zm = &s_zc[s_zc_hash[slot] - 1];
-        if (zm->obj && zc_geom_refresh(zm, ram, rec, nv, vv3)) { s_zc_dirty++; s_zc_dirty_mv = 1; }
+        if (zm->obj && zc_geom_refresh(zm, ram, rec, nv, vv3)) { s_zc_dirty++; s_zc_dirty_mv = 1;
+            const int zi = (int)(zm - s_zc);                         /* 22.12: its box in the rows (mvo_rows_*) */
+            s_zc_ch[zi] = 1;
+            if (zi < s_zc_bxn) for (int c = 0; c < 3; c++) { s_zc_bx[c][zi] = zm->lo[c]; s_zc_bx[3 + c][zi] = zm->hi[c]; } }
     }
     if (slot < 0) {
         if (semi || s_zc_n >= ZC_MAXP) return 0;           /* полупрозрачные спорят по своей очереди — не берём */
@@ -10996,6 +11992,7 @@ static int zc_note(const uint8_t *ram, uint32_t rec, int nv, const int mm[][3], 
         slot = zc_hash_put(id, s_zc_n);
         if (slot < 0) return 0;
         z->hslot = (uint32_t)slot;
+        s_zc_ch[s_zc_n] = 1; s_zc_new++;
         s_zc_n++;
         s_zc_dirty++;
     }
@@ -11003,12 +12000,14 @@ static int zc_note(const uint8_t *ram, uint32_t rec, int nv, const int mm[][3], 
     if ((fl & 0x80) && stable) {         /* участник пары (или новый): приоритет консоли этого обхода */
         ZcPoly *z = &s_zc[s_zc_hash[slot] - 1];
         z->prio = rl_ot_prio(vv3, nv, TR, rec); z->prio_pass = s_rl_passno;
+        z->mvd = (uint8_t)(s_zc_mvd != 0);
         z->objnow = (uint8_t)(is_object ? 1 : 0);                  /* 28.09 (7): см. zc_decide, «тело над объектом» */
         z->live = (uint8_t)(s_rl_emit_src && (s_rl_emit_src[0] == 'w' || s_rl_emit_src[0] == 'o' ||
                                               strcmp(s_rl_emit_src, "fillm") == 0 ||
                                               strcmp(s_rl_emit_src, "filli") == 0 || s_md_live));   /* 16.09 ночь: индикатор таблицы в достройке; 08.11: модель (M4) */
     }
     s_zc_cur = s_zc_hash[slot] - 1;                  /* 22.11: mvo_* */
+    s_zc_hl = s_zc_hol[slot];
     return fl & 0x7F;
 }
 /* флаги полигона без записи в набор (проход трассировки); id - из zc_id */
@@ -11139,12 +12138,33 @@ static void zc_decide(void) {
         }
         if (!changed) break;
     }
+    for (int i = 0; i < s_zc_n; i++) s_zc[i].hl = 0;
+    if (zc_holed_on()) {                                     /* 27.12.2026: round 0 - how much of a picture with holes lies on solid ones; then the layers, as above */
+        static float hcov[ZC_MAXP]; memset(hcov, 0, (size_t)s_zc_n * sizeof hcov[0]); int nh = 0;
+        for (int round = 0; round < 9; round++) {
+            int changed = 0;
+            for (int k = 0; k < s_zcp_n; k++) {
+                ZcPair *pr = &s_zcp[k];
+                if (pr->kind != 1) continue;
+                ZcPoly *A = &s_zc[pr->a], *B = &s_zc[pr->b];
+                uint32_t ida = A->id < B->id ? A->id : B->id, idb = A->id < B->id ? B->id : A->id;
+                ZcDec *d = zc_dec_slot(ida, idb, 0);
+                if (!d || d->win > 1) continue;
+                ZcPoly *W = ((d->win == 0) == (A->id == ida)) ? A : B, *L = (W == A) ? B : A;
+                const int own = W->alpha && !L->alpha && !W->mvd && !L->mvd;
+                if (!round) { if (own) hcov[W - s_zc] += pr->ar; continue; }
+                if ((L->hl || (own && hcov[W - s_zc] >= 0.9f * W->area)) && W->hl <= L->hl && L->hl < 8) { if (!W->hl) nh++; W->hl = (uint8_t)(L->hl + 1); changed = 1; }
+            }
+            if (round && !changed) break;
+        }
+        static int sr = -3, sn = -1; if (nh != sn || sr != s_zc_room) { sn = nh; sr = s_zc_room; if (nh) fprintf(stderr, "room depth: ST%03X - %d polygons with holes lie on solid ones in their plane (or on such): a layer nearer in a baked room (DC_ZF_HOLED=0 off)%c", (unsigned)dc_room_stcode(), nh, 10); }
+    }
     int moved = 0, twins = 0, maxlev = 0;
     memset(s_zc_klev, 0, sizeof s_zc_klev); memset(s_zc_kkey, 0, sizeof s_zc_kkey);
     for (int i = 0; i < s_zc_n; i++) {   /* флаги в мелкую таблицу — горячий путь не трогает большой массив */
         const ZcPoly *z = &s_zc[i];
         uint8_t f = (uint8_t)((z->level & 15) | (z->twin ? 16 : 0) | (z->dup ? 32 : 0) | (z->big ? 64 : 0) | (z->inpair ? 0x80 : 0));
-        s_zc_flags[z->hslot] = f;
+        s_zc_flags[z->hslot] = f; s_zc_hol[z->hslot] = z->hl;
         if (z->level) { moved++; if (z->level > maxlev) maxlev = z->level;
             uint32_t h = (z->key * 2654435761u) >> 18;
             for (int p = 0; p < 32; p++) { uint32_t j = (h + (uint32_t)p) & (ZC_HN - 1);
@@ -11159,80 +12179,136 @@ static int zc_ord_cmp(const void *A, const void *B) {
     if (a->ax != b->ax) return a->ax - b->ax;
     return (a->cd < b->cd) ? -1 : (a->cd > b->cd);
 }
+/* do they lie on one another (A - the lower one in the order of the search): 0 - no, 1 - who is on top is to be decided, 2 - the front and the back of a grate, 3 - the same corners, 255 - look the same */
+static int zc_pair(const ZcPoly *A, const ZcPoly *B, float *area) {
+    const float G = s_zc_gap;
+    float dot = A->n[0] * B->n[0] + A->n[1] * B->n[1] + A->n[2] * B->n[2];
+    if (fabsf(dot) < 0.998f) return 0;
+    /* те же вершины (двойники) тоже здесь: rl_dup_lose узнаёт их по вершинам в виде камеры игры, а у куска
+     * достройки матрица пары отличается от записи таблицы на округление — замер слот 3, порог двери: e14 и
+     * достройка e74 спорили на 87 % площади. Одинаковые на вид отсеются ниже. */
+    int sep = 0;
+    for (int c = 0; c < 3; c++) if (B->lo[c] > A->hi[c] + G || B->hi[c] < A->lo[c] - G) { sep = 1; break; }
+    if (sep) return 0;
+    int in_plane = 1;
+    for (int k = 0; k < B->nv && in_plane; k++)
+        if (fabsf(A->n[0] * B->w[k][0] + A->n[1] * B->w[k][1] + A->n[2] * B->w[k][2] - A->d) > G) in_plane = 0;
+    for (int k = 0; k < A->nv && in_plane; k++)
+        if (fabsf(B->n[0] * A->w[k][0] + B->n[1] * A->w[k][1] + B->n[2] * A->w[k][2] - B->d) > G) in_plane = 0;
+    if (!in_plane) return 0;
+    float cut[16][2];
+    int nc = zc_clip((const float (*)[2])A->ring, A->nv, (const float (*)[2])B->ring, B->nv, cut);
+    if (nc < 3) return 0;
+    float ar = 0.f, cx = 0.f, cy = 0.f;
+    for (int k = 0; k < nc; k++) { ar += cut[k][0] * cut[(k + 1) % nc][1] - cut[(k + 1) % nc][0] * cut[k][1];
+                                   cx += cut[k][0]; cy += cut[k][1]; }
+    ar = fabsf(ar) * 0.5f; cx /= (float)nc; cy /= (float)nc;
+    float amin = A->area < B->area ? A->area : B->area;
+    if (ar < 16.f || ar < 0.01f * amin) return 0;
+    uint8_t kind = 0;
+    if (dot < 0.f) {
+        if (A->alpha || B->alpha) kind = 2;                   /* лицо/изнанка решётки — обе двусторонние */
+    } else if (A->key == B->key) {
+        /* те же вершины в том же порядке — двойник из другого набора кусков (замер слот 6: тело комнаты в записях
+         * e2, e3 и в достройке e65 трижды, цвет вершин чуть разный — рябь на 47–74 % площади). Проигравший по
+         * порядку консоли отодвигается по глубине (он закрыт победителем целиком), победитель не трогается */
+        kind = 3;
+    } else {
+        float ua, va, ub, vb;
+        int looks_same = A->tp == B->tp && A->cl == B->cl && zc_uv_at(A, cx, cy, &ua, &va) && zc_uv_at(B, cx, cy, &ub, &vb) &&
+                         fabsf(ua - ub) < 1.5f && fabsf(va - vb) < 1.5f;
+        if (looks_same) {
+            int dc = 0;
+            for (int c = 0; c < 3; c++) { int x = (int)((A->colavg >> (8 * c)) & 255u) - (int)((B->colavg >> (8 * c)) & 255u);
+                                          if (abs(x) > dc) dc = abs(x); }
+            looks_same = dc <= 12;
+        }
+        kind = looks_same ? 255 : 1;
+    }
+    *area = ar;
+    return kind;
+}
+static int zc_pair_add(int a, int b, int *cnt) {              /* cnt: contested, front and back, same corners, look the same, no room */
+    float ar = 0.f;
+    const int kind = zc_pair(&s_zc[a], &s_zc[b], &ar);
+    if (!kind) return 0;
+    if (kind == 255) { cnt[3]++; return 0; }
+    if (s_zcp_n >= ZC_MAXPAIR) { cnt[4]++; return 0; }
+    s_zcp[s_zcp_n].a = a; s_zcp[s_zcp_n].b = b; s_zcp[s_zcp_n].kind = (uint8_t)kind; s_zcp[s_zcp_n].ar = ar; s_zcp_n++;
+    cnt[kind - 1]++;
+    return 1;
+}
+static void zc_pairs_full(int *cnt) {                         /* every polygon with every one near its plane */
+    for (int i = 0; i < s_zc_n; i++) s_zc_ord[i] = i;
+    qsort(s_zc_ord, (size_t)s_zc_n, sizeof s_zc_ord[0], zc_ord_cmp);
+    s_zc_ordn = s_zc_n; s_zcp_n = 0;
+    for (int ii = 0; ii < s_zc_n; ii++) {
+        const ZcPoly *A = &s_zc[s_zc_ord[ii]];
+        for (int jj = ii + 1; jj < s_zc_n; jj++) {
+            const ZcPoly *B = &s_zc[s_zc_ord[jj]];
+            if (B->ax != A->ax || B->cd - A->cd > s_zc_gap) break;
+            (void)zc_pair_add(s_zc_ord[ii], s_zc_ord[jj], cnt);
+        }
+    }
+    s_zc_stat_full++;
+}
+static int zc_pairs_again(int *cnt) {                         /* only the pairs of what has come or has moved; 0 - too much of it, or nothing to keep */
+    static int ch[ZC_MAXP]; int c = 0, o = 0, m = 0;
+    for (int i = 0; i < s_zc_n; i++) if (s_zc_ch[i]) ch[c++] = i;
+    if (!s_zc_ordn || c * 3 > s_zc_n) return 0;
+    for (int k = 0; k < s_zcp_n; k++) if (!s_zc_ch[s_zcp[k].a] && !s_zc_ch[s_zcp[k].b]) { s_zcp[m++] = s_zcp[k]; if (s_zcp[m - 1].kind) cnt[s_zcp[m - 1].kind - 1]++; }
+    s_zcp_n = m;
+    for (int i = 0; i < s_zc_ordn; i++) if (!s_zc_ch[s_zc_ord[i]]) s_zc_ord[o++] = s_zc_ord[i];
+    qsort(ch, (size_t)c, sizeof ch[0], zc_ord_cmp);
+    for (int w = o + c - 1, p = o - 1, q = c - 1; q >= 0; w--) {
+        if (p >= 0 && zc_ord_cmp(&s_zc_ord[p], &ch[q]) > 0) s_zc_ord[w] = s_zc_ord[p--]; else s_zc_ord[w] = ch[q--];
+    }
+    s_zc_ordn = o + c;
+    for (int i = 0; i < s_zc_ordn; i++) {
+        const int d = s_zc_ord[i];
+        if (!s_zc_ch[d]) continue;
+        const ZcPoly *D = &s_zc[d];
+        for (int j = i - 1; j >= 0; j--) { const int x = s_zc_ord[j]; const ZcPoly *X = &s_zc[x]; if (X->ax != D->ax || D->cd - X->cd > s_zc_gap) break; if (!s_zc_ch[x]) (void)zc_pair_add(x, d, cnt); }
+        for (int j = i + 1; j < s_zc_ordn; j++) { const int x = s_zc_ord[j]; const ZcPoly *X = &s_zc[x]; if (X->ax != D->ax || X->cd - D->cd > s_zc_gap) break; (void)zc_pair_add(d, x, cnt); }
+    }
+    s_zc_stat_inc++;
+    return 1;
+}
+static int zc_pair_cmp(const void *A, const void *B) {
+    const ZcPair *a = (const ZcPair *)A, *b = (const ZcPair *)B;
+    const int a0 = a->a < a->b ? a->a : a->b, a1 = a->a < a->b ? a->b : a->a, b0 = b->a < b->b ? b->a : b->b, b1 = b->a < b->b ? b->b : b->a;
+    return a0 != b0 ? a0 - b0 : a1 != b1 ? a1 - b1 : (int)a->kind - (int)b->kind;
+}
+static void zc_pairs_check(void) {                            /* DC_ZF_PAIRS_INC=2: the kept and the new ones against the whole search */
+    static ZcPair was[ZC_MAXPAIR]; const int n = s_zcp_n; int cnt[5] = { 0 }, bad = 0; static long nc = 0, nb = 0;
+    memcpy(was, s_zcp, (size_t)n * sizeof was[0]); qsort(was, (size_t)n, sizeof was[0], zc_pair_cmp);
+    zc_pairs_full(cnt); s_zc_stat_full--;
+    static ZcPair now[ZC_MAXPAIR]; memcpy(now, s_zcp, (size_t)s_zcp_n * sizeof now[0]); qsort(now, (size_t)s_zcp_n, sizeof now[0], zc_pair_cmp);
+    if (n != s_zcp_n) bad = 1;
+    for (int k = 0; k < n && !bad; k++) if (zc_pair_cmp(&was[k], &now[k]) || fabsf(was[k].ar - now[k].ar) > 0.001f * now[k].ar + 0.5f) bad = 1;
+    nc++; nb += bad;
+    if (bad || nc % 50 == 0) fprintf(stderr, "zfight: PAIRS %s - %d kept and new, %d by the whole search (compared %ld times, differ %ld)%c", bad ? "DIFFER" : "agree", n, s_zcp_n, nc, nb, 10);
+}
 static void zc_analyze(void) {
     extern uint64_t s_frame_count;
     extern unsigned int SDL_GetTicks(void);
     unsigned int t0 = SDL_GetTicks();
-    static int *ord = NULL;
-    if (!ord) { ord = (int *)malloc(sizeof(int) * ZC_MAXP); if (!ord) return; }
-    for (int i = 0; i < s_zc_n; i++) { ord[i] = i; s_zc[i].inpair = 0; }
-    qsort(ord, (size_t)s_zc_n, sizeof ord[0], zc_ord_cmp);
-    s_zcp_n = 0;
-    int fights = 0, twins = 0, same = 0, overflow = 0, dups = 0;
-    const float G = s_zc_gap;
-    for (int ii = 0; ii < s_zc_n; ii++) {
-        const ZcPoly *A = &s_zc[ord[ii]];
-        for (int jj = ii + 1; jj < s_zc_n; jj++) {
-            const ZcPoly *B = &s_zc[ord[jj]];
-            if (B->ax != A->ax || B->cd - A->cd > G) break;
-            float dot = A->n[0] * B->n[0] + A->n[1] * B->n[1] + A->n[2] * B->n[2];
-            if (fabsf(dot) < 0.998f) continue;
-            /* те же вершины (двойники) тоже здесь: rl_dup_lose узнаёт их по вершинам в виде камеры игры, а у куска
-             * достройки матрица пары отличается от записи таблицы на округление — замер слот 3, порог двери: e14 и
-             * достройка e74 спорили на 87 % площади. Одинаковые на вид отсеются ниже. */
-            int sep = 0;
-            for (int c = 0; c < 3; c++) if (B->lo[c] > A->hi[c] + G || B->hi[c] < A->lo[c] - G) { sep = 1; break; }
-            if (sep) continue;
-            int in_plane = 1;
-            for (int k = 0; k < B->nv && in_plane; k++)
-                if (fabsf(A->n[0] * B->w[k][0] + A->n[1] * B->w[k][1] + A->n[2] * B->w[k][2] - A->d) > G) in_plane = 0;
-            for (int k = 0; k < A->nv && in_plane; k++)
-                if (fabsf(B->n[0] * A->w[k][0] + B->n[1] * A->w[k][1] + B->n[2] * A->w[k][2] - B->d) > G) in_plane = 0;
-            if (!in_plane) continue;
-            float cut[16][2];
-            int nc = zc_clip((const float (*)[2])A->ring, A->nv, (const float (*)[2])B->ring, B->nv, cut);
-            if (nc < 3) continue;
-            float ar = 0.f, cx = 0.f, cy = 0.f;
-            for (int k = 0; k < nc; k++) { ar += cut[k][0] * cut[(k + 1) % nc][1] - cut[(k + 1) % nc][0] * cut[k][1];
-                                           cx += cut[k][0]; cy += cut[k][1]; }
-            ar = fabsf(ar) * 0.5f; cx /= (float)nc; cy /= (float)nc;
-            float amin = A->area < B->area ? A->area : B->area;
-            if (ar < 16.f || ar < 0.01f * amin) continue;
-            uint8_t kind = 0;
-            if (dot < 0.f) {
-                if (A->alpha || B->alpha) kind = 2;                   /* лицо/изнанка решётки — обе двусторонние */
-            } else if (A->key == B->key) {
-                /* те же вершины в том же порядке — двойник из другого набора кусков (замер слот 6: тело комнаты в записях
-                 * e2, e3 и в достройке e65 трижды, цвет вершин чуть разный — рябь на 47–74 % площади). Проигравший по
-                 * порядку консоли отодвигается по глубине (он закрыт победителем целиком), победитель не трогается */
-                kind = 3;
-            } else {
-                float ua, va, ub, vb;
-                int looks_same = A->tp == B->tp && A->cl == B->cl && zc_uv_at(A, cx, cy, &ua, &va) && zc_uv_at(B, cx, cy, &ub, &vb) &&
-                                 fabsf(ua - ub) < 1.5f && fabsf(va - vb) < 1.5f;
-                if (looks_same) {
-                    int dc = 0;
-                    for (int c = 0; c < 3; c++) { int x = (int)((A->colavg >> (8 * c)) & 255u) - (int)((B->colavg >> (8 * c)) & 255u);
-                                                  if (abs(x) > dc) dc = abs(x); }
-                    looks_same = dc <= 12;
-                }
-                if (looks_same) same++; else kind = 1;
-            }
-            if (!kind) continue;
-            if (s_zcp_n >= ZC_MAXPAIR) { overflow++; continue; }
-            s_zcp[s_zcp_n].a = ord[ii]; s_zcp[s_zcp_n].b = ord[jj]; s_zcp[s_zcp_n].kind = kind; s_zcp[s_zcp_n].ar = ar; s_zcp_n++;
-            s_zc[ord[ii]].inpair = 1; s_zc[ord[jj]].inpair = 1;
-            if (kind == 1) fights++; else if (kind == 2) twins++; else dups++;
-        }
-    }
-    s_zc_stat_pairs = fights;
+    if (!s_zc_ord) { s_zc_ord = (int *)malloc(sizeof(int) * ZC_MAXP); if (!s_zc_ord) return; }
+    int cnt[5] = { 0 };
+    const int inc = zc_inc_on() && zc_pairs_again(cnt);
+    if (inc && zc_inc_on() == 2) zc_pairs_check();
+    if (!inc) zc_pairs_full(cnt);
+    memset(s_zc_ch, 0, (size_t)s_zc_n);
+    for (int i = 0; i < s_zc_n; i++) s_zc[i].inpair = 0;
+    for (int k = 0; k < s_zcp_n; k++) s_zc[s_zcp[k].a].inpair = s_zc[s_zcp[k].b].inpair = 1;
+    s_zc_stat_pairs = cnt[0];
     zc_decide();
     int nobj = 0;
     for (int i = 0; i < s_zc_n; i++) nobj += s_zc[i].obj;
-    fprintf(stderr, "zfight: console order - %d polygons (%d of them objects), %d contested pairs, %d twins on the same vertices, "
+    if (!inc) fprintf(stderr, "zfight: console order - %d polygons (%d of them objects), %d contested pairs, %d twins on the same vertices, "
                     "%d identical-looking, %d front/back pairs%s; forward %d (up to %d layers, %d decided by live records), twins back %d, "
                     "back face dropped for %d; %u ms%c",
-            s_zc_n, nobj, fights, dups, same, twins, overflow ? " (the pair table is full)" : "", s_zc_stat_moved, s_zc_stat_maxlev,
+            s_zc_n, nobj, cnt[0], cnt[2], cnt[3], cnt[1], cnt[4] ? " (the pair table is full)" : "", s_zc_stat_moved, s_zc_stat_maxlev,
             s_zc_stat_auth, s_zc_stat_dup, s_zc_stat_twin, SDL_GetTicks() - t0, 10);
     s_zc_last_run = s_frame_count;
 }
@@ -11242,20 +12318,42 @@ static void zc_walk_begin(const uint8_t *ram) {
     extern long g_cut_event;
     extern int dc_room_current(void);
     int room = dc_room_current();
-    if (room != s_zc_room) { zc_reset(); s_zc_room = room; }
+    if (room != s_zc_room) { zc_reset(); s_zc_room = room; if (s_zc_load_pass != s_rl_passno) { s_zc_load_pass = s_rl_passno; s_zc_load_door = 1; } }
     if (g_cut_event != s_zc_cut_seen) { s_zc_cut_seen = g_cut_event; s_zc_cut_pass = s_rl_passno; }
     zcm_scan(ram);                                   /* 18.10: какие записи таблицы сдвинулись с прошлого обхода */
     mvo_scan(ram);                                   /* 22.11: и повернулись (mvo_*) */
 }
 /* конец обхода растра: набор вырос — пересчёт пар (не чаще раза в 30 кадров, только на устойчивом ракурсе);
  * иначе раз в 15 обходов — перерешить пары по свежим приоритетам */
+static void zc_first_check(void) {                            /* DC_ZF_FIRST_CHK=1: the answers of the first walk after a load against those of a second later */
+    static int on = -1; static uint32_t id[ZC_MAXP]; static uint8_t fl[ZC_MAXP]; static int n = 0; static long at = -1000;
+    if (on < 0) { const char *e = getenv("DC_ZF_FIRST_CHK"); on = e ? atoi(e) : 0; }
+    if (!on) return;
+    if (s_rl_passno - s_zc_load_pass == on - 1) { n = s_zc_n; at = s_zc_load_pass; for (int i = 0; i < n; i++) { id[i] = s_zc[i].id; fl[i] = s_zc_flags[s_zc[i].hslot] & 0x7F; } }
+    if (at == s_zc_load_pass && s_rl_passno - at == 40) {
+        int bad = 0, gone = 0, fresh = 0; char sb[300] = ""; int so = 0;
+        for (int i = 0; i < n; i++) { const int s = zc_slot(id[i]); if (s < 0) { gone++; continue; } if ((s_zc_flags[s] & 0x7F) != fl[i]) { if (bad++ < 6) so += snprintf(sb + so, sizeof sb - (size_t)so, " %06X:%02X->%02X", id[i] & 0xFFFFFFu, fl[i], s_zc_flags[s] & 0x7F); } }
+        for (int i = n; i < s_zc_n; i++) if (s_zc_flags[s_zc[i].hslot] & 0x7F) fresh++;
+        uint64_t sum = 0; int with = 0; for (int i = 0; i < s_zc_n; i++) { const uint32_t f = s_zc_flags[s_zc[i].hslot] & 0x7Fu; if (f) { with++; sum += ((uint64_t)(s_zc[i].id & 0x1FFFFFu) * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)f * 0xC2B2AE3D27D4EB4Full); } }
+        fprintf(stderr, "zfight: FIRST WALK of room %d (%s) - %d polygons then, %d now; answers other %d, gone %d, new ones with an answer %d; all with an answer %d, sum %016llX;%s%c", s_zc_room, dc_room_name(s_zc_room) ? dc_room_name(s_zc_room) : "?", n, s_zc_n, bad, gone, fresh, with, (unsigned long long)sum, sb, 10);
+        at = -1000;
+    }
+}
 static void zc_walk_end(void) {
     extern uint64_t s_frame_count;
     if (!s_zc || (!s_zc_on && !s_zc_twin_on)) return;
-    const int stable = (s_rl_passno - s_zc_cut_pass) > 6;
+    zc_first_check();
+    { static int on = -1; if (on < 0) { const char *e = getenv("DC_ZF_FIRST_CHK"); on = e ? atoi(e) : 0; }
+      if (on && s_rl_passno - s_zc_load_pass < 16) { int nw = 0; for (int i = 0; i < s_zc_n; i++) nw += s_zc_ch[i]; extern long g_cut_event;
+        fprintf(stderr, "zcw: room %d (%s) walk +%ld: polygons %d, dirty %d (moved %d), to search %d, the camera changed at +%ld (%ld), stable %d, zf dirty %d, zf pass +%ld, zc pass +%ld%c", s_zc_room, dc_room_name(s_zc_room) ? dc_room_name(s_zc_room) : "?", s_rl_passno - s_zc_load_pass, s_zc_n, s_zc_dirty, s_zc_dirty_mv, nw, s_zc_cut_pass - s_zc_load_pass, g_cut_event, zc_stable(), s_zf_dirty, s_rs_zf_pass - s_zc_load_pass, s_rs_zc_pass - s_zc_load_pass, 10); } }
+    const int stable = zc_stable();
     if (!stable) return;
+    {   /* 25.12.2026: after a load or a door the answers are asked on every walk till the eighth; on the eighth - all of them anew, as if for the first time (that is where they were asked before) */
+        const long n = s_rl_passno - s_zc_load_pass;
+        if (n > 0 && n < 8 && zc_first_on() && (!s_zc_load_door || zc_first_room())) { s_zc_decide_soon = 1; if (n == 7) memset(s_zcd, 0, sizeof s_zcd); }
+    }
     if (s_zc_dirty && (s_frame_count - s_zc_last_run >= (s_zc_dirty_mv ? 8ull : 30ull) || rs_fresh())) {   /* 18.10: после сдвига секции - через 8; 22.10: новая комната - сразу */
-        const int mv = s_zc_dirty_mv; s_zc_dirty = 0; s_zc_dirty_mv = 0; zc_analyze(); s_rs_zc_pass = s_rl_passno; if (mv) s_zc_decide_soon = 1; }
+        const int mv = s_zc_dirty_mv; s_zc_dirty = 0; s_zc_dirty_mv = 0; zc_analyze(); if (s_zc_new > 0 || !zc_first_on()) s_rs_zc_pass = s_rl_passno; s_zc_new = 0; if (mv) s_zc_decide_soon = 1; }
     else if ((s_zc_decide_soon || (s_rl_passno % 15) == 0) && s_zcp_n > 0) {
         s_zc_decide_soon = 0;
         int m = s_zc_stat_moved, t = s_zc_stat_twin;
@@ -11272,7 +12370,7 @@ int dc_room_settling(void) {
     extern uint64_t gpu_flip_seq(void);
     if (!rs_fresh() || gpu_flip_seq() - s_rs_walk_flip > 2u) return 0;
     if (s_zf_dirty > 0 || (s_rs_zf_pass && s_rs_zf_pass >= s_rl_passno)) return 1;
-    if (s_zc && (s_zc_on || s_zc_twin_on) && (s_zc_dirty || (s_rs_zc_pass && s_rs_zc_pass >= s_rl_passno))) return 1;
+    if (s_zc && (s_zc_on || s_zc_twin_on) && ((zc_first_on() ? s_zc_new : s_zc_dirty) || (s_rs_zc_pass && s_rs_zc_pass >= s_rl_passno))) return 1;
     return 0;
 }
 /* ⭐ 03.12.2026 - ПОСЛЕ ЗАГРУЗКИ СЛЕПКА КОМНАТА ПОКАЗЫВАЕТСЯ ГОТОВОЙ (игрок, слот 5, ST105: «Не должно быть мусорного вот этого
@@ -11285,6 +12383,7 @@ int dc_room_settling(void) {
  * не увидел загрузку и итог разборов не применён к нарисованному кадру, не дольше DC_DOOR_SETTLE мс (main.cpp, s_load_settle).
  * DC_LOAD_SETTLE=0 - как было. */
 static int s_ld_mark = 0;                                            /* main.cpp отметил загрузку, обход растра её ещё не видел */
+static uint64_t s_ld_flip = 0u; static int s_ld_seen = 0;              /* 25.12.2026: the game's pictures since the load */
 static int dc_load_settle_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DC_LOAD_SETTLE"); v = (e && *e == '0') ? 0 : 1; }
@@ -11292,10 +12391,19 @@ static int dc_load_settle_on(void) {
 }
 int dc_room_load_mark(void) {                                        /* main.cpp: загрузка слепка (якорь); 1 - показ ждёт */
     if (!dc_load_settle_on()) return 0;
-    s_ld_mark = 1;
+    s_ld_mark = 1; s_ld_flip = 0u; s_ld_seen = 0;
     return 1;
 }
-int dc_room_load_settling(void) { return s_ld_mark || dc_room_settling(); }
+int dc_room_load_settling(void) {
+    extern uint64_t gpu_flip_seq(void);
+    if (s_ld_mark && zc_first_on()) {                          /* 25.12.2026: the game has shown three pictures since the load and no walk of ours was among them (a film, a screen of the game) - nothing to wait for */
+        const uint64_t f = gpu_flip_seq();
+        if (!s_ld_seen) { s_ld_seen = 1; s_ld_flip = f; }
+        else if (f - s_ld_flip > 3u) s_ld_mark = 0;
+    }
+    if (!s_ld_mark && !s_zc_load_door && zc_first_on() && rs_fresh() && s_rl_passno - s_zc_load_pass < zc_first_on() && gpu_flip_seq() - s_rs_walk_flip <= 2u) return 1;      /* ... and the walk whose answers stand is still ahead */
+    return s_ld_mark || dc_room_settling();
+}
 /* 24.11 ночь: то же для прогона смены комнаты на лестнице (main.cpp, DC_STAIRS_WARM_SETTLE) - ещё и пока текущую комнату не
  * обошли ни разу (её разборов ещё нет) */
 int dc_room_settle_pending(void) {
@@ -11560,6 +12668,46 @@ static int mvo_otz(int mode, int slot, const float (*v)[3], int nv, float trz) {
     if (otz < 0) otz = 0; if (otz > 1023) otz = 1023;
     return otz;
 }
+/* 22.12.2026 (fork, speed) - THE BOXES OF THE SET IN ROWS (mvo_box_*). A moving piece asked every polygon of the set for its box (a line of
+ * memory each), and every polygon of the piece asked every still one near the piece for the planes. The overlap of two polygons is looked for
+ * by the two axes of the plane of the still one (mvo_touch, zc_clip): boxes apart on one of those axes - no overlap, the answer is no
+ * whatever the planes say. The rows are filled as the set grows, thrown away with it and renewed with the geometry of a polygon.
+ * DC_MOVER_ORDER_BOX=0 - as before; DC_MOVER_ORDER_BOX_CHK=1 - what is passed over is tried too (log). */
+static int mvo_box_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_MOVER_ORDER_BOX"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "mover order: still polygons whose boxes are apart from a polygon of the moving piece are passed over before the planes "
+                                 "are asked: %s (DC_MOVER_ORDER_BOX)%c", v ? "on" : "off - every one is tried, as before", 10); }
+    return v;
+}
+static int mvo_box_chk(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_MOVER_ORDER_BOX_CHK"); v = (e && *e == '1') ? 1 : 0; } return v; }
+static void mvo_rows_sync(void) {
+    if (s_zc_bxn > s_zc_n) s_zc_bxn = 0;
+    for (; s_zc_bxn < s_zc_n; s_zc_bxn++) {
+        const ZcPoly *z = &s_zc[s_zc_bxn];
+        for (int c = 0; c < 3; c++) { s_zc_bx[c][s_zc_bxn] = z->lo[c]; s_zc_bx[3 + c][s_zc_bxn] = z->hi[c]; }
+    }
+}
+/* the polygons of the set whose boxes are not apart from [lo - tol, hi + tol], in their order; returns how many */
+static int mvo_rows_near(const float *lo, const float *hi, float tol, int *out) {
+    int n = 0, i = 0;
+    const float L[3] = { lo[0] - tol, lo[1] - tol, lo[2] - tol }, H[3] = { hi[0] + tol, hi[1] + tol, hi[2] + tol };
+#if defined(DC_MVO_SSE)
+    const __m128 l0 = _mm_set1_ps(L[0]), l1 = _mm_set1_ps(L[1]), l2 = _mm_set1_ps(L[2]), h0 = _mm_set1_ps(H[0]), h1 = _mm_set1_ps(H[1]), h2 = _mm_set1_ps(H[2]);
+    for (; i + 4 <= s_zc_n; i += 4) {
+        __m128 a = _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(&s_zc_bx[0][i]), h0), _mm_cmplt_ps(_mm_loadu_ps(&s_zc_bx[3][i]), l0));
+        a = _mm_or_ps(a, _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(&s_zc_bx[1][i]), h1), _mm_cmplt_ps(_mm_loadu_ps(&s_zc_bx[4][i]), l1)));
+        a = _mm_or_ps(a, _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(&s_zc_bx[2][i]), h2), _mm_cmplt_ps(_mm_loadu_ps(&s_zc_bx[5][i]), l2)));
+        int m = (~_mm_movemask_ps(a)) & 15;
+        if (m & 1) out[n++] = i; if (m & 2) out[n++] = i + 1; if (m & 4) out[n++] = i + 2; if (m & 8) out[n++] = i + 3;
+    }
+#endif
+    for (; i < s_zc_n; i++) {
+        if (s_zc_bx[0][i] > H[0] || s_zc_bx[3][i] < L[0] || s_zc_bx[1][i] > H[1] || s_zc_bx[4][i] < L[1] || s_zc_bx[2][i] > H[2] || s_zc_bx[5][i] < L[2]) continue;
+        out[n++] = i;
+    }
+    return n;
+}
 /* подвижный кусок k перед выводом (кадр A: R, TR - вид камеры игры, D, T - кадр; следующий такт: Rn, Tn - вид N, Qr, Cr - пара
  * тела комнаты вид A -> вид N; NULL - кадров между тактами со своей парой у куска нет): границы глубины его полигонов */
 static void mvo_piece(const uint8_t *ram, int k, uint32_t tri, int nt, uint32_t quad, int nq,
@@ -11649,7 +12797,11 @@ static void mvo_piece(const uint8_t *ram, int k, uint32_t tri, int nt, uint32_t 
                     s_rl_passno, k, Q->rec & 0xFFFFFFu, (int)Q->nv, (int)Q->obj, (int)Q->alpha, s_mvo_qpass[i], Q->lo[0], Q->lo[1], Q->lo[2],
                     Q->hi[0], Q->hi[1], Q->hi[2], 10);
         }
-    for (int i = 0; i < s_zc_n; i++) {
+    static int near_[ZC_MAXP]; int nnear = s_zc_n;               /* 22.12: by the rows of boxes - only those near the piece, in the same order */
+    const int rows = mvo_box_on() && !dbgw;
+    if (rows) { mvo_rows_sync(); nnear = mvo_rows_near(lo, hi, tol, near_); }
+    for (int ni = 0; ni < nnear; ni++) {
+        const int i = rows ? near_[ni] : ni;
         const ZcPoly *Q = &s_zc[i];
         if ((Q->alpha && !mvo_cutout_on()) || Q->nv < 3) continue;   /* 29.11 вечер: с вырезами - тоже (mvo_cutout_on) */
         if (dbgw && nwhy < 20000 && (!s_mvo_qpass[i] || s_mvo_qpass[i] < s_rl_passno - 1 || Q->lo[0] > hi[0] + tol || Q->hi[0] < lo[0] - tol ||
@@ -11710,6 +12862,12 @@ static void mvo_piece(const uint8_t *ram, int k, uint32_t tri, int nt, uint32_t 
         const int okA = mvo_plane((const float (*)[3])pwA[i], nv, nA, &dA, &aA);
         const int okN = has_n && mvo_plane((const float (*)[3])pwN[i], nv, nN, &dN, &aN);
         if (!okA && !okN) continue;
+        /* 22.12: the box of the polygon in frame A and at the next tick - for the still ones it cannot reach */
+        float bA[6] = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f }, bN[6] = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
+        if (rows) for (int j = 0; j < nv; j++) for (int c = 0; c < 3; c++) {
+            if (pwA[i][j][c] < bA[c]) bA[c] = pwA[i][j][c]; if (pwA[i][j][c] > bA[3 + c]) bA[3 + c] = pwA[i][j][c];
+            if (has_n) { if (pwN[i][j][c] < bN[c]) bN[c] = pwN[i][j][c]; if (pwN[i][j][c] > bN[3 + c]) bN[3 + c] = pwN[i][j][c]; }
+        }
         const int oP = mvo_otz(ot_mode, ot_slot, (const float (*)[3])pgA[i], nv, TR[2]);
         float ft = 1e30f, fb = -1e30f;                             /* не дальше ft (сверху) и не ближе fb (снизу) */
         int anyt = 0, anyb = 0, qt = -1, qb = -1;
@@ -11718,6 +12876,22 @@ static void mvo_piece(const uint8_t *ram, int k, uint32_t tri, int nt, uint32_t 
         for (int c = 0; c < nc; c++) {
             const ZcPoly *Q = &s_zc[cand[c]];
             const int q = cq[c];
+            if (rows) {                                             /* 22.12: apart on an axis of its plane - no overlap (mvo_box_*) */
+                const int ci = cand[c], a0 = (Q->ax == 0) ? 1 : 0, a1 = (Q->ax == 2) ? 1 : 2;
+                const float l0 = s_zc_bx[a0][ci], l1 = s_zc_bx[a1][ci], h0 = s_zc_bx[3 + a0][ci], h1 = s_zc_bx[3 + a1][ci];
+                const int awA = !okA || bA[a0] > h0 || bA[3 + a0] < l0 || bA[a1] > h1 || bA[3 + a1] < l1;
+                const int awN = !okN || bN[a0] > h0 || bN[3 + a0] < l0 || bN[a1] > h1 || bN[3 + a1] < l1;
+                if (awA && awN) {
+                    if (mvo_box_chk()) {
+                        static long nt_ = 0, nb_ = 0; float ct[16][2], ar_, mn_, mx_;
+                        const int t_ = (okA ? mvo_touch((const float (*)[3])pwA[i], nv, nA, dA, aA, Q, G, ct, &ar_, &mn_, &mx_) : 0) +
+                                       (okN ? mvo_touch((const float (*)[3])pwN[i], nv, nN, dN, aN, Q, G, ct, &ar_, &mn_, &mx_) : 0);
+                        if (t_ && ++nb_ <= 40) fprintf(stderr, "mover order: a still polygon passed over by its box TOUCHES - pass %ld k %d poly %d on %06X%c", s_rl_passno, k, i, Q->rec & 0xFFFFFFu, 10);
+                        if (++nt_ % 1000000 == 0 || nt_ == 1) fprintf(stderr, "mover order: %ld passed over by the box and tried, %ld touch (DC_MOVER_ORDER_BOX_CHK)%c", nt_, nb_, 10);
+                    }
+                    continue;
+                }
+            }
             float cutA[16][2], cutN[16][2], arA = 0.f, arN = 0.f, mnA = 0.f, mxA = 0.f, mnN = 0.f, mxN = 0.f;
             s_mvo_wr = 0;
             const int ncA = okA ? mvo_touch((const float (*)[3])pwA[i], nv, nA, dA, aA, Q, G, cutA, &arA, &mnA, &mxA) : 0;
@@ -11822,15 +12996,24 @@ static void mvo_piece(const uint8_t *ram, int k, uint32_t tri, int nt, uint32_t 
 }
 /* 17.09.2026 вечер (пункт 5): округление вершины для ключа двойников — инструкцией cvtss2si вместо вызова lrintf из
  * CRT (12 вызовов на полигон на каждом обходе). Режим округления тот же — MXCSR (к ближнему чётному), значения —
- * координаты комнаты, далеко от границ int32. */
+ * координаты комнаты, далеко от границ int32. 13.12.2026 (Linux, PR 27): не x86 - lrintf, тот же режим округления. */
+#if defined(__SSE__) || defined(_M_IX86) || defined(_M_X64)
 #include <xmmintrin.h>
+#define DC_HAVE_SSE_ROUND 1
+#else
+#define DC_HAVE_SSE_ROUND 0
+#endif
 /* 1 = такой же полигон (те же вершины в виде камеры игры) консоль нарисовала бы поверх этого */
 static int rl_dup_lose(const float vv[][3], int nv, const float *TR, uint32_t rec, int see_through) {
     if (!rl_dup_on() || nv < 3 || nv > 4) return 0;
     const int isemi = see_through && rl_dup_semikeep_on();   /* 19.11: полупрозрачный - в своей лучшей записи (s_rl_dup_bopq не трогает) */
     int32_t t[4][3];
     for (int k = 0; k < nv; k++)
+#if DC_HAVE_SSE_ROUND
         for (int c = 0; c < 3; c++) t[k][c] = (int32_t)_mm_cvtss_si32(_mm_set_ss(vv[k][c]));
+#else
+        for (int c = 0; c < 3; c++) t[k][c] = (int32_t)lrintf(vv[k][c]);
+#endif
     for (int a = 1; a < nv; a++)                 /* порядок вершин не важен */
         for (int b = a; b > 0; b--) {
             int gt = (t[b-1][0] != t[b][0]) ? (t[b-1][0] > t[b][0]) :
@@ -12300,6 +13483,11 @@ static int uvn_b2b_covered(const uint8_t *ram, uint32_t rec) {
  * тоже бурые (замер её кадра: оттенок 27°, у нас 25°). В других комнатах цветные пятна — красный тон (r,0,0) с полупрозрачностью,
  * а эти два тона на всём диске есть только у клякс ST50C (обзор всех ST*.DAT — skipq/blood_survey.py): правило само собой только
  * для них. Тон (40,20,0) → DC_BLOOD_RED «r,g,b» (по умолчанию 76,6,5), (20,5,0) — вдвое темнее. DC_BLOOD_RED=0 — как у игры. */
+/* ⭐ 21.12.2026 (игрок: «нужна опция, чтобы вернуть декалям всей крови в игре вот эту вот черную подложку... добавить опцию,
+ * чтобы можно было включить типа оригинальное отображение декалей крови... blood view... original, modern»): GAME -> Blood View
+ * (main.cpp game.blood). Original: кровь как у игры - «среднее» 50/50 с тёмными текселями, цвета вершин и краски игры: без
+ * прохода крови (gpu_vk_raster.cpp: прозрачность от яркости, один тон), без перекраски ST50C, пятен ST204 и крови ST114 */
+int g_dc_blood_orig = 0;
 static int s_blood_red[3] = { -1, 0, 0 };
 static void rl_blood_red(uint32_t c, RRVert *pv) {
     if (s_blood_red[0] < 0) {
@@ -12309,7 +13497,7 @@ static void rl_blood_red(uint32_t c, RRVert *pv) {
         else if (e) sscanf(e, "%d,%d,%d", &a, &b, &d);
         s_blood_red[0] = a; s_blood_red[1] = b; s_blood_red[2] = d;
     }
-    if (!s_blood_red[0]) return;
+    if (!s_blood_red[0] || g_dc_blood_orig) return;   /* 21.12.2026: Blood View Original - краска игры */
     const uint32_t t = c & 0xFFFFFFu;
     if (t == 0x001428u) { pv->r = (float)s_blood_red[0]; pv->g = (float)s_blood_red[1]; pv->b = (float)s_blood_red[2]; }
     else if (t == 0x000514u) { pv->r = 0.5f * (float)s_blood_red[0]; pv->g = 0.5f * (float)s_blood_red[1]; pv->b = 0.5f * (float)s_blood_red[2]; }
@@ -12378,7 +13566,7 @@ static int b114_on(void) {
     }
     return (s_b114[0] | s_b114[1] | s_b114[2]) != 0;
 }
-static int bdec_any(void) { const int a = bdec_on(), b = b114_on(); return a | b; }
+static int bdec_any(void) { const int a = bdec_on(), b = b114_on(); return (a | b) && !g_dc_blood_orig; }   /* 21.12.2026: Blood View */
 /* 1 - пятна ST204, 2 - кровь ST114 (18.11), 0 - не наше. Сначала страница и палитра (дёшево), комната - потом */
 static int bdec_kind(int tp, int clut, int code) {
     if (!(code & 2)) return 0;
@@ -12427,6 +13615,15 @@ static int s_emit_dbg_on = 0;                  /* 04.10: замер DC_EMIT_GP_D
  * буфера вершин, шейдер - v_glint). Полосу и её время ставит gpu_vk_raster.cpp glint_ubo_update. Не в катсценах, не в родном
  * режиме (O), только проход растра. DC_GLINT=0 - выкл.; опция GAME -> Item Highlight (game.glint). */
 static int   s_rl_glint = 0;
+/* 26.12.2026 (the player: "the things you pick up ... should have no ambient occlusion. None, neither dynamic nor static. They blend with the surroundings too much now, and that makes them even less noticeable"): 1 while a pickup (a section of type
+ * 2: boxes, cards, keys, devices) is drawn - its vertices carry the mark (colour alpha 24, or the place of the glint 16..17), and the shade of the corners neither falls on it nor comes from it (dc_raster.frag aoMaskOut, dc_ssao*.frag).
+ * DC_ITEM_NO_AO=0 - shaded as everything */
+static int   s_rl_item = 0;
+static int rl_item_noao(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ITEM_NO_AO"); v = (e && *e == '0') ? 0 : 1; fprintf(stderr, "items: the things to pick up have no ambient occlusion: %s (DC_ITEM_NO_AO=0 - shaded as everything)%c", v ? "on" : "off", 10); }
+    return v;
+}
 static int   s_rl_no_camfb = 0;          /* 19.10: полигоны призрака предмета (ig_draw) не идут в треугольники посадки (dc_camfb) */
 static float s_rl_glint_cx = 0.f, s_rl_glint_cy = 0.f, s_rl_glint_k = 0.f;
 static int rl_glint_frame_on(void) {
@@ -13927,6 +15124,8 @@ typedef struct MdPlace {
     int body;                                                    /* 21.11: тело комнаты студии (группу не называет ни один кусок скрипта) */
     int rsw, rsw_oo;                                             /* 25.11 днём: место статики источника подмены (DC_ROOM_SUBST_WHOLE), его порядок */
     int rsw_j;                                                   /* 25.11 ночь: CREATE источника этого места (DC_ROOM_SUBST_LIGHT) */
+    long rt_w;                                                   /* 23.12.2026: the walk of the raster that drew it last (pt_rt_room.inl) */
+    signed char stage;                                           /* 29.12.2026: when the table showed it last - 1 the room stood, 2 its scenery ran past (0 - the table has not shown it) */
 } MdPlace;
 static MdPlace  s_md_p[MD_MAX];
 static int      s_md_n = 0, s_md_frame = 0, s_md_have = 0, s_md_bonly = 0;
@@ -14126,35 +15325,18 @@ static int bkj_ivec(const char *w, int nv, int16_t out[][3], long lo, long hi) {
     }
     return k;
 }
-#ifdef DCME_RELEASE   /* ME 1.08: the room bakes from the program (dc_pak.c, roombake/display/STxxx.json) */
-#include "dc_pak.h"
-#endif
 static char *bk_read(const char *path, long *len) {
-#ifdef DCME_RELEASE
-    {
-        size_t pn = 0;
-        const unsigned char *pp = dc_pak_find(path, &pn);
-        char *pb = (pp && pn < ((size_t)32 << 20)) ? (char *)malloc(pn + 1) : NULL;
-        if (!pb) return NULL;
-        memcpy(pb, pp, pn);
-        pb[pn] = 0;
-        if (len) *len = (long)pn;
-        return pb;
-    }
-#endif
-    FILE *f = fopen(path, "rb");
+    DcSF *f = dc_sf_open(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    dc_sf_seek(f, 0, SEEK_END); long n = dc_sf_tell(f); dc_sf_seek(f, 0, SEEK_SET);
     char *b = (n > 0 && n < (32L << 20)) ? (char *)malloc((size_t)n + 1) : NULL;
-    if (b && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); b = NULL; }
-    fclose(f);
+    if (b && dc_sf_read(b, 1, (size_t)n, f) != (size_t)n) { free(b); b = NULL; }
+    dc_sf_close(f);
     if (b) { b[n] = 0; if (len) *len = n; }
     return b;
 }
 static const char *bk_dir(void);
-#ifndef DCME_RELEASE
 static char *bkov_mods(char *js, const char *name, long *len, int *nl);
-#endif
 /* запекание комнаты name (STxxx) - его бейк из общей папки bk_dir(); path - откуда взято.
  * 10.12.2026 (студия S118): поверх - правки комнаты модов, слой за слоем (bkov_mods ниже); *mod - сколько слоёв легло (0 - ни одного).
  * (09.12 здесь брался бейк пакета модов целиком, bake\display - убрано: студия его больше не пишет) */
@@ -14162,9 +15344,7 @@ static char *bk_read_any(char *path, size_t cap, const char *name, long *len, in
     *mod = 0;
     snprintf(path, cap, "%s\\%s.json", bk_dir(), name);
     char *js = bk_read(path, len);
-#ifndef DCME_RELEASE
-    js = bkov_mods(js, name, len, mod);
-#endif
+    js = bkov_mods(js, name, len, mod);      /* 28.12.2026: in a release too - it is the last dev exactly */
     return js;
 }
 static uint32_t bk_fnv(const uint8_t *p, size_t n, uint32_t h) { for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x01000193u; } return h; }
@@ -14173,7 +15353,7 @@ static const char *bk_dir(void) {
     if (!d[0]) { const char *e = getenv("DC_ROOM_BAKE_DIR"); snprintf(d, sizeof d, "%s", (e && *e) ? e : "..\\..\\RoomBake\\display"); }
     return d;
 }
-#ifndef DCME_RELEASE
+#if 1
 /* ⭐ 10.12.2026 - ПРАВКИ КОМНАТ МОДОВ ПОВЕРХ ЕГО БЕЙКА (формат и правило - студия S118). Игрок 10.12: «все мои изменения, их
  * считаем за дефолтные игры, как в игре было... Поверх него уже создаются моды»; «если он правит комнату, то будет скидываться в
  * папку комнаты». Бейк комнаты - его (RoomBake\display, bk_dir). Мод хранит только свои правки: rooms\STxxx\edit_mesh.json
@@ -14576,12 +15756,10 @@ static void bk_xl_keep(const char *js) {
  * не меняет. Релиз - как был (правок модов и lights.json в нём нет). DC_ROOM_SUBST_MODS_OWN=0 - как было.
  * Возврат: 1 - правки, 2 - свет, 3 - оба; 0 - нет или правило выключено. */
 static int lj_on(void);
+static int lj_full(void);
 static int bk_subst_mods_own(const char *nm, int nlayers, int *lights) {
     *lights = 0;
-#ifdef DCME_RELEASE
-    (void)nm; (void)nlayers;
-    return 0;
-#else
+#if 1
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("DC_ROOM_SUBST_MODS_OWN"); v = (e && *e == '0') ? 0 : 1;
@@ -14591,15 +15769,11 @@ static int bk_subst_mods_own(const char *nm, int nlayers, int *lights) {
     }
     if (!v) return 0;
     extern const char *dc_mods_dir(void);
-    const char *mods = lj_on() ? dc_mods_dir() : NULL;
+    const char *mods = lj_full() ? dc_mods_dir() : NULL;      /* 24.12.2026: Full alone - the room of Characters is drawn as before */
     if (mods) {                                               /* тот же файл и те же условия, что у lj_sync (w == 1) */
-        char p[600];
-        WIN32_FILE_ATTRIBUTE_DATA fa;
+        char p[600]; long long mt = -1, sz = -1;
         snprintf(p, sizeof p, "%srooms\\%s\\lights.json", mods, nm);
-        if (GetFileAttributesExA(p, GetFileExInfoStandard, &fa) && !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            const long long sz = (long long)(((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow);
-            if (sz > 0 && sz < (8ll << 20)) *lights = 1;
-        }
+        if (dc_store_stat(p, &mt, &sz) && sz > 0 && sz < (8ll << 20)) *lights = 1;
     }
     return (nlayers > 0 ? 1 : 0) | (*lights ? 2 : 0);
 #endif
@@ -15741,6 +16915,29 @@ static void bk_xl_tick(const uint8_t *ram) {                 /* 25.11: на ка
     if (s_bk_xl_done && sig == s_bk_xl_sig && s_rsub_gen == s_bk_xl_rgen && s_rsw_gen == s_bk_xl_wgen) return;
     bk_xl_apply(ram, sig);
 }
+/* 22.12.2026 (fork, speed): the bytes the hash of a group was counted from last time - the same bytes, the same hash (bk_check). Kept by the
+ * place of the group in the list; DC_ROOM_BAKE_SAME=0 - counted on every tick, as before; DC_ROOM_BAKE_SAME_CHK=1 - counted too and compared */
+typedef struct { uint8_t *b; uint32_t n, cap, h, tri, quad; int nt, nq; } BkSame;
+static BkSame s_bk_same[BK_GMAX];
+static uint32_t bk_same_hash(int gi, const uint8_t *ram, uint32_t tri, int nt, uint32_t quad, int nq) {
+    static int on = -1, chk = 0; static long nc = 0, nb = 0;
+    if (on < 0) { const char *e = getenv("DC_ROOM_BAKE_SAME"); on = (e && *e == '0') ? 0 : 1; e = getenv("DC_ROOM_BAKE_SAME_CHK"); chk = (e && *e == '1') ? 1 : 0;
+                  fprintf(stderr, "room bake: the hash of a group is counted again only when its bytes changed: %s (DC_ROOM_BAKE_SAME)%c", on ? "on" : "off - on every tick, as before", 10); }
+    BkSame *s = (on && gi >= 0 && gi < BK_GMAX) ? &s_bk_same[gi] : NULL;
+    const uint32_t tn = (uint32_t)nt * 40u, qn = (uint32_t)nq * 52u;
+    const int same = s && s->n && s->tri == tri && s->quad == quad && s->nt == nt && s->nq == nq && !memcmp(s->b, ram + tri, tn) && !memcmp(s->b + tn, ram + quad, qn);
+    if (same && !chk) return s->h;
+    uint32_t h = 0x811C9DC5u;
+    for (int i = 0; i < nt; i++) for (int k = 0; k < 3; k++) h = bk_fnv(ram + tri + (uint32_t)i * 40u + (uint32_t)k * 8u, 6, h);
+    for (int i = 0; i < nq; i++) for (int k = 0; k < 4; k++) h = bk_fnv(ram + quad + (uint32_t)i * 52u + (uint32_t)k * 8u, 6, h);
+    if (chk && same) { if (h != s->h) nb++; if (++nc % 20000 == 1) fprintf(stderr, "room bake: %ld kept hashes counted again, %ld differ (DC_ROOM_BAKE_SAME_CHK)%c", nc, nb, 10); }
+    if (s && !same) {
+        s->n = 0;
+        if (tn + qn > s->cap) { uint8_t *b = (uint8_t *)realloc(s->b, tn + qn + 1024u); if (b) { s->b = b; s->cap = tn + qn + 1024u; } }
+        if (tn + qn <= s->cap && tn + qn > 0u) { memcpy(s->b, ram + tri, tn); memcpy(s->b + tn, ram + quad, qn); s->n = tn + qn; s->h = h; s->tri = tri; s->quad = quad; s->nt = nt; s->nq = nq; }
+    }
+    return h;
+}
 static void bk_check(const uint8_t *ram) {                   /* every frame: the group in memory is the one baked */
     if (s_bk_xl_src && s_bk_xgn > 0) {                        /* 25.11: приёмник подмены - метки источника на его полигонах */
         bk_xl_tick(ram);
@@ -15755,9 +16952,7 @@ static void bk_check(const uint8_t *ram) {                   /* every frame: the
             const uint32_t tri = rrm_u32(ram, gp) & 0x1FFFFFu, quad = rrm_u32(ram, gp + 4u) & 0x1FFFFFu;
             const int nt = (int)rrm_u16(ram, gp + 8u), nq = (int)rrm_u16(ram, gp + 10u);
             if (nt + nq > 0 && tri + (uint32_t)nt * 40u <= 0x200000u && quad + (uint32_t)nq * 52u <= 0x200000u) {
-                uint32_t h = 0x811C9DC5u;
-                for (int i = 0; i < nt; i++) for (int k = 0; k < 3; k++) h = bk_fnv(ram + tri + (uint32_t)i * 40u + (uint32_t)k * 8u, 6, h);
-                for (int i = 0; i < nq; i++) for (int k = 0; k < 4; k++) h = bk_fnv(ram + quad + (uint32_t)i * 52u + (uint32_t)k * 8u, 6, h);
+                const uint32_t h = bk_same_hash(gi, ram, tri, nt, quad, nq);      /* 22.12: the same bytes - the hash of the last tick */
                 if (h == g->sig) {
                     ok = 1;
                     if (!g->mk || g->tri != tri || g->quad != quad || g->nt != nt || g->nq != nq) {
@@ -15864,6 +17059,9 @@ static void bk_check(const uint8_t *ram) {                   /* every frame: the
         }
     }
 }
+static void sk_own_tick(uint8_t *ram);                       /* 26.12.2026: the studio's own pieces (sk_own_*) */
+static int sk_own_rec(uint32_t rec);
+static unsigned s_sk_own_gen;
 static void bk_frame(void) {                                 /* once a frame, from the walk */
     static int on = -1, calc = 0;
     if (on < 0) { const char *e = getenv("DC_ROOM_BAKE"); on = (e && *e == '0') ? 0 : 1;
@@ -15878,6 +17076,7 @@ static void bk_frame(void) {                                 /* once a frame, fr
     if (st != s_bk_st) bk_load(st);
     const uint8_t *ram = memory_get_ram_ptr();
     if ((s_bk_gn > 0 || s_bk_xgn > 0) && ram) bk_check(ram); else { s_bk_live = 0; s_rsub_ov_live = 0; }   /* 25.11: приёмник подмены */
+    sk_own_tick(memory_get_ram_ptr());                        /* 26.12.2026 */
 }
 static int bk_poly(uint32_t rec, int nv, uint8_t *bits, const float **mv) {   /* 1 - a polygon of a baked group */
     if (!(s_bk_xl_nr > 0 && s_rsub_mem && rec >= RSUB_BASE && rec < RSUB_BASE + s_rsub_len)) rec &= 0x1FFFFFu;   /* 25.11: блок подмены */
@@ -16123,6 +17322,33 @@ static void twc_said(int gi, int idx, uint32_t rec) {   /* журнал: пер�
             g ? (unsigned)g->gp : 0u, isq ? 'q' : 't', g ? (isq ? idx - g->nt : idx) : idx, (unsigned)(rec & 0xFFFFFFu),
             s_twc_lone_n, s_twc_pair_n, 10);
 }
+/* ⭐ 14.12.2026 ночь - В FULL КАРТА RELIGHT ГЛАВНЕЕ НОРМАЛЕЙ СГЛАЖИВАНИЯ (студия, S139 «smooth по форме»: «любой полигон с "nrm"
+ * в Full теряет relight-карту»; ST604 в My light - 73 % кадра другие, перед стойки серый, без ламп и теней). Нормаль угла и номер
+ * полигона карты идут одними битами 16..31 метки (dc_raster.vert: smV -> v_lmid = 0). Поэтому, пока у комнаты живой relight
+ * (Lighting = Full, файл света совпал с моделью - gpu_vk_raster.cpp lm_relight_frame, прошлый кадр), бит 12 сглаживания не
+ * ставится: ни записям "smooth" запекания (цвета углов "rgb" остаются - они меняют только нарисованный свет), ни списку
+ * DC_SMOOTH_EDGES; полигон берёт свет из карты, как все. В Original и Characters - как было (нормали идут, светильники по гладкой
+ * нормали живые). DC_SMOOTH_RELIGHT_KEEP=0 - как было (в Full у сглаженных вещей карты нет) */
+static int bsm_relight_keep(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_SMOOTH_RELIGHT_KEEP"); v = (e && e[0] == '0' && e[1] == 0) ? 0 : 1;
+        fprintf(stderr, "room bake: smooth normals step aside where the room has its own light (Lighting: Full, relight map) - %s "
+                        "(DC_SMOOTH_RELIGHT_KEEP)%c", v ? "on" : "off, as before: smoothed things lose the relight map", 10);
+    }
+    if (!v) return 0;
+    extern int dc_light_relight(void);
+    extern int dcvk_relight_live(void);
+    return dc_light_relight() && dcvk_relight_live();
+}
+static void bsm_relight_said(void) {                     /* журнал: раз на вход в комнату */
+    static int said = -1;
+    const int room = dc_room_current();
+    if (room == said) return;
+    said = room;
+    fprintf(stderr, "room bake: ST%03X - Lighting Full, the room has its own light: smoothed polygons keep the relight map "
+                    "(no smooth normals; DC_SMOOTH_RELIGHT_KEEP=0 - as before)%c", (unsigned)s_bk_st, 10);
+}
 /* ⭐ 09.12.2026: запись сглаживания полигона запечённой группы (выше, у s_bk_sm) или NULL; цвета углов в RAM не те, с которых
  * сглажено ("org"), - NULL: полигон рисуется, как его красит игра */
 static const BkSmooth *bk_smooth_of(int gi, int idx, int nv, const uint8_t *ram, uint32_t coff) {
@@ -16314,6 +17540,19 @@ static int bk_game_depth(uint32_t rec, const uint8_t *vp, uint32_t key, int nv, 
 }
 static uint32_t bk_rv_key(void) {
     return (s_bk_gen << 3) ^ ((uint32_t)s_bk_st << 12) ^ (uint32_t)(s_bk_live ? 4 : 0) ^ (uint32_t)(s_bk_orig ? 2 : 0) ^ (uint32_t)(g_dc_orig_mode ? 1 : 0);
+}
+/* everything bk_poly_hidden_now asks besides the marks themselves (they are read anew with s_bk_gen) */
+static uint64_t rvc_bake_state(void) {
+    uint64_t h = 1469598103934665603ull;
+#define RVC_H(x) h = (h ^ (uint64_t)(x)) * 1099511628211ull
+    RVC_H(bk_rv_key()); RVC_H(s_bk_gn); RVC_H(s_bk_tw_dirty); RVC_H(rv_bake_env());
+    for (int gi = 0; gi < s_bk_gn; gi++) {
+        const BkGroup *g = &s_bk_g[gi];
+        RVC_H(g->gp); RVC_H(g->ok); RVC_H(g->never); RVC_H(g->lift); RVC_H(g->ntw); RVC_H(g->tri); RVC_H(g->quad);
+        RVC_H(((uint64_t)(uint32_t)g->nt << 32) | (uint32_t)g->nq); RVC_H((uintptr_t)g->mk); RVC_H((uintptr_t)g->tw);
+    }
+#undef RVC_H
+    return h;
 }
 /* 13.11.2026 (S58): 1 - страница и палитра текстурного полигона - двусторонняя текстура комнаты из запекания (в этом режиме;
  * запекание живое, в Original - если оно для Original). code - байт команды GPU записи (бит 2 - текстурный) */
@@ -16875,6 +18114,41 @@ static int g4_bake_ok(void) {                                      /* ⭐ 02.12:
 }
 static void g4_rd_cam(const uint8_t *ram, int *eye, int *tgt) {
     for (int i = 0; i < 3; i++) { eye[i] = rrm_s16(ram, 0xB7924u + 2u * (uint32_t)i); tgt[i] = rrm_s16(ram, 0xB7934u + 2u * (uint32_t)i); }
+}
+/* ⭐ 27.12.2026 - ONE SHOT, ONE SET OF MARKS. His words (ST611, the end of the chase): "when we arrive, at the sides there are polygons not taken away, in this scene of the flight past the big door. And in the studio I took them away everywhere in such
+ * cutscenes". The lift passes the door in two scenes of that room, by one and the same camera command (0A10 of S07F0, 12FC of S1DDC, twenty bytes alike); his groups (hidden, one-sided) stand on the first. A shot is its camera: where a scene plays the very
+ * camera command that carries marks of the bake in another scene of the room, and has none of its own on it, the marks of that shot act - its shape, and its groups as they are at that moment of the shot; with the next shot they are gone. As the records of
+ * one room camera have shared their marks since 05.12 (DC_ROOM_BAKE_OCUT_CAMERA). DC_SCENE_SAME_SHOT=0 - only in the scene they were made in, as before */
+static int g4_on_same(void) { static int v = -1; return g4_flag("DC_SCENE_SAME_SHOT", &v); }
+static int g4_same_cmd(const uint8_t *ram, uint32_t scr, const char *cut, int32_t at) {      /* the shot named cut is set by the very camera command at `at` */
+    char *e = NULL;
+    if (!cut[0] || cut[0] == '#') return 0;
+    const long o = strtol(cut, &e, 16);
+    if (e == cut || (*e && *e != '.') || o < 0) return 0;
+    const uint32_t a = scr + (uint32_t)o, b = scr + (uint32_t)at;
+    if (a + 32u > 0x200000u || b + 32u > 0x200000u) return 0;
+    const int n = ram[b] == 0x2E ? 20 : ram[b] == 0x4C ? 28 : 0;
+    return n && !memcmp(ram + a, ram + b, (size_t)n);
+}
+static const G4Scene *g4_same_shot(const uint8_t *ram, const G4Scene *bs, const char **key) {      /* another scene of the bake with marks on the shot that goes now; key - what the shot is called there */
+    static int32_t c_at = -1; static long c_from = -1; static unsigned c_gen = 0u; static const G4Scene *c_s = NULL, *c_b = NULL; static char c_key[16];
+    if (!s_g4t.open || !s_g4t.scripted || !s_g4t.cur.scripted || s_g4t.cur.at < 0 || !g4_on_same() || !g4_bake_ok()) return NULL;
+    if (c_at != s_g4t.cur.at || c_from != s_g4t.cur.from || c_gen != s_g4_gen || c_b != bs) {
+        c_at = s_g4t.cur.at; c_from = s_g4t.cur.from; c_gen = s_g4_gen; c_b = bs; c_s = NULL; c_key[0] = 0;
+        const uint32_t scr = rrm_u32(ram, 0x100014u) & 0x1FFFFFu;
+        if (scr >= 0x100000u && !(bs && g4_scene_has_cut(bs, s_g4t.cur.key)))
+            for (int i = 0; i < s_g4_nsc && !c_s; i++) {
+                const G4Scene *s = &s_g4_sc[i]; const char *hit = NULL;
+                if (s == bs || g4_sides_only(s)) continue;
+                for (int k = 0; k < s->nsh && !hit; k++) if (g4_same_cmd(ram, scr, s_g4_sh[s->sh0 + k].cut, c_at)) hit = s_g4_sh[s->sh0 + k].cut;
+                for (int gi = s->g0; gi < s->g0 + s->ng && !hit; gi++)
+                    for (int ki = s_g4_g[gi].k0; ki < s_g4_g[gi].k0 + s_g4_g[gi].nk && !hit; ki++) if (s_g4_k[ki].has_cut && g4_same_cmd(ram, scr, s_g4_k[ki].cut, c_at)) hit = s_g4_k[ki].cut;
+                if (hit) { c_s = s; snprintf(c_key, sizeof c_key, "%s", hit); }
+            }
+        if (c_s) fprintf(stderr, "scene shot: ST%03X %s tick %ld - its shot %s has the camera of the shot %s of the bake's %s: the marks of that shot act here too (DC_SCENE_SAME_SHOT=0 off)%c", (unsigned)s_g4t.st, s_g4t.id, s_g4t.tick - s_g4t.from, s_g4t.cur.key, c_key, c_s->id, 10);
+    }
+    *key = c_key;
+    return c_s;
 }
 static float g4_dist3(const int *a, const int *b) {
     const float dx = (float)(a[0] - b[0]), dy = (float)(a[1] - b[1]), dz = (float)(a[2] - b[2]);
@@ -17683,6 +18957,89 @@ static unsigned long s_g4_camcmd_n = 0;
 static unsigned long long s_g4_camcmd_vb = 0;
 unsigned long dc_scene_camcmd(unsigned long long *vb) { if (vb) *vb = s_g4_camcmd_vb; return s_g4_camcmd_n; }
 static void pk_hook(uint32_t fn, uint32_t task); static void ll_restore(void);   /* ⭐ 01.12 (слот 90): определены ниже */
+/* 27.12.2026 - THE NEXT SHOT IS GOT READY OUT OF SIGHT. His words (slot 14, 26.12): "such a thing must not be. It must be some general fix, a rule: they must not show something at the end of a shot, one after another, to get ready for the next one.
+ * Frame for frame it must go on and off evenly, alike". In 26 cuts of 23 rooms the script sets the next shot up (pieces shown and hidden, people placed, animations begun), lets a tick or two pass (03, WAIT 1..3) and only then sends the camera; in 40 more
+ * places the camera is a task of its own that waits for a flag the scene raises after that work, a tick late. The pictures of those ticks were the old shot with the things of the new one: the hatch of ST309 for 66 ms without its leaves, the raptor in
+ * another pose. Now, when such work is done and the command of the next camera comes right after the stop, the picture before stays on the screen till the new camera draws. Read from the script itself, in every room. What changes in the tick of the
+ * camera's own command always came with it (the game's pictures are one build back). DC_SCENE_PREP_HOLD=0 - shown, as before */
+static struct { long pic, from, until; int back, loads; unsigned long long vb; } s_prep = { -1, -1, -1, 0, 0, 0ull };
+static uint32_t ss_cmd_len(const uint8_t *ram, uint32_t pc);
+static int prep_on(void) { static int v = -1; return g4_flag("DC_SCENE_PREP_HOLD", &v); }
+static int prep_cut(const uint8_t *ram, uint32_t pc) {              /* 1 - a camera set at once, 2 - the camera given back to the room */
+    switch (ram[pc]) {
+    case 0x2E: return rrm_s16(ram, pc + 16u) == 0 && rrm_s16(ram, pc + 18u) == 0;
+    case 0x4C: return rrm_s16(ram, pc + 8u) == 0 && rrm_s16(ram, pc + 24u) == 0;
+    case 0x30: return ram[pc + 1] == 0 || ram[pc + 1] == 9 ? 2 : 0;
+    case 0x6D: return ram[pc + 1] != 1 ? 2 : 0;
+    default: return 0;
+    }
+}
+static int prep_same(const uint8_t *ram, uint32_t pc) {             /* the camera is set where it stands already: no new shot on the screen */
+    const uint32_t e = pc + 2u, t = pc + (ram[pc] == 0x2E ? 8u : 18u); int eye[3], tgt[3], a[3], b[3];
+    if (ram[pc] != 0x2E && ram[pc] != 0x4C) return 0;
+    g4_rd_cam(ram, eye, tgt);
+    for (int i = 0; i < 3; i++) { a[i] = rrm_s16(ram, e + 2u * (uint32_t)i); b[i] = rrm_s16(ram, t + 2u * (uint32_t)i); }
+    return g4_dist3(eye, a) < 250.f && g4_dist3(tgt, b) < 250.f;
+}
+static int prep_ahead(const uint8_t *ram, uint32_t pc, int fl, int *kind) {      /* in how many ticks the commands from pc on come to a cut, straight on; -1 - they do not. fl - the flag raised right now (bank * 1000 + bit) */
+    int t = 0;
+    for (int i = 0; i < 64 && pc >= 0x100000u && pc + 40u < 0x200000u; i++) {
+        const int op = ram[pc], f = ram[pc + 1] * 1000 + ram[pc + 2];
+        *kind = prep_cut(ram, pc);
+        if (*kind) return prep_same(ram, pc) ? -1 : t;
+        if (op == 0x26 && f == fl && ram[pc + 4] == 0x0E && ram[pc + 5] == 6) { pc += 8u; continue; }      /* waits for that very flag */
+        if (op == 0x18 && f == fl) { pc += 4u; continue; }
+        if (op == 0x00 || (op >= 0x04 && op <= 0x10 && op != 0x09) || op == 0x18 || op == 0x26) return -1;
+        if (op == 0x25 && f == fl && !ram[pc + 3]) fl = -1;          /* taken down again: the next wait for it is a wait */
+        if (op == 0x03) t++;
+        else if (op == 0x02) t += rrm_u16(ram, pc + 2u);
+        if (t > 3) return -1;
+        const uint32_t n = ss_cmd_len(ram, pc);
+        if (!n) return -1;
+        pc += n;
+    }
+    return -1;
+}
+static void prep_note(const uint8_t *ram, uint32_t fn, uint32_t task) {      /* a command of a task of the room's script is about to run */
+    extern int g_savestate_loads;
+    task &= 0x1FFFFFu;
+    if (!prep_on() || task < 0xC5010u || task >= 0xC5010u + 1760u || (task - 0xC5010u) % 176u) return;
+    const uint32_t pc = rrm_u32(ram, task + 0x58u) & 0x1FFFFFu, scr = rrm_u32(ram, 0x100014u) & 0x1FFFFFu;
+    if (scr < 0x100000u || pc < scr || pc + 40u > 0x200000u || ram[pc] > 0x7F || rrm_u32(ram, 0x9E370u + 4u * ram[pc]) != fn) return;
+    const int op = ram[pc], me = (int)((task - 0xC5010u) / 176u);
+    if (s_prep.loads != g_savestate_loads) { s_prep.pic = s_prep.from = s_prep.until = -1; s_prep.loads = g_savestate_loads; }
+    long until = -1; int kind = 0;
+    if (op == 0x23 || op == 0x24 || op == 0x2F || op == 0x36 || op == 0x37 || op == 0x48 || op == 0x5A) { s_prep.pic = s_g4t.tick; return; }
+    if (op == 0x03 || op == 0x02) {
+        const int n = op == 0x03 ? 1 : rrm_u16(ram, pc + 2u);
+        const int a = n >= 1 && n <= 3 ? prep_ahead(ram, pc + 4u, -1, &kind) : -1;
+        if (a >= 0 && a + n <= 3) until = s_g4t.tick + n + a;
+    } else if (op == 0x25 && ram[pc + 3]) {
+        for (int j = 0; j < 10 && until < 0; j++) {                 /* the tasks before this one have had their turn in this tick */
+            const uint32_t t = 0xC5010u + 176u * (uint32_t)j;
+            if (j == me || ram[t + 5u] != 1) continue;
+            const uint32_t q = rrm_u32(ram, t + 0x58u) & 0x1FFFFFu;
+            if (q < scr || q + 40u > 0x200000u || (ram[q] != 0x26 && ram[q] != 0x18) || ram[q + 1] != ram[pc + 1] || ram[q + 2] != ram[pc + 2]) continue;
+            const int a = prep_ahead(ram, q, ram[pc + 1] * 1000 + ram[pc + 2], &kind), w = a < 0 ? 0 : a + (j < me ? 1 : 0);
+            if (w >= 1 && w <= 3) until = s_g4t.tick + w;
+        }
+    } else return;
+    if (until < 0 || (s_prep.until >= until && s_prep.from <= s_g4t.tick)) return;
+    extern uint64_t s_frame_count;
+    s_prep.from = s_g4t.tick; s_prep.until = until; s_prep.back = kind == 2; s_prep.vb = (unsigned long long)s_frame_count;
+    static int nlog = 0;
+    if (nlog < 60) { nlog++;
+        fprintf(stderr, "scene prep: f=%llu ST%03X tick %ld - after the command %04X the camera %s in %ld tick(s)%c", (unsigned long long)s_frame_count, (unsigned)dc_room_stcode(), s_g4t.tick, (unsigned)(pc - scr), kind == 2 ? "goes back to the room" : "is cut", until - s_g4t.tick, 10); }
+}
+int dc_scene_prep_hold(int ours) {                                  /* the picture that has come belongs to such a tick (main.cpp keeps the one before) */
+    extern int g_savestate_loads; extern uint64_t s_frame_count;
+    const uint8_t *ram = memory_get_ram_ptr();
+    if (s_prep.until < 0 || !prep_on() || !ram) return 0;
+    if (s_prep.loads != g_savestate_loads || s_g4t.tick > s_prep.until + 1 || s_g4t.tick < s_prep.from) { s_prep.from = s_prep.until = -1; return 0; }
+    if (s_prep.pic < s_prep.from || (s_prep.back && ours) || dc_door_act_now()) return 0;
+    if (ram[0xB7878] != 3 || (unsigned long long)s_frame_count - s_prep.vb > 3ull * (unsigned long long)(s_prep.until - s_prep.from + 2)) return 0;      /* the ticks of the script stand while a window of the game is open: that window is seen */
+    return s_g4t.tick <= s_prep.until || s_g4t.carry;               /* carry: the game's camera has not come to its place yet */
+}
 /* хук входа (debug_server.c): раннер задач скрипта комнаты (такт) и обработчики команд; task - задача скрипта (a0) */
 void dc_scene_op_hook(uint32_t fn, uint32_t task) {
     /* ⭐ 01.12 (слот 90, DC_PICKUP_KEEP_AFTER): 2A (поле), 2B (шаг поля), 3C (SETSORT) идут только сюда - прошлая подмена байтов
@@ -17704,6 +19061,7 @@ void dc_scene_op_hook(uint32_t fn, uint32_t task) {
         s_g4t.pending = 1;
         return;
     }
+    prep_note(ram, fn, task);                                       /* 27.12.2026 */
     const int op = g4_op_of(fn);
     if (op < 0) return;
     g4_sync(ram);
@@ -18026,6 +19384,26 @@ static void g4_slide_apply(void) {                                 /* после
     if (!s_g4sl.on || !s_g4sl_walk) return;
     if (s_g4_fr.oc < 0) s_g4_fr.oc = s_g4sl.oc;                    /* у новой записи своих правил нет: запись для "one" / "two" и журнала */
 }
+/* ⭐ 26.12.2026 - WHAT A SCENE HIDES GOES WITH THE CAMERA OF THE FRAME (his slot 14, ST304, the scene S0EE8: "there are garbage frames because at one moment I take away the polygons that stand before the camera and at another put them back";
+ * "they must not show up at the end of a shot to get ready for the next one ... frame for frame, on and off alike"). The room of a frame stands by the records of the build before (the pictures of the game are one build back), the keys of the groups, the
+ * shape of the shot and the sides of the scene's textures were taken by the tick the script is at: on the pass of a cut the old camera had the new shot's room for a tick - 50 ms of the cabinet he had hidden, over the whole right half. Now the state of the
+ * scene is kept from pass to pass, and a pass drawn one build back (the same mark the camera's lists have, g4_view_pass; or the room jumped with the same turn) takes the state of that build: every key and every shape changes in the very frame
+ * the camera does, in every scene of every room, at the start and at the end of the scene too. DC_ROOM_BAKE_SCENE_VIEW=0 - by the script's tick, as before */
+static void g4_scene_view(uint32_t S, int cut) {
+    static int on = -1, nlog = 0; static G4Fr pv, ch; static long pass = -1; static uint32_t pS = 0u; static unsigned gen = 0u;
+    if (on < 0) { const char *e = getenv("DC_ROOM_BAKE_SCENE_VIEW"); on = (e && *e == '0') ? 0 : 1; }
+    const G4Fr now = s_g4_fr; const int ok = pass >= 0 && pass == s_rl_passno - 1 && pS == S && gen == s_g4_gen;
+    const G4Fr *u = !on || !ok ? NULL : s_rl_cont_build ? &ch : cut ? &pv : NULL;
+    if (u && (u->hid != now.hid || u->one != now.one || u->shape != now.shape || u->scripted != now.scripted || u->ts != now.ts || u->tsc1 != now.tsc1)) {
+        const int live = now.live;
+        if (u->scripted || now.scripted) { s_g4_fr = *u; s_g4_fr.live = live; }
+        else { s_g4_fr.hid = u->hid; s_g4_fr.one = u->one; s_g4_fr.ts = u->ts; s_g4_fr.tsc1 = u->tsc1; s_g4_fr.tsa = u->tsa; }
+        if (nlog < 60 && !s_rl_cont_build) { nlog++; extern uint64_t gpu_flip_seq(void);
+            fprintf(stderr, "scene view: f=%llu ST%03X - the frame of a cut is drawn by the camera before it: the groups hidden in it are that shot's (%llX, the script has %llX already), its shape %s (DC_ROOM_BAKE_SCENE_VIEW=0 - by the script's tick, as before)%c",
+                    (unsigned long long)gpu_flip_seq(), (unsigned)s_bk_st, (unsigned long long)u->hid, (unsigned long long)now.hid, u->shape == now.shape ? "the same" : "that shot's", 10); }
+    }
+    pv = now; ch = s_g4_fr; pass = s_rl_passno; pS = S; gen = s_g4_gen;
+}
 /* проход растра (s_rl_target 1), после выбора эталона и пары прохода: запись orig_cut по виду, которым нарисован кадр */
 static void g4_view_pass(const uint8_t *ram, uint32_t S, int pair_known, int pair_switched) {
     static int erec_p = -1, eye_p[3] = { 0, 0, 0 }, hold = 0, last_draw = -1, said = 0, nlog = 0;
@@ -18056,6 +19434,94 @@ static void g4_view_pass(const uint8_t *ram, uint32_t S, int pair_known, int pai
         fprintf(stderr, "room bake: f=%llu ST%03X - the frame is drawn with the view of camera record %d (%s), the game's record is %d now: "
                         "orig_cut entry %d of record %d for this frame, not %d (DC_ROOM_BAKE_OCUT_VIEW=0 - by the record now)%c",
                 (unsigned long long)gpu_flip_seq(), (unsigned)s_bk_st, draw, why, rec, oc, draw, was, 10); }
+}
+/* ⭐ 29.12.2026 - THE GAME'S CAMERA FLIES THROUGH NOTHING. His words (ST10C, the Original game type): "there is a problem at the change between the shots. A piece blinks there". Some cameras of the game do not cut to the next shot, they
+ * slide there (bit 0x40 of +1 of the record; 0xB798E for the eye, 0xB798F for the target: 1 and 2 - on a way that ends, 0 - there, 3 - a camera that follows for good): 42 rooms of the disc, and on 54 of the 64 ways between two still cameras
+ * the eye goes through beams, pipes and walls. The console does not draw such a polygon: a corner nearer than H/2, a point past its screen - the whole of it is out (rm_console). A baked room is drawn here as in Modern, by none of these
+ * rules (DC_ORIG_BAKE_AS_MODERN, 20.11), so the beam the eye went through stood over the whole picture for a tick. Now, on such a way - and only there, a camera at rest shows the room as it did - a baked polygon nearer than
+ * DC_SCENE_WIDE_NEAR (600, the measure of the scenes) that the console would leave out is left out. What is seen just so from the camera at rest at either end (near, left out by the console, drawn here) stays all the way: it would blink at
+ * the start and at the end. What the studio keeps for the camera stays too. Every room, no lists. DC_ORIG_SLIDE_NEAR=0 - drawn, as before */
+static struct { int on, left, rec, from, have0, room, loads, nd, nk, haveQ[2]; float R0[9], T0[3], Q[2][9], q[2][3]; } s_slw = { 0, 0, -1, -1 };
+static int slw_env(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ORIG_SLIDE_NEAR"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "slide: what the game's camera flies through on its way to the next shot is not drawn in Original: %s (DC_ORIG_SLIDE_NEAR=0 - drawn, as before)%c", v ? "on" : "off", 10); }
+    return v;
+}
+static int slw_con(const float *X, const float *Y, const float *Z, int nv, float h) {      /* 1 - the console leaves the polygon out (the rules of rm_console) */
+    const float zn = h * 0.5f; float gx[4], gy[4];
+    for (int q = 0; q < nv; q++) {
+        if (Z[q] <= zn || Z[q] > 65535.0f || fabsf(X[q]) > 32767.0f || fabsf(Y[q]) > 32767.0f) return 1;
+        gx[q] = g_pt_proj_ofx + h * X[q] / Z[q]; gy[q] = g_pt_proj_ofy + h * Y[q] / Z[q];
+        if (gx[q] < -1024.0f || gx[q] > 1023.0f || gy[q] < -1024.0f || gy[q] > 1023.0f) return 1;
+    }
+#define SLW_BIG(a, b, c) (fmaxf(fmaxf(gx[a], gx[b]), gx[c]) - fminf(fminf(gx[a], gx[b]), gx[c]) > 1023.0f || fmaxf(fmaxf(gy[a], gy[b]), gy[c]) - fminf(fminf(gy[a], gy[b]), gy[c]) > 511.0f)
+    return nv == 4 ? (SLW_BIG(0, 1, 2) && SLW_BIG(1, 2, 3)) : SLW_BIG(0, 1, 2);
+#undef SLW_BIG
+}
+static float slw_dist(const float *X, const float *Y, const float *Z, int nv) {
+    RRVert v[4]; memset(v, 0, sizeof v);
+    for (int q = 0; q < nv && q < 4; q++) { v[q].x = X[q]; v[q].y = Y[q]; v[q].zo = v[q].zr = Z[q]; }
+    return rl_eye_dist(v, nv);
+}
+static int slw_drop(const float *X, const float *Y, const float *Z, int nv, float h, float wsx) {      /* the corners before the camera of this pass; 1 - not drawn */
+    static float nr = -1.f;
+    if (nr < 0.f) { const char *e = getenv("DC_SCENE_WIDE_NEAR"); nr = e ? (float)atof(e) : 600.f; if (nr < 0.f) nr = 0.f; }
+    if (!(h > 0.f) || !slw_con(X, Y, Z, nv, h) || slw_dist(X, Y, Z, nv) >= nr) return 0;
+    for (int e = 0; e < 2; e++) {                                  /* the same polygon before the camera at rest: where the way began, where it ends */
+        if (!s_slw.haveQ[e]) continue;
+        const float *Q = s_slw.Q[e], *p = s_slw.q[e]; float x[4], y[4], z[4]; unsigned out = 31u;
+        for (int k = 0; k < nv; k++) {
+            x[k] = Q[0]*X[k] + Q[1]*Y[k] + Q[2]*Z[k] + p[0]; y[k] = Q[3]*X[k] + Q[4]*Y[k] + Q[5]*Z[k] + p[1]; z[k] = Q[6]*X[k] + Q[7]*Y[k] + Q[8]*Z[k] + p[2];
+            const float sx = h * wsx * x[k], sy = h * y[k], lx = g_pt_proj_ofx * z[k], ly = g_pt_proj_ofy * z[k];
+            out &= (sx < -lx ? 1u : 0u) | (sx > lx ? 2u : 0u) | (sy < -ly ? 4u : 0u) | (sy > ly ? 8u : 0u) | (z[k] <= 1.f ? 16u : 0u);
+        }
+        if (!out && slw_con(x, y, z, nv, h) && slw_dist(x, y, z, nv) < nr) { s_slw.nk++; return 0; }
+    }
+    s_slw.nd++;
+    return 1;
+}
+static void slw_rel(const float *Ra, const float *Ta, const float *R, const float *T, float *Q, float *q) {      /* a point before the camera (R, T) -> before the camera (Ra, Ta) */
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) Q[i*3+j] = Ra[i*3]*R[j*3] + Ra[i*3+1]*R[j*3+1] + Ra[i*3+2]*R[j*3+2];
+        q[i] = Ta[i] - (Q[i*3]*T[0] + Q[i*3+1]*T[1] + Q[i*3+2]*T[2]);
+    }
+}
+static void slw_pass(const uint8_t *ram, const float *R, const float *T) {      /* once a pass of the raster, when its camera is known (NULL - it is not) */
+    extern int g_savestate_loads; const int ld = g_savestate_loads, rm = s_room_by_lba;
+    s_slw.on = 0;
+    if (!slw_env() || !ram || !g_dc_orig_mode || rl_sor() || !ob_modern_on() || s_slw.room != rm || s_slw.loads != ld) {
+        s_slw.room = rm; s_slw.loads = ld; s_slw.left = 0; s_slw.have0 = 0; s_slw.rec = -1;
+        if (!ram || !g_dc_orig_mode || rl_sor()) return;
+    }
+    const int fe = ram[0xB798Eu], ft = ram[0xB798Fu], mv = fe == 1 || fe == 2 || ft == 1 || ft == 2, rec = ram[0xB796Eu], was = s_slw.left > 0;
+    if (mv) s_slw.left = 4; else if (was) s_slw.left = rec != s_slw.rec ? 0 : s_slw.left - 1;      /* the picture is a build behind the game */
+    if (mv && !was) { s_slw.nd = s_slw.nk = 0; s_slw.from = s_slw.rec; }
+    s_slw.rec = rec;
+    if (!s_slw.left) {
+        if (was && (s_slw.nd || s_slw.nk)) { static int nlog = 0; extern uint64_t gpu_flip_seq(void); const float *Q = s_slw.Q[1], *q = s_slw.q[1];
+            if (nlog < 60) { nlog++; fprintf(stderr, "slide: f=%llu ST%03X - the game's camera went from record %d to %d: polygons left out before the eye %d, kept (seen from the camera at rest) %d, over all the passes; the end of the way "
+                                                     "against the camera there: turn %.3f, place %.0f%c", (unsigned long long)gpu_flip_seq(), (unsigned)s_bk_st, s_slw.from, rec, s_slw.nd, s_slw.nk,
+                                             fabsf(Q[0] - 1.f) + fabsf(Q[4] - 1.f) + fabsf(Q[8] - 1.f), fabsf(q[0]) + fabsf(q[1]) + fabsf(q[2]), 10); } }
+        if (R) { memcpy(s_slw.R0, R, sizeof s_slw.R0); memcpy(s_slw.T0, T, sizeof s_slw.T0); s_slw.have0 = 1; }
+        return;
+    }
+    if (!R || !slw_env() || !ob_modern_on()) return;
+    s_slw.haveQ[0] = s_slw.have0; if (s_slw.have0) slw_rel(s_slw.R0, s_slw.T0, R, T, s_slw.Q[0], s_slw.q[0]);
+    {   float e[3], f[3], r[3], V[9], t[3];                        /* where it goes: the eye and the target the game has set for it */
+        for (int i = 0; i < 3; i++) { e[i] = (float)rrm_s16(ram, 0xB7988u + 2u * (uint32_t)i); f[i] = (float)rrm_s16(ram, 0xB7980u + 2u * (uint32_t)i) - e[i]; }
+        const float fl = sqrtf(f[0]*f[0] + f[1]*f[1] + f[2]*f[2]), rl = sqrtf(f[0]*f[0] + f[2]*f[2]);
+        s_slw.haveQ[1] = fl > 1.f && rl > 1.f;
+        if (s_slw.haveQ[1]) {
+            for (int i = 0; i < 3; i++) f[i] /= fl;
+            r[0] = f[2] * fl / rl; r[1] = 0.f; r[2] = -f[0] * fl / rl;
+            for (int i = 0; i < 3; i++) { V[i] = r[i]; V[6 + i] = f[i]; }
+            V[3] = f[1]*r[2] - f[2]*r[1]; V[4] = f[2]*r[0] - f[0]*r[2]; V[5] = f[0]*r[1] - f[1]*r[0];
+            for (int i = 0; i < 3; i++) t[i] = -(V[i*3]*e[0] + V[i*3+1]*e[1] + V[i*3+2]*e[2]);
+            slw_rel(V, t, R, T, s_slw.Q[1], s_slw.q[1]);
+        }
+    }
+    s_slw.on = 1;
 }
 /* ⭐ 03.12.2026 - СРЕЗАННЫЙ ORIG_CUT ПОЛИГОН ОСТАЁТСЯ В ПАРАХ ЛИЦО/ИЗНАНКА (игрок, слот 5, ST105: «Мне вот удалось скрыть полигоны в
  * камере 4 ... Не должно быть мусорного вот этого кадра возникать каждый раз, когда я что-то скрываю»; 20.11: «чтобы вся статика
@@ -18128,7 +19594,10 @@ static void g4_walk(void) {                                        /* раз н�
                     a, s_g4_antx, s_g4_aall == 1 ? ", All one-sided" : s_g4_aall == 2 ? ", All two-sided" : "");
         }
     }
+    const char *okey = ""; const G4Scene *os = g4_same_shot(ram, bs, &okey);      /* 27.12.2026 */
     if (s_g4t.scripted) {
+        if (os && g4_on_shape() && (g_dc_orig_mode || sor))
+            for (int i = 0; i < os->nsh; i++) { const G4Shot *x = &s_g4_sh[os->sh0 + i]; if (x->sh.on && !strcmp(x->cut, okey)) { s_g4_fr.shape = &x->sh; break; } }
         if (bs && g4_on_shape() && (g_dc_orig_mode || sor) && s_g4t.cur.scripted && s_g4t.cur.key[0])
             for (int i = 0; i < bs->nsh; i++) {
                 const G4Shot *x = &s_g4_sh[bs->sh0 + i];
@@ -18152,9 +19621,24 @@ static void g4_walk(void) {                                        /* раз н�
         if (oc >= 0 && oc < s_g4_noc) g4_oc_set_m(oc, m);
         g4_slide_walk(ram, rec); g4_slide_apply();                 /* ⭐ 06.12 (ночь): DC_ROOM_BAKE_OCUT_SLIDE */
     }
-    if (bs && g4_on_keys() && bs->ng > 0) {                          /* ключи групп сцены: последний ключ не позже этого такта */
+    if (g4_on_keys() && ((bs && bs->ng > 0) || os || s_g4t.keylog || s_g4t.onelog)) {      /* ключи групп сцены: последний ключ не позже этого такта */
         const long now = s_g4t.tick - s_g4t.from;
-        for (int gi = bs->g0; gi < bs->g0 + bs->ng; gi++) {
+        if (os) {                                                    /* 27.12.2026: the groups of that shot as they are this many ticks into it; what that scene does after it is not of this one */
+            const long el = s_g4t.tick - s_g4t.cur.from; long t0 = -1;
+            for (int gi = os->g0; gi < os->g0 + os->ng; gi++) for (int ki = s_g4_g[gi].k0; ki < s_g4_g[gi].k0 + s_g4_g[gi].nk; ki++) {
+                const G4Key *k = &s_g4_k[ki]; if (k->has_cut && !strcmp(k->cut, okey) && (t0 < 0 || k->tick - k->after < t0)) t0 = k->tick - k->after > 0 ? k->tick - k->after : 0; }
+            for (int gi = os->g0; gi < os->g0 + os->ng && t0 >= 0; gi++) {
+                long best = -1; int hid = 0, one = 0;
+                for (int ki = s_g4_g[gi].k0; ki < s_g4_g[gi].k0 + s_g4_g[gi].nk; ki++) {
+                    const G4Key *k = &s_g4_k[ki]; const int here = k->has_cut && !strcmp(k->cut, okey);
+                    if ((here ? (long)k->after > el : (long)k->tick > t0) || k->tick < best) continue;
+                    best = k->tick; hid = k->hide; one = k->one;
+                }
+                if (hid) s_g4_fr.hid |= 1ull << gi;
+                if (one && g4_on_one()) s_g4_fr.one |= 1ull << gi;
+            }
+        }
+        if (bs) for (int gi = bs->g0; gi < bs->g0 + bs->ng; gi++) {
             const G4Grp *g = &s_g4_g[gi];
             long best = -1000000000L;
             int hid = 0, one = 0;                                    /* ключ хранит всё состояние группы: hide и one_sided сразу */
@@ -18167,14 +19651,14 @@ static void g4_walk(void) {                                        /* раз н�
             if (one && g4_on_one()) s_g4_fr.one |= 1ull << gi;
         }
         if (s_g4_fr.hid != s_g4t.keylog) {
-            for (int gi = bs->g0; gi < bs->g0 + bs->ng; gi++)
+            for (int gi = 0; gi < s_g4_ng; gi++)
                 if (((s_g4_fr.hid ^ s_g4t.keylog) >> gi) & 1ull)
                     fprintf(stderr, "scene key: ST%03X %s tick %ld group \"%s\" %s (DC_ROOM_BAKE_SCENE_KEYS=0 off)\n", (unsigned)s_g4t.st, s_g4t.id, now,
                             s_g4_g[gi].name, ((s_g4_fr.hid >> gi) & 1ull) ? "hidden" : "shown");
             s_g4t.keylog = s_g4_fr.hid;
         }
         if (s_g4_fr.one != s_g4t.onelog) {                            /* 19.11 (S76) */
-            for (int gi = bs->g0; gi < bs->g0 + bs->ng; gi++)
+            for (int gi = 0; gi < s_g4_ng; gi++)
                 if (((s_g4_fr.one ^ s_g4t.onelog) >> gi) & 1ull)
                     fprintf(stderr, "scene key: ST%03X %s tick %ld group \"%s\" one-sided %s (DC_ROOM_BAKE_ONE_SIDED=0 off)\n", (unsigned)s_g4t.st,
                             s_g4t.id, now, s_g4_g[gi].name, ((s_g4_fr.one >> gi) & 1ull)
@@ -18449,14 +19933,14 @@ static void po_load(void) {
             if (code < 0) continue;
             char path[MAX_PATH + 64];
             snprintf(path, sizeof path, "%srooms\\%s\\polygon_uv.json", mods, fd.cFileName);
-            FILE *f = fopen(path, "rb");
+            DcSF *f = dc_sf_open(path, "rb");
             if (!f) continue;
-            fseek(f, 0, SEEK_END);
-            const long sz = ftell(f);
-            fseek(f, 0, SEEK_SET);
+            dc_sf_seek(f, 0, SEEK_END);
+            const long sz = dc_sf_tell(f);
+            dc_sf_seek(f, 0, SEEK_SET);
             char *js = (sz > 0 && sz < (16l << 20)) ? (char *)malloc((size_t)sz + 1) : NULL;
-            if (js) { const size_t got = fread(js, 1, (size_t)sz, f); js[got] = 0; }
-            fclose(f);
+            if (js) { const size_t got = dc_sf_read(js, 1, (size_t)sz, f); js[got] = 0; }
+            dc_sf_close(f);
             if (!js) continue;
             nfile++;
             char fm[32] = "";
@@ -18550,6 +20034,7 @@ static void po_load(void) {
                     "in %d room(s):%s%s, %u ms%c", mods, nfile, s_po_n, nr, nr ? rooms : " none",
             nskip ? " (some entries broken - skipped)" : "", (unsigned)(GetTickCount64() - t0), 10);
 }
+void dc_poly_opaque_preload(void) { if (InterlockedExchange(&s_po_dirty, 0)) po_load(); }      /* 25.12.2026: main.cpp, at the start of the game (it was read on entering the first room) */
 static void po_select(int room) {                                /* раз на комнату и после нового чтения */
     if (InterlockedExchange(&s_po_dirty, 0)) po_load();
     s_po_room = room; s_po_lo = s_po_hi = 0; s_po_met = 0; s_po_bad = 0;
@@ -18832,12 +20317,188 @@ static void rb_tick(const uint8_t *ram) {
                 ka, (int)ram[0xB7ACCu + 608u * (uint32_t)ka + 80], ax[hit], ay[hit], az[hit], now - s_rb_st[k]);
     }
 }
-static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
+/* ⭐ 19.12.2026 (glow self, studio S171; dc_raster.frag P_GLOWSELF and F_GLOWGAME): A GLOWING TEXTURE THE GAME ANIMATES KEEPS
+ * ITS PAINT. In Full with a room map a glowing texture of the game's list is not darker than its own texel - but some of them
+ * the game itself blinks or pulses by their vertex colours (measured, WORKS\WORK_2026-12-19_GLOWSELF anim_probe.py: ST103 a red
+ * light 255,100,100 <-> 204,80,80, ST10F a grey one 65 <-> 81, ST108 strips of dim red 20 <-> 30 with black halves). The rule
+ * would hold them at the texel: the pulse gone, "off" lit. So a glowing polygon whose colour words in RAM changed between frames
+ * is the game's own light - it does not get bit 16 of its flags (F_GLOWOK), the shader leaves its paint. Per room and record,
+ * for the whole run once seen (a room loads at the same place: on the next visit it is known at once).
+ * DC_ROOM_RELIGHT_GLOW_SELF=0 - nothing marked (and no rule).
+ * 20.12.2026 (evening): the player rejected the rule ("you applied it to everything ... to the whole texture ... roll it back";
+ * "what already glows in the game stays as it is") - it is OFF by default now: a glowing texture of the game's list keeps the
+ * game's paint, as before 19.12. DC_ROOM_RELIGHT_GLOW_SELF=1 - the rule of 19.12 again */
+#define GS_N 32768
+static uint64_t s_gs_key[GS_N]; static uint32_t s_gs_sig[GS_N]; static uint8_t s_gs_anim[GS_N]; static int s_gs_used = 0;
+static int gs_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ROOM_RELIGHT_GLOW_SELF"); v = (e && *e == '1') ? 1 : 0; }   /* 20.12.2026: off by default */
+    return v;
+}
+static int gs_anim(int room, uint32_t rec, uint32_t sig) {
+    const uint64_t key = ((uint64_t)((uint32_t)room & 0xFFFFu) + 1u) << 32 | rec;        /* never 0 */
+    const uint32_t hs = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 49);
+    for (int i = 0; i < 64; i++) {
+        const uint32_t s = (hs + (uint32_t)i) & (GS_N - 1);
+        if (s_gs_key[s] == key) {
+            if (s_gs_sig[s] != sig) {
+                s_gs_sig[s] = sig;
+                if (!s_gs_anim[s]) {
+                    static int nroom = -9, said = 0;
+                    s_gs_anim[s] = 1;
+                    if (room != nroom) { nroom = room; said = 0; }
+                    if (said++ < 4)
+                        fprintf(stderr, "glow self: ST%03X - the game animates the colours of a glowing polygon (record %08X): its paint kept%c",
+                                (unsigned)(room >= 0 ? room : 0), (unsigned)rec, 10);
+                }
+            }
+            return s_gs_anim[s];
+        }
+        if (s_gs_key[s] == 0) {
+            if (s_gs_used >= GS_N / 4 * 3) return 0;
+            s_gs_key[s] = key; s_gs_sig[s] = sig; s_gs_anim[s] = 0; s_gs_used++;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* ⭐ 23.12.2026 (his slot 12, ST113: the light spot on the floor before the desk comes and goes as the camera tilts): the spot is the mirror of the glow of a
+ * ceiling lamp, and that glow hangs 50 over the lamp's own underside, inside the lamp. While the camera is under the lamp the underside covers it in the
+ * mirror; the camera over the lamp - the underside shows its back and is not drawn, the glow comes out. A flat additive polygon of the room that looks
+ * down is marked (bit 17 of the flags), and the mirror pass takes it for its depth DC_REFL_LAMP_DROP lower (dc_fx.vert). 0 - as before */
+int dc_refl_lamp_drop(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_REFL_LAMP_DROP"); v = (e && *e) ? atoi(e) : 110;
+        if (v < 0) v = 0;
+        fprintf(stderr, "reflections: the glow of a ceiling lamp is not hidden in the mirror of the floor by its own lamp up to %d under it "
+                        "(DC_REFL_LAMP_DROP=0 - as before)%c", v, 10);
+    }
+    return v;
+}
+/* ⭐ 23.12.2026 (p30; his slot 30, ST200, the camera turned to the window of the aerial): a see-through polygon of the room at the camera itself - glass, a glow, a
+ * beam - was cut by the near plane, a straight line that swept over half of the picture. Bit 18 of the flags: it melts over the last 150 units instead
+ * (dc_raster.frag F_RSEMI; the average mode - gpu_vk_raster.cpp dcvk_push_tri_raw). DC_SEMI_NEAR_FADE=0 - as before */
+static int rl_semi_fade_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_SEMI_NEAR_FADE"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "see-through polygons of the room %s (DC_SEMI_NEAR_FADE=0 - as before)%c",
+                v ? "melt over the last 150 units before the camera" : "are cut by the near plane", 10);
+    }
+    return v;
+}
+static int rl_lamp_glow(const float vv3[4][3], int nv, const float *Rw) {      /* vv3 - the corners in the game's view, Rw - the room into that view */
+    const float e1[3] = { vv3[1][0] - vv3[0][0], vv3[1][1] - vv3[0][1], vv3[1][2] - vv3[0][2] };
+    const float e2[3] = { vv3[2][0] - vv3[0][0], vv3[2][1] - vv3[0][1], vv3[2][2] - vv3[0][2] };
+    const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
+    const float dn = nx * Rw[1] + ny * Rw[4] + nz * Rw[7];                               /* along the room's y (it goes down): the face of such an order looks at the floor */
+    return nv >= 3 && dn < 0.f && dn * dn > 0.88f * (nx * nx + ny * ny + nz * nz);
+}
+
+/* 23.12.2026 (rays, pt_rt_room.inl): WHAT THE WALK DRAWS BESIDE THE ROOM MODEL - doors, lifts, crates, the pieces a script puts up (ST403: the helicopter) - goes to the rays too: the polygons that were
+ * really drawn in the walk of the screen, with the matrix they were drawn with; dc_rt_room turns them into the axes of the room */
+extern int g_dc_gfx_rt;
+#define RTX_P 6000
+#define RTX_G 512
+typedef struct { const uint8_t *mem; uint32_t rec, lmid; int16_t m[4][3]; int16_t g; uint8_t nv, bk; } RtxPoly;
+typedef struct { float R[9], TR[3], D[9], T[3]; uint32_t key, gp, ptag, tg; int prow; uint8_t belt; } RtxGrp;     /* gp - the group of the bake it is of (0 - none); ptag (27.12.2026) - the tag of its pair for the pictures between two ticks, tg - the group of its place in the table of the room (0 - it has none) */
+static RtxPoly s_rtx_p[RTX_P]; static RtxGrp s_rtx_g[RTX_G]; static int s_rtx_np = 0, s_rtx_ng = 0, s_rtx_model = 0; static long s_rtx_w = -1; static uint64_t s_rtx_f = 0;      /* 27.12.2026: s_rtx_w, s_rtx_f - the walk they are of */
+static void rtx_note(const uint8_t *mem, uint32_t rec, int nv, const float *R, const float *TR, const float *D, const float *T, const float *mv, int two, uint32_t gp) {
+    if (s_rtx_np >= RTX_P) return;
+    RtxGrp *g = s_rtx_ng ? &s_rtx_g[s_rtx_ng - 1] : NULL;
+    if (!g || g->gp != gp || memcmp(g->TR, TR, sizeof g->TR) || memcmp(g->R, R, sizeof g->R) || memcmp(g->T, T, sizeof g->T) || memcmp(g->D, D, sizeof g->D)) {
+        if (s_rtx_ng >= RTX_G) return;
+        g = &s_rtx_g[s_rtx_ng++]; memcpy(g->R, R, sizeof g->R); memcpy(g->TR, TR, sizeof g->TR); memcpy(g->D, D, sizeof g->D); memcpy(g->T, T, sizeof g->T);
+        g->gp = gp; g->key = gp ? gp * 2654435761u : (rec * 2654435761u) ^ (uint32_t)(s_rl_live_k + 2); g->ptag = s_rl_ptag & 0xFFFFu; g->prow = s_rl_prow; g->belt = s_rl_belt != 0 || rl_disc_has(rec);      /* 29.12.2026: a piece of the scenery that runs past, the blades of a fan */
+        {   const uint8_t *r0 = s_rl_live_k >= 0 && s_rl_live_k < 90 ? memory_get_ram_ptr() : NULL; g->tg = r0 ? rrm_u32(r0, 0xBF52Cu + (uint32_t)s_rl_live_k * 136u + 60u) & 0x1FFFFFu : 0u; }
+    }
+    RtxPoly *p = &s_rtx_p[s_rtx_np++]; p->mem = mem; p->rec = rec; p->lmid = s_rl_lmid; p->nv = (uint8_t)nv; p->g = (int16_t)(s_rtx_ng - 1); p->bk = (uint8_t)two;
+    for (int k = 0; k < nv; k++) for (int c = 0; c < 3; c++) p->m[k][c] = (int16_t)(rrm_s16(mem, rec + (uint32_t)k * 8u + 2u * (uint32_t)c) + (mv ? (int)mv[c] : 0));
+}
+/* 30.09.2026, 07.10.2026: the body of the room in a scene under the characters - what it is, in rl_emit_poly; 25.12.2026: a function (pt_room_mesh.inl asks it once a piece). sx, sy, n - for DC_SBU_DBG alone */
+static float rl_sbu_push(const float *sx, const float *sy, int n) {
+        float sbu_push = 1.f;
+        {   static int en = -1, minslot = 1000, nr = 0, rr[16], rs[16], rx[16], dbg = 0; static float frac = 0.15f, rf[16]; static char rooms[128];
+            if (en < 0) { const char *e = getenv("DC_SCENE_BODY_UNDER"); en = (e && *e == '0') ? 0 : 1;
+                          e = getenv("DC_SCENE_BODY_UNDER_PUSH"); if (e) frac = (float)atof(e); if (frac < 0.f) frac = 0.f; if (frac > 2.f) frac = 2.f;
+                          e = getenv("DC_SCENE_BODY_UNDER_SLOT"); if (e) minslot = atoi(e);
+                          e = getenv("DC_SCENE_BODY_UNDER_ROOMS"); snprintf(rooms, sizeof rooms, "%s", e ? e : "84,37:901:1.0");
+                          for (const char *q = rooms; *q && nr < 16; ) {
+                              while (*q == ',' || *q == ' ') q++;
+                              if (!*q) break;
+                              rr[nr] = (strncmp(q, "all", 3) == 0) ? -1 : atoi(q); rs[nr] = minslot; rx[nr] = 65535; rf[nr] = frac;
+                              while (*q && *q != ',' && *q != ':') q++;
+                              if (*q == ':') { rs[nr] = atoi(++q); while (*q && *q != ',' && *q != ':' && *q != '-') q++;
+                                               if (*q == '-') { rx[nr] = atoi(++q); while (*q && *q != ',' && *q != ':') q++; } }
+                              if (*q == ':') { rf[nr] = (float)atof(++q); if (rf[nr] < 0.f) rf[nr] = 0.f; if (rf[nr] > 2.f) rf[nr] = 2.f;
+                                               while (*q && *q != ',') q++; }
+                              nr++;
+                          }
+                          e = getenv("DC_SBU_DBG"); dbg = (e && *e == '1'); }
+            if (en && s_rl_ot_mode == 2) {
+                extern uint64_t s_frame_count; static uint64_t fr = ~0ull; static int cur = -1;
+                if (fr != s_frame_count) { fr = s_frame_count;
+                    extern int dc_scene_our_room(void); extern int dc_room_current(void);
+                    cur = -1;
+                    if (dc_scene_our_room()) { const int rc = dc_room_current();
+                        for (int i = 0; i < nr; i++) if (rr[i] == rc || rr[i] == -1) { cur = i; break; } }
+                    { static int last = -2; if (cur != last) { last = cur;
+                        if (cur >= 0) fprintf(stderr, "scene body under: ON - room body of mode 2 slots from %d under the characters, depth x%.2f (room %d, DC_SCENE_BODY_UNDER_ROOMS=%s)%c",
+                                              rs[cur], 1.f + rf[cur], dc_room_current(), rooms, 10);
+                        else fprintf(stderr, "scene body under: off (room %d, DC_SCENE_BODY_UNDER_ROOMS=%s)%c", dc_room_current(), rooms, 10); } } }
+                if (cur >= 0 && rf[cur] > 0.f && s_rl_ot_slot >= rs[cur] && s_rl_ot_slot <= rx[cur]) sbu_push = 1.f + rf[cur];
+                if (dbg && cur >= 0 && n > 0) {   /* DC_SBU_DBG=1: какие слоты порядка (и чьей рукой) были в кадре, сколько граней отодвинуто */
+                    static uint64_t tf = ~0ull; static int ns = 0, sl[24], cnt[24], pushed[24]; static float bb[24][4]; static const char *src[24];
+                    if (tf != s_frame_count) {
+                        if (tf != ~0ull && ns) { char b[1024]; int o = 0;
+                            for (int i = 0; i < ns && o < 960; i++) o += snprintf(b + o, sizeof b - o, " %s:%d=%d/%d[%d,%d..%d,%d]", src[i], sl[i], pushed[i], cnt[i],
+                                                                              (int)bb[i][0], (int)bb[i][1], (int)bb[i][2], (int)bb[i][3]);
+                            fprintf(stderr, "sbu dbg: f=%llu%s%c", (unsigned long long)tf, b, 10); }
+                        tf = s_frame_count; ns = 0; }
+                    int i = 0; while (i < ns && !(sl[i] == s_rl_ot_slot && src[i] == s_rl_emit_src)) i++;
+                    if (i == ns && ns < 24) { sl[ns] = s_rl_ot_slot; src[ns] = s_rl_emit_src; cnt[ns] = pushed[ns] = 0;
+                                              bb[ns][0] = bb[ns][1] = 1e9f; bb[ns][2] = bb[ns][3] = -1e9f; ns++; }
+                    if (i < ns) { cnt[i]++; if (sbu_push != 1.f) pushed[i]++;
+                        for (int v = 0; v < n; v++) { if (sx[v] < bb[i][0]) bb[i][0] = sx[v]; if (sy[v] < bb[i][1]) bb[i][1] = sy[v];
+                                                      if (sx[v] > bb[i][2]) bb[i][2] = sx[v]; if (sy[v] > bb[i][3]) bb[i][3] = sy[v]; } }
+                }
+            }
+        }
+        return sbu_push;
+}
+static void rl_emit_poly1(const uint8_t *ram, uint32_t rec, int nv, const float *R, const float *TR, const float *D, const float *T, float h, float ofx, float ofy, float wsx, int world_space, int is_object);
+static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv, const float *R, const float *TR, const float *D, const float *T, float h, float ofx, float ofy, float wsx, int world_space, int is_object) {
+    const uint32_t lm0 = s_rl_lmid;
+    if (!lm0 && s_rl_law) s_rl_lmid = 65535u;            /* 26.12.2026: one law of light */
+    rl_emit_poly1(ram, rec, nv, R, TR, D, T, h, ofx, ofy, wsx, world_space, is_object);
+    s_rl_lmid = lm0;
+}
+static void rl_emit_poly1(const uint8_t *ram, uint32_t rec, int nv,
                          const float *R, const float *TR,
                          const float *D, const float *T,
                          float h, float ofx, float ofy, float wsx,
                          int world_space, int is_object)
 {
+    if (s_rm_log > 0 && s_rl_target == 1 && s_rl_in_walk && !s_rm_cap) rm_by_note(s_rl_emit_src);      /* 25.12.2026 */
+    const int sky = sky_rec(ram, rec), skyP = sky && !dc_sky_lit();    /* 24.12.2026: the dome of the sky - without the light of the room */
+    if (skyP) s_rl_lmid = 0u;
+    {   /* 21.12.2026 (5) check: DC_RL_UNLIT_DBG=1 - the room's polygons by the path that draws them, with and without a number of
+         * the light map (relight), every 2 s (his ST409: the lift's walls keep the game's light in Full) */
+        static int dbgU = -1; static const char *nm[16]; static long cz[16], cn[16]; static uint64_t t0 = 0;
+        if (dbgU < 0) { const char *e = getenv("DC_RL_UNLIT_DBG"); dbgU = (e && *e == '1') ? 1 : 0; }
+        if (dbgU) {
+            int k = 0; while (k < 16 && nm[k] && nm[k] != s_rl_emit_src) k++;
+            if (k < 16) { if (!nm[k]) nm[k] = s_rl_emit_src; if (s_rl_lmid) cn[k]++; else cz[k]++; }
+            const uint64_t now = GetTickCount64();
+            if (now - t0 >= 2000ull) {
+                t0 = now; char b[600]; int o = 0;
+                for (int q = 0; q < 16 && nm[q]; q++) { o += snprintf(b + o, sizeof b - o, " %s %ld/%ld", nm[q], cn[q], cz[q]); cn[q] = cz[q] = 0; }
+                fprintf(stderr, "relight unlit: the room's polygons by path, with a map number / without:%s%c", b, 10);
+            }
+        }
+    }
     /* 06.11 (DC_ORIG_CONSOLE_SET, R3-R4): в Original в кадре 4:3 только куски, которые рисует консоль (oc_console); кусок
      * нашего объединения (и кусок консоли, который она по своим правилам не рисует) - только в боковых клиньях широкой картинки */
     const int oc_on = s_oc_on && s_rl_in_walk;
@@ -18846,7 +20507,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
     int sc_edge = 0;                                                   /* 09.11: сцена, широкая картинка - только части в боковых полосах */
     uint8_t bkb = 0; const float *bkmv = NULL;                         /* 06.11 ночь (M3): полигон запечённой группы */
     const int bk = s_bk_live && (s_bk_orig || !g_dc_orig_mode) && bk_poly(rec, nv, &bkb, &bkmv);
-    const int bkq = bk && !s_bk_rules_live && !md_dyn(s_bk_hit_gp);    /* 08.11: правила статики молчат - только у запекания с их решениями;
+    const int bkq = bk ? !s_bk_rules_live && !md_dyn(s_bk_hit_gp) : (s_bk_live && (s_bk_orig || !g_dc_orig_mode) && !s_bk_rules_live && sk_own_rec(rec));      /* 26.12.2026: and the studio's own piece */    /* 08.11: правила статики молчат - только у запекания с их решениями;
                                                                           13.11: у динамического объекта сюжета - живые, как в 1.07 */
     const int bkp = bkq && bk_pure_on();                               /* ⭐ 17.11: глубина одна на всех путях (DC_ROOM_BAKE_PURE) */
     if (bk && s_md_skip_gp && s_bk_hit_gp == s_md_skip_gp) { CALC_DROP(CW_BAKE_MODEL); return; }   /* 08.11 (M4): эту копию рисует модель */
@@ -18952,6 +20613,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
             return;
         }
     }
+    if (g_dc_gfx_rt && s_rl_target == 1 && !s_rtx_model && world_space && s_rl_in_walk && !sky) rtx_note(ram, rec, nv, R, TR, D, T, bkmv3, bk && (bkb & (g_dc_orig_mode ? BK_TWO_O : BK_TWO_M)), bk ? s_bk_hit_gp : 0u);      /* 23.12.2026: the rays */
     /* DC_LAMP_DBG=<hex адрес записи> (14.09): кто рисует этот полигон и когда */
     { static long dbg_rec = -1; static unsigned int last_t = 0; static long cnt = 0;
       if (dbg_rec < 0) { const char *e = getenv("DC_LAMP_DBG"); dbg_rec = e ? ((e[0] == 's') ? -2 : (long)strtoul(e, NULL, 16)) : 0; }
@@ -19013,8 +20675,11 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
         rl_blood_red(c, &v[k]);                  /* 01.10 вечер: кляксы ST50C — красные (см. выше) */
         rl_blood_decal(ram, coff, &v[k]);        /* 14.11: пятна пола ST204 - кровь (см. выше) */
         if (s_rl_dim != 1.f) { v[k].r *= s_rl_dim; v[k].g *= s_rl_dim; v[k].b *= s_rl_dim; }   /* 14.09 вечер: среднее строба */
+        if (s_rl_fd.on) { const float fd = rl_fd((float)mm[k][0], (float)mm[k][1], (float)mm[k][2]); rl_fd_put(&v[k].r, &v[k].g, &v[k].b, fd); }      /* 26.12.2026 */
     }
     const int bsm_n = (bsm && s_bksm_nrm) ? bk_smooth_nrm(bsm, nv, R, D, h, wsx, ram, rec, v) : 0;   /* ⭐ 09.12: нормали углов запекания */
+    const int bsm_rlk = (bsm_n || (sm_r >= 0 && s_sm_nrm)) && bsm_relight_keep();   /* ⭐ 14.12 ночь: Full - карта relight главнее (выше) */
+    if (bsm_rlk) bsm_relight_said();
     /* 21.09 вечер: привязка ореола лампы к светильнику (блок ga_*) — только проход растра */
     float ga_t = 1.f; int ga_glow = 0; int ga_face = 0;
     if ((s_rl_target & 1) && ga_on()) {
@@ -19106,7 +20771,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                     s_rl_live_k, (unsigned)tp, (unsigned)cl, 10); } }
     }
     /* 15.09 ночь: двойник, которого консоль закрыла бы другим (см. rl_dup_lose), — чуть дальше по глубине */
-    int dup_lose = (!bkq && (s_rl_target & 1)) ? rl_dup_lose((const float (*)[3])vv3, nv, TR, rec,
+    int dup_lose = (!bkq && (s_rl_target & 1)) ? (s_smx_dl_on && s_smx_dl_rec == rec) ? s_smx_dl_val : rl_dup_lose((const float (*)[3])vv3, nv, TR, rec,
                                                              (int)((rrm_u32(ram, coff) >> 24) & 0x02u) | smix) : 0;   /* 19.11: и признак полупрозрачности (бит 1 команды, как semi ниже) */
     int bktz_l = bktz && !bk_phys_on();      /* ⭐ 11.12 (слот 90): twin_lose запекания - только при двойнике в обходе (twc_*);
                                                 ⭐ 11.12 вечер: с bk_phys_on - глубиной своей плоскости (bk_plane_k), переписи нет */
@@ -19150,6 +20815,10 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
        * стульев: сначала треть кадра, потом весь кадр), которую консоль выбрасывает. DC_CONSOLE_CULL_WS=0 - как было (сжатая). */
       static int cws = -1;
       if (cws < 0) { const char *e = getenv("DC_CONSOLE_CULL_WS"); cws = (e && *e == '0') ? 0 : 1; }
+      if (bkm && s_slw.on && s_rl_target == 1 && g4m != 1) {       /* 29.12.2026: the game's camera on its way to the next shot */
+          float sX[4], sY[4], sZ[4]; for (int k = 0; k < nv && k < 4; k++) { sX[k] = v[k].x; sY[k] = v[k].y; sZ[k] = v[k].zo; }
+          if (slw_drop(sX, sY, sZ, nv, h, wsx)) { CALC_DROP(CW_ORIG_DEPTH); return; }
+      }
       if ((g_dc_orig_mode || rl_sor()) && !oclip && h > 0.0f && !oc_ext && g4m != 1 && !bkm) {   /* 06.10.2026: rl_sor — раз на обход; 20.11: bkm - как в Modern */
           float zn = h * 0.5f;
           if (g4m == 3 && s_g4_fr.has_zn) zn = s_g4_fr.zn;            /* 09.11 (G4): near камеры из orig_cut вместо H/2 */
@@ -19470,13 +21139,15 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
         float shift_units = 0.f;
         if (si >= 0) shift_units += (float)s_zfs[si].off;
         /* 16.09: полигоны друг на друге — кто сверху, решает порядок консоли (блок zc_* выше) */
-        int zcf_dump = 0;
+        int zcf_dump = 0, zc_hl = 0;
+        s_zc_mvd = bkmv != NULL;
         {   int zf = (s_rl_target & 1)
                        ? zc_note(ram, rec, nv, (const int (*)[3])mm, (const float (*)[3])vv3, R, TR, is_object,
                                  semi >= 0, tp, cl, coff)
                        : zc_flags_of(zc_id(rec, is_object, nv, (const float (*)[3])vv3));   /* 23.11: свой полигон куска в другом месте */
             zcf_dump = zf;
-            if (s_rl_target & 1) mvo_zi = s_zc_cur;   /* 22.11: mvo_* */
+            if (s_rl_target & 1) { mvo_zi = s_zc_cur; zc_hl = s_zc_on && !bkmv && !bktz ? s_zc_hl : 0; }   /* 22.11: mvo_*; 27.12: zc_holed_on */
+            s_zc_mvd = 0;
             if (zf) {
                 const int lv = zf & 15, big = (zf >> 6) & 1;
                 zc_twin = s_zc_twin_on && ((zf >> 4) & 1);
@@ -19511,7 +21182,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                 if (sd == 1.f && bkmv3 && bkmv) sd = bk_plane_k(bkmv, R, D, v, nv, 0);   /* свой сдвиг игрока в 3D: только сторона */
                 bk_side = sd < 1.f ? 1 : (sd > 1.f ? -1 : 0);
             }
-            if (bkq) { zc_rel = 0.f; zc_dup = 0; zc_lv = 0; }
+            if (bkq) { zc_rel = (float)zc_hl * s_zc_rel; zc_dup = 0; zc_lv = 0; }
             else if (bkd) { zc_rel = 0.f; if (s_rl_target & 1) bk_dyn_depth_note(s_bk_hit_gp); }   /* динамический со сдвигом студии */
         } else
         if (bkq || bkd) {                                               /* запечённая комната: глубина - из запекания (move) */
@@ -19540,7 +21211,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                 }
                 bk_zrel = r > 0.05f ? 0.05f : r;
             }
-            if (bkq) { zc_rel = 0.f; zc_dup = 0; zc_lv = 0; }
+            if (bkq) { zc_rel = (float)zc_hl * s_zc_rel; zc_dup = 0; zc_lv = 0; }
             else if (bk_zrel != 0.f) {                                  /* динамический: слой консоли уже в want - не дважды */
                 zc_rel = 0.f;
                 if (s_rl_target & 1) bk_dyn_depth_note(s_bk_hit_gp);
@@ -19789,7 +21460,12 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
         oc_back = ((bx - ax) * (qy - ay) - (qx - ax) * (by - ay)) < -2.f;
     }
     int rfx_tc = -2;                                                   /* 24.11: класс текстуры для хвоста отражения (rfx_add) */
+    /* 23.12.2026: the glow of a ceiling lamp - bit 17, for the mirror of the floor alone (rl_lamp_glow, dc_fx.vert). Here, before the walk throws anything
+     * away: the glow goes to the mirror from the stream or from the tail, and the mark must not depend on which */
+    if ((semi == 1 || semi == 3) && !bbq && !bb_flat && !((int)flags & (256 | 512 | 1024 | 131072)) &&
+        dc_refl_lamp_drop() > 0 && rl_lamp_glow((const float (*)[3])vv3, nv, world_space ? R : s_rl_best_R)) flags += 131072.0f;
     int bsm_bit = 0;                                                   /* ⭐ 09.12: бит 12 поставлен сглаживанием запекания - нормали в метки */
+    s_smx_dl_on = 0;
     for (int t = 0; t < ntri; t++) {
         RRVert tri[3];
         int mtri[3][3];
@@ -19797,7 +21473,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
             tri[j] = v[T3[t][j]];
             for (int c = 0; c < 3; c++) mtri[j][c] = mm[T3[t][j]][c];
         }
-        if (s_rl_target & 1) {
+        if ((s_rl_target & 1) && lib_votes_wanted()) {
             /* WHICH EXPORTED ROOM IS THIS? The library keeps a hash of every
              * triangle of every room it loaded, so our own geometry can answer
              * the question directly - the same vote the world-tri pass casts,
@@ -19835,7 +21511,8 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                 }
             }
             const int rk = semi < 0 ? 0 : semi == 1 ? 1 : semi == 3 ? 2 : 3;
-            if ((rfx_tc >= 0 && (rfx_tc & 4)) || rk == 1 || rk == 2) {
+            if ((rfx_tc >= 0 && (rfx_tc & 4)) || rk == 1 || rk == 2 ||
+                (semi < 0 && dc_refl_behind_on() == 1 && s_rfx_n < RFM_ROOM && rfm_sees_v(tri, 3, h, wsx))) {      /* 23.12.2026 */
                 int tcb = 0;
                 if (rfx_tc >= 0) {
                     tcb = ((rfx_tc & 3) << 21) | ((rfx_tc & 4) ? (1 << 23) : 0);
@@ -19905,7 +21582,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                                      (unsigned)cl, why, 10);
                 }
             } else if ((s_rl_target & 1) && opi == 0) { s_g4_cnt[G4C_ONE]++; if (alpha_tex || semi >= 0) s_g4_cnt[G4C_ONESEE]++; }
-            CALC_DROP(CW_BACK); continue;
+            RFB_TRY(); CALC_DROP(CW_BACK); continue;
         }
         /* ⭐ 20.11.2026 ночь (S79/S80): сторона текстуры идущей кат-сцены (tsd, g4_tex_side) - над своими метками полигона, текстурой
          * комнаты и правилом игры; ключ One-sided группы (выше) - над ней. Одна сторона - изнанки нет, что бы её ни рисовало; обе -
@@ -19923,7 +21600,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                                      (unsigned)tp, (unsigned)cl, why, 10);
                 }
             }
-            CALC_DROP(CW_BACK); continue;
+            RFB_TRY(); CALC_DROP(CW_BACK); continue;
         }
         /* ⭐ 20.11.2026 (S77): метка "one_sided" запекания (bk_one_of) - то же, но всегда, не только пока включён ключ сцены */
         if (tsd == 2 && bkone && back && !bbq) ts2 = 1;                  /* 20.11 (S80): «обе» кат-сцены - над своей меткой One-sided */
@@ -19936,7 +21613,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                                          "without the mark drawn: %s)%c", (unsigned)s_bk_st, ++s_bk_onecut, s_bk_g[bk_g].gp, bk_i,
                                  rec & 0xFFFFFFu, why, 10);
             }
-            CALC_DROP(CW_BACK); continue;
+            RFB_TRY(); CALC_DROP(CW_BACK); continue;
         }
         /* ⭐ 20.11.2026 (S78): односторонняя текстура комнаты (bk_tex_one) - только лицо, что бы ни делало полигон двусторонним по
          * правилам игры; своя метка "two_sided" игрока у полигона или куска (bk_own_two_of) сильнее - изнанка остаётся */
@@ -19957,7 +21634,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                                      ++s_bk_otcut, bk ? s_bk_g[bk_g].gp : 0u, bk ? bk_i : -1, rec & 0xFFFFFFu, (unsigned)tp,
                                      (unsigned)cl, why, 10);
                 }
-                CALC_DROP(CW_BACK); continue;
+                RFB_TRY(); CALC_DROP(CW_BACK); continue;
             }
         }
         /* 14.09 вечер (игрок: «сделай лазеры двусторонними», слот 5): полупрозрачные
@@ -20024,6 +21701,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                       if (++nts <= 3) fprintf(stderr, "twosided: back face of a room polygon kept #%ld (tp %04X, palette %04X)%c",
                                               nts, (unsigned)tp, (unsigned)cl, 10); }
               }
+              if (!keep && !zc_twin && rl_disc_has(rec)) keep = 1;      /* 29.12.2026: the blades of a fan */
               if (!keep && tsd == 2 && !zc_twin) { keep = 1; ts2 = 1; }    /* 20.11 (S80): «обе» кат-сцены - как двусторонняя текстура комнаты */
               if (!keep && one_co && !cc_play && !zc_twin && (alpha_tex || (st2 && semi >= 0)) && (s_rl_target & 1) && opi == 0) {
                   static long nco = 0;                                       /* 06.12: журнал - эту изнанку держало правило игры */
@@ -20032,7 +21710,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                                       "Original #%ld (rec %06X, tp %04X, palette %04X, %s)%c", nco, rec & 0xFFFFFFu, (unsigned)tp, (unsigned)cl,
                               g_dc_orig_mode ? "Original" : "letterbox cutscene", 10);
               }
-              if (!keep) { s_rl_backcull++; CALC_DROP(CW_BACK); continue; } } }
+              if (!keep) { s_rl_backcull++; RFB_TRY(); CALC_DROP(CW_BACK); continue; } } }
         if (ts2 && (s_rl_target & 1) && opi == 0 && g4cs == 2) {         /* ⭐ 02.12 (S96): изнанку нарисовал "two" камеры - свой счёт и журнал */
             s_g4_cnt[G4C_CAM2]++;
             if (s_bk_c2keep < 3)
@@ -20091,71 +21769,39 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
          * плиты люка (125, 900) - ПОСЛЕ, поверх. Запись списка «комната[:порог[-максимум][:сила]]»; без них - общие
          * DC_SCENE_BODY_UNDER_SLOT / _PUSH. По умолчанию «84,37:901:1.0»; «84» - как было до 07.10. DC_SBU_DBG=1 - какие
          * слоты в кадре и сколько граней отодвинуто. */
-        float sbu_push = 1.f;
-        {   static int en = -1, minslot = 1000, nr = 0, rr[16], rs[16], rx[16], dbg = 0; static float frac = 0.15f, rf[16]; static char rooms[128];
-            if (en < 0) { const char *e = getenv("DC_SCENE_BODY_UNDER"); en = (e && *e == '0') ? 0 : 1;
-                          e = getenv("DC_SCENE_BODY_UNDER_PUSH"); if (e) frac = (float)atof(e); if (frac < 0.f) frac = 0.f; if (frac > 2.f) frac = 2.f;
-                          e = getenv("DC_SCENE_BODY_UNDER_SLOT"); if (e) minslot = atoi(e);
-                          e = getenv("DC_SCENE_BODY_UNDER_ROOMS"); snprintf(rooms, sizeof rooms, "%s", e ? e : "84,37:901:1.0");
-                          for (const char *q = rooms; *q && nr < 16; ) {
-                              while (*q == ',' || *q == ' ') q++;
-                              if (!*q) break;
-                              rr[nr] = (strncmp(q, "all", 3) == 0) ? -1 : atoi(q); rs[nr] = minslot; rx[nr] = 65535; rf[nr] = frac;
-                              while (*q && *q != ',' && *q != ':') q++;
-                              if (*q == ':') { rs[nr] = atoi(++q); while (*q && *q != ',' && *q != ':' && *q != '-') q++;
-                                               if (*q == '-') { rx[nr] = atoi(++q); while (*q && *q != ',' && *q != ':') q++; } }
-                              if (*q == ':') { rf[nr] = (float)atof(++q); if (rf[nr] < 0.f) rf[nr] = 0.f; if (rf[nr] > 2.f) rf[nr] = 2.f;
-                                               while (*q && *q != ',') q++; }
-                              nr++;
-                          }
-                          e = getenv("DC_SBU_DBG"); dbg = (e && *e == '1'); }
-            if (en && s_rl_ot_mode == 2) {
-                extern uint64_t s_frame_count; static uint64_t fr = ~0ull; static int cur = -1;
-                if (fr != s_frame_count) { fr = s_frame_count;
-                    extern int dc_scene_our_room(void); extern int dc_room_current(void);
-                    cur = -1;
-                    if (dc_scene_our_room()) { const int rc = dc_room_current();
-                        for (int i = 0; i < nr; i++) if (rr[i] == rc || rr[i] == -1) { cur = i; break; } }
-                    { static int last = -2; if (cur != last) { last = cur;
-                        if (cur >= 0) fprintf(stderr, "scene body under: ON - room body of mode 2 slots from %d under the characters, depth x%.2f (room %d, DC_SCENE_BODY_UNDER_ROOMS=%s)%c",
-                                              rs[cur], 1.f + rf[cur], dc_room_current(), rooms, 10);
-                        else fprintf(stderr, "scene body under: off (room %d, DC_SCENE_BODY_UNDER_ROOMS=%s)%c", dc_room_current(), rooms, 10); } } }
-                if (cur >= 0 && rf[cur] > 0.f && s_rl_ot_slot >= rs[cur] && s_rl_ot_slot <= rx[cur]) sbu_push = 1.f + rf[cur];
-                if (dbg && cur >= 0) {   /* DC_SBU_DBG=1: какие слоты порядка (и чьей рукой) были в кадре, сколько граней отодвинуто */
-                    static uint64_t tf = ~0ull; static int ns = 0, sl[24], cnt[24], pushed[24]; static float bb[24][4]; static const char *src[24];
-                    if (tf != s_frame_count) {
-                        if (tf != ~0ull && ns) { char b[1024]; int o = 0;
-                            for (int i = 0; i < ns && o < 960; i++) o += snprintf(b + o, sizeof b - o, " %s:%d=%d/%d[%d,%d..%d,%d]", src[i], sl[i], pushed[i], cnt[i],
-                                                                              (int)bb[i][0], (int)bb[i][1], (int)bb[i][2], (int)bb[i][3]);
-                            fprintf(stderr, "sbu dbg: f=%llu%s%c", (unsigned long long)tf, b, 10); }
-                        tf = s_frame_count; ns = 0; }
-                    int i = 0; while (i < ns && !(sl[i] == s_rl_ot_slot && src[i] == s_rl_emit_src)) i++;
-                    if (i == ns && ns < 24) { sl[ns] = s_rl_ot_slot; src[ns] = s_rl_emit_src; cnt[ns] = pushed[ns] = 0;
-                                              bb[ns][0] = bb[ns][1] = 1e9f; bb[ns][2] = bb[ns][3] = -1e9f; ns++; }
-                    if (i < ns) { cnt[i]++; if (sbu_push != 1.f) pushed[i]++;
-                        for (int v = 0; v < n; v++) { if (sx[v] < bb[i][0]) bb[i][0] = sx[v]; if (sy[v] < bb[i][1]) bb[i][1] = sy[v];
-                                                      if (sx[v] > bb[i][2]) bb[i][2] = sx[v]; if (sy[v] > bb[i][3]) bb[i][3] = sy[v]; } }
-                }
-            }
-        }
-        int tcls_bits = 0;
+        const float sbu_push = rl_sbu_push(sx, sy, n);          /* 25.12.2026: rl_sbu_push, one for both ways of a polygon */
+        int tcls_bits = 0, tcls_roomed = 0;
         if (!((int)flags & 1024) && !sub_tp_hi) {
             extern int dc_tex_class_pub(uint16_t tpage, uint16_t cl, const int *u, const int *v, int n);
             int cu[4], cv[4];
             for (int kk = 0; kk < nv && kk < 4; kk++) { cu[kk] = (int)v[kk].u; cv[kk] = (int)v[kk].v; }
             const int tc = dc_tex_class_pub(tp, cl, cu, cv, nv < 4 ? nv : 4);
             tcls_bits = ((tc & 3) << 21) | ((tc & 4) ? (1 << 23) : 0);
+            tcls_roomed = (tc & 32) != 0;                     /* 19.12.2026: glow self - a line bound to a room (gs_anim) */
             /* 29.09 поздно: материалы 4..7 (бумага, бетон, жидкость, экран) — старший бит материала битом 20 страницы */
             if ((tc & 8) && ((tp >> 7) & 3) != 2) tcls_bits |= 1 << 20;
             if ((tc & 16) && ((tp >> 7) & 3) != 2) tcls_bits |= 1 << 19;    /* 29.09 поздно: подсветка «Найти в игре» */
+            if ((tc & 64) && ((tp >> 7) & 3) != 2) tcls_bits |= 1 << 18;    /* 29.12.2026: water */
+        }
+        /* 19.12.2026: may glow by itself (dc_raster.frag F_GLOWOK, gs_anim above): a glowing texture of the library - not a line
+         * bound to a room (one colour or shared window: ST10F railings) - whose colour words the game does not change */
+        if ((tcls_bits & (1 << 23)) && !tcls_roomed && !((int)flags & (256 | 512 | 1024 | 8192)) && gs_on()) {
+            uint32_t sig = 2166136261u;
+            for (int kk = 0; kk < nv && kk < 4; kk++) { sig ^= rrm_u32(ram, coff + (uint32_t)kk * 4u) & 0xFFFFFFu; sig *= 16777619u; }
+            /* the game blinks a lamp by showing and hiding its piece - we draw its off phase at x0.8 (s_rl_dim, DC_LAMP_BLINK_SOFT,
+             * strobe x0.5): that is its animation too. This place runs for each triangle of a quad - the bit is added once */
+            sig ^= (uint32_t)(s_rl_dim * 4096.f); sig *= 16777619u;
+            if (!gs_anim(s_bk_st, rec, sig) && !((int)flags & 65536)) flags += 65536.0f;
         }
         /* 13.11 ночь: вещь из списка DC_SMOOTH_EDGES - гладкие нормали в растре (бит 12; gpu_vk_raster.cpp sm_nrm_frame, выше) */
-        if (sm_r >= 0 && s_sm_nrm && !((int)flags & (256 | 512 | 1024 | 4096))) flags += 4096.0f;   /* раз: цикл - по треугольникам квада */
+        if (sm_r >= 0 && s_sm_nrm && !bsm_rlk && !((int)flags & (256 | 512 | 1024 | 4096))) flags += 4096.0f;   /* раз: цикл - по треугольникам квада */
         /* ⭐ 09.12: сглаживание запекания - тот же бит 12, нормали углов идут метками вершин (rl_push_tagged_n ниже); у полупрозрачных
          * метка одна на треугольник (очередь semi) - им только цвета углов */
-        if (bsm_n && semi < 0 && !bsm_bit && !((int)flags & (256 | 512 | 1024 | 4096))) { flags += 4096.0f; bsm_bit = 1; }
+        if (bsm_n && semi < 0 && !bsm_bit && !bsm_rlk && !((int)flags & (256 | 512 | 1024 | 4096))) { flags += 4096.0f; bsm_bit = 1; }   /* 14.12 ночь: bsm_rlk */
         /* 13.11: Opaque студии - бит 14 (dc_raster.frag F_OPAQ0): тексели 0000 - чёрный цвет; у решёток биты заняты - им нет */
         if (po_op && !((int)flags & (256 | 512 | 1024 | 16384))) flags += 16384.0f;
+        if (semi >= 0 && !((int)flags & (256 | 512 | 1024 | 262144)) && rl_semi_fade_on()) flags += 262144.0f;      /* 23.12.2026 (p30) */
+        if (skyP && !((int)flags & (256 | 512 | 1024 | 2048 | 8192))) flags += 2048.0f;                              /* 24.12.2026: F_SKY */
         /* 14.11 вечер: пятна пола ST204 - кровь: бит 15 (dc_raster.frag F_BLOODDEC) - проход луж крови (конвейер 11, прозрачность от
          * яркости текселя, цвет вершины - тон DC_BLOOD_DECAL из rl_blood_decal) */
         /* 18.11: и кровь ST114 (следы, пятна, дымка у полосы) - тем же путём (bdec_kind 2, тон полосы) */
@@ -20170,6 +21816,8 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
         }
         float mvo_k = 1.f, mvo_k2 = 1.f;     /* 22.11: подвижный кусок на неподвижном - граница глубины (mvo_*); 29.11: вторая (mvo_lay_*) */
         const int mvo_t = (s_mvo_set && (s_rl_target & 1) && semi < 0 && !g_dc_calc_on) ? mvo_poly(rec, &mvo_k, &mvo_k2) : 0;
+        float dpk = 1.f;                     /* 23.12.2026: the part of the depth push that goes to the depth test alone (rl_dpo_on) */
+        if ((sbu_push != 1.f || op_push > 1.f) && rl_dpo_on()) dpk = sbu_push * (op_push > 1.f ? op_push : 1.f);
         for (int k = 1; k + 1 < n; k++) {
             const int idx[3] = { 0, k, k + 1 };
             float vv[3 * RR_VF];
@@ -20179,7 +21827,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                 float *o = &vv[j * RR_VF];
                 o[0] = sx[idx[j]]; o[1] = sy[idx[j]];
                 o[2] = s->u;  o[3] = s->v;
-                o[4] = s->r;  o[5] = s->g;  o[6] = s->b;  o[7] = s_rl_glint ? rl_glint_at(s->x, s->y) : 0.0f;   /* 12.10: блеск предмета */
+                o[4] = s->r;  o[5] = s->g;  o[6] = s->b;  o[7] = s_rl_glint ? rl_glint_at(s->x, s->y) : s_rl_item ? 24.0f : 0.0f;   /* 12.10: блеск предмета; 26.12.2026: предмет */
                 if (!s_rl_glint && s_rl_prow >= 0) o[7] = 64.f + (float)s_rl_prow;   /* 30.10: кусок туннеля - строка 240 + слот (s_pw) */
                 o[8] = (float)(tp | sub_tp_hi | tcls_bits);
                 o[9] = (float)(((cl & 0x3F) * 16) | sub_cx_hi);
@@ -20296,10 +21944,13 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                     o[4] = zf_col[0]; o[5] = zf_col[1]; o[6] = zf_col[2];
                     o[11] = 0.f;
                 }
+                if (dpk != 1.f) o[12] /= dpk;          /* 23.12.2026: the point stays, the push - in the depth test (g_dcvk_room_dk) */
             }
             /* 22.11.2026 (слот 36): полигон, которому сдвиги выше изменили глубину, - своя пара с тем же множителем (rl_ptag_depth) */
             uint32_t ptg = RL_TAG_NOW();
-            if (s_rl_ptag && s_rl_prow < 0 && !g_dc_calc_on && rl_pdk_on()) {
+            float dkt = dpk;
+            const int adt = rl_dpo_on() == 2 && !g_dc_calc_on && !(is_object == 2 && !bkp) && !dcl_ontop && !zf_hl;      /* 27.12.2026: every push - in the depth test alone (rl_dpo_on) */
+            if (adt || (s_rl_ptag && s_rl_prow < 0 && !g_dc_calc_on && rl_pdk_on())) {
                 float inv = 0.f; int okk = 1;
                 for (int j = 0; j < 3; j++) {
                     const float wv = vv[j * RR_VF + 12];
@@ -20308,7 +21959,10 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                 }
                 if (okk && inv > 0.f) {
                     const float kf = 3.f / inv;
-                    if (fabsf(kf - 1.f) > 0.005f) ptg = rl_ptag_depth(s_rl_ptag, kf) | (s_rl_lmid << 16);
+                    if (fabsf(kf - 1.f) > 0.005f) {
+                        if (adt) { for (int j = 0; j < 3; j++) vv[j * RR_VF + 12] /= kf; dkt *= kf; }
+                        else ptg = rl_ptag_depth(s_rl_ptag, kf) | (s_rl_lmid << 16);
+                    }
                 }
             }
             {   /* 19.11.2026 (слот 9, замер): DC_PAIR_RECT_DBG=x0,y0,x1,y1 - треугольники комнаты в этом прямоугольнике экрана (от центра
@@ -20341,15 +21995,18 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                 }
             }
             if (semi >= 0 && s_rl_semi_n < RL_MAXSEMI) {
+                if (s_rm_cap) { const int ks = g_dcvk_room_seq_side; g_dcvk_room_seq_side = bk_side; rm_cap_push(vv, semi, ptg, NULL); g_dcvk_room_seq_side = ks; }
                 memcpy(s_rl_semi_v[s_rl_semi_n], vv, sizeof(vv));
                 s_rl_semi_m[s_rl_semi_n] = semi;
                 s_rl_semi_tag[s_rl_semi_n] = ptg;
                 s_rl_semi_side[s_rl_semi_n] = (int8_t)bk_side;   /* 11.12 вечер */
+                s_rl_semi_dk[s_rl_semi_n] = dkt;
                 s_rl_semi_n++;
             } else {
                 extern int g_dcvk_room_near;
                 g_dcvk_room_near = rl_near;               /* 05.11 вечер: ближняя часть комнаты при «третьей энергии» */
                 g_dcvk_room_seq_side = bk_side;           /* ⭐ 11.12 вечер: номер порядка на стороне сдвига студии */
+                g_dcvk_room_dk = dkt;
                 if (bsm_bit && ((int)vv[11] & 4096)) {    /* ⭐ 09.12: нормали углов запекания - по вершинам (подсветка Z-fight сняла флаги - без них) */
                     uint32_t oc3[3];
                     for (int j = 0; j < 3; j++) { const RRVert *s = &poly[idx[j]]; oc3[j] = rl_oct16(s->nx, s->ny, s->nz); }
@@ -20357,6 +22014,7 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
                 } else rl_push_tagged(vv, semi, ptg);
                 g_dcvk_room_near = 0;
                 g_dcvk_room_seq_side = 0;
+                g_dcvk_room_dk = 1.f;
             }
             if (g_dc_calc_on) {   /* 06.11: DC_ROOM_CALC; 06.11 ночь: и решения глубины этого полигона (те же условия, что у o[12]
                                    * выше) - студии для сдвига в 3D вместо глубины (план 4.7) */
@@ -20378,6 +22036,73 @@ static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv,
 
 extern uint8_t *memory_get_scratchpad_ptr(void);
 void dc_room_script_build(void);
+extern int dc_lmst_known(const void *h, uint32_t rec, int nv, const float *c0, const float *c2, int go);      /* 28.12.2026: told here too, before its first use (Clang) */
+extern const void *dc_lmst_pick(int room);                    /* 21.12.2026 (5): his light on the room's objects (rlobj_lmid) */
+/* 25.12.2026: gpu_vk_lampride.inl */
+extern void dc_lampride_tick(const uint8_t *ram, uint32_t sc, int room, long pass, int loads, int ourCam);
+extern void dc_lampride_drawn(int k, uint32_t gp, const float *at);
+extern int dc_lampride_piece(const void *h, int k, uint32_t gp, const float *at, const float *M, const uint32_t **ids);
+extern int dc_lampride_on(void);
+extern int dc_lampride_active(void);
+static int rlobj_room_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_ROOM_RELIGHT_OBJ_ROOM"); v = e ? atoi(e) : 1; if (v < 0 || v > 2) v = 1;
+        fprintf(stderr, "relight: the room's objects on their own path that carry their light (a lift's shaft) find it in the studio's map by their place in "
+                        "the room: %s (DC_ROOM_RELIGHT_OBJ_ROOM=0 - by the game's view, never found: the lamps live, as before; 2 - every object)%c",
+                        v == 2 ? "every object" : v ? "on" : "off", 10);
+    }
+    return v;
+}
+/* 24.12.2026: Full is in the picture and lights the pieces of the room's body the model leaves to the walk too */
+static int rlbody_full(void) {
+    extern int dcvk_rt_in_use(void); static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_RT_FULL_LEFT"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "relight: Path Tracing Full - the pieces of the room's body its model does not draw (the bake has them by the script, not always) take the light of the rays by their numbers in the studio's "
+                                 "map: %s (DC_RT_FULL_LEFT=0 - the light the game painted, as before)%c", v ? "on" : "off", 10); }
+    return v && dcvk_rt_in_use() == 2;
+}
+static int rlobj_still(const uint8_t *ram, uint32_t S, const RLObj *ob);
+static int s_rlobj_at = 0; static float s_rlobj_M[9], s_rlobj_o[3];   /* 26.12.2026 (rlobj_place): 1 - the place and the turn of this piece in the room by its own record */
+static int s_rlobj_stl = 0;                                   /* 26.12.2026: the piece whose numbers are looked for stands for good */
+static int rlobj_env(void);
+static uint32_t rlbody_lmid(const uint8_t *ram, const void *h, uint32_t rec, int nv);
+static uint32_t rlobj_lmid(const uint8_t *ram, const void *h, uint32_t rec, int nv, const float *R, const float *TR, int plate, const float *zero);
+static int rlobj_ride(const uint8_t *ram, const void *h, const RLObj *ob, const float *zero, int body, const uint32_t **ids);
+static void rlobj_place(const uint8_t *ram, uint32_t S, const RLObj *ob);
+static int rlobj_place_on(void);
+/* 26.12.2026: the light numbers of a piece we put at the place o with the axes M (NULL - as the room's): the map's where it has the polygon there, else by the law. NULL - no law in this walk */
+static const uint32_t *rl_law_ids(const uint8_t *ram, uint32_t tri, int nt, uint32_t quad, int nq, const float *M, const float *o) {
+    static const float I9[9] = { 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f }, z3[3] = { 0.f, 0.f, 0.f };
+    if (!s_rl_law || nt + nq <= 0) return NULL;
+    memcpy(s_rlobj_M, M ? M : I9, sizeof s_rlobj_M); memcpy(s_rlobj_o, o, sizeof s_rlobj_o);
+    const int st0 = s_rlobj_stl; s_rlobj_at = 1; s_rlobj_stl = 0;
+    const uint32_t *id = rm_ids_obj(ram, dc_lmst_pick(s_bk_st), tri, nt, quad, nq, I9, z3, 0, z3);
+    s_rlobj_at = 0; s_rlobj_stl = st0;
+    return id;
+}
+/* 26.12.2026: the numbers of a piece at the place o with the axes M (the room's): a polygon away from its home (0xF000 | its number) keeps the light of the map point by point (gpu_vk_raster.cpp dc_lmst_carry). A number of the move holds for this
+ * frame alone, so not in the kept lists of rm_ids_obj */
+static void rl_rec_at(const uint8_t *ram, uint32_t rec, const float *M, const float *o, float w[2][3]) {      /* the corners 0 and 2 of the polygon rec at the place o with the axes M */
+    for (int q = 0; q < 2; q++) { const uint32_t vo = rec + (uint32_t)q * 16u; const float mx = (float)rrm_s16(ram, vo), my = (float)rrm_s16(ram, vo + 2u), mz = (float)rrm_s16(ram, vo + 4u);
+        for (int r = 0; r < 3; r++) w[q][r] = M[r * 3] * mx + M[r * 3 + 1] * my + M[r * 3 + 2] * mz + o[r]; }
+}
+static const uint32_t *rl_carry_ids(const uint8_t *ram, const void *h, uint32_t tri, int nt, uint32_t quad, int nq, const float *M, const float *o, const uint32_t *ids) {
+    extern uint32_t dc_lmst_carry(const void *h, uint32_t kn, const float *w0, const float *w2);
+    static uint32_t *b = NULL; static int bn = 0; int any = 0;
+    if (!ids || !s_rl_law || !h) return ids;
+    for (int i = 0; i < nt + nq && !any; i++) any = ids[i] > 61440u && ids[i] < 65535u;
+    if (!any) return ids;
+    if (bn < nt + nq) { free(b); b = (uint32_t *)malloc((size_t)(nt + nq) * 4u + 1024u); bn = b ? nt + nq : 0; }
+    if (!b) return ids;
+    for (int i = 0; i < nt + nq; i++) {
+        b[i] = ids[i];
+        if (!(ids[i] > 61440u && ids[i] < 65535u)) continue;
+        float w[2][3]; rl_rec_at(ram, i < nt ? tri + (uint32_t)i * 40u : quad + (uint32_t)(i - nt) * 52u, M, o, w);
+        b[i] = dc_lmst_carry(h, ids[i] & 4095u, w[0], w[1]);
+    }
+    return b;
+}
 /* 14.09 вечер: отложенные решётки — скрыть накрытые рабицей, остальные нарисовать (см. mt_red_covered) */
 static void rl_emit_poly(const uint8_t *ram, uint32_t rec, int nv, const float *R, const float *TR,
                          const float *D, const float *T, float h, float ofx, float ofy, float wsx,
@@ -20776,9 +22501,141 @@ static int rl_walk_cam(const uint8_t *ram, uint32_t S, float R[9], float T[3]) {
     return 1;
 }
 static void rl_emit_walk_body(void);
+/* 25.12.2026 - THE FIRST WALK OF A ROOM KNOWS THE WHOLE ROOM. What the script of the room puts together (its assembled groups, the versions, the shots) was worked out in the completion - at the END of
+ * the walk: the first walk of every room drew one piece of its static out of seven, asked the disk for a light map of a model there is not (ST500: "no ready map ... the painted light until the new
+ * map is ready") and gave the overlaps and the pairs other answers, all of it done again on the second. The memory of the game does not change during a walk, so the same work is done at its start:
+ * once for the room and its flags, as before. DC_ROOM_SCRIPT_FIRST=0 - at the end of the walk, as before. */
+static int room_script_first(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_ROOM_SCRIPT_FIRST"), *a = getenv("DC_ROOM_ASSEMBLE"), *f = getenv("DC_ROOM_FILL"); v = (e && *e == '0') || (a && *a == '0') ? 0 : (f && *f == '0') ? 2 : 1;
+        fprintf(stderr, "room build: what the script of the room puts together is worked out %s (DC_ROOM_SCRIPT_FIRST)%c", v ? "before its first walk" : "at the end of the walk, as before", 10);
+    }
+    return v && s_rl_target == 1 && !g_dc_calc_on && (g_dc_roomfill > 0 || (g_dc_roomfill < 0 && v == 1));
+}
+/* 25.12.2026: the static of this walk is drawn by the model of the source room (a room that takes another one's place, ST206 <- ST107) - known at the start of the walk (md_prewalk), not from the last one:
+ * its own light map is not needed, and in the first walk it was read from the disk right in the frame (ST206: 14.9 MB, 62 ms) to be thrown away. DC_ROOM_SUBST_OWN_MAP=1 - as before */
+int dc_lm_model_borrowed(void);
+int dc_room_subst_now(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ROOM_SUBST_OWN_MAP"); v = (e && *e == '1') ? 0 : 1; }
+    if (!v) return dc_lm_model_borrowed();
+    return (s_rsw_frame && s_rsw_have && sl_env() && md_lm_env() && s_sl_n > 0 && s_sl_tot > 0 && s_sl_tot < 65535 && s_sl_msig != 0u) ? 1 : 0;
+}
+/* ===== 26.12.2026 (his slot 43, the lift ST50A - ST509: "when the ride ends the light changes a lot: it is super yellow at first, and when the lift stops it becomes normal ... both up and down"): A ROOM THE SCRIPT SHIFTS AS A WHOLE.
+ * For the ride the script of ST509 (routines 31 and 34) and of ST405 (20) moves every piece of the body of the room and the game's camera by one step (0,-1000,0 or 0,-1600,0), lets the cabin go and moves all of it back at the
+ * end. On the console nothing is seen of that. Our walk took the pieces for things on their way: out of the model of the room, without their light of the studio's map and their shade, lit live by lamps that stayed behind, while the
+ * pieces we add (the assembled ones) stood at the old zero, a metre lower. Now the zero of the room goes with the room: for the time of the walk the places in the table are counted from where the body stands.
+ * The body - the groups the script makes at the zero of the room only and does not send on their way (dc_room_script_made: by the room's data, once for the room); the shift - the one place the most of the body stands at (two pieces at
+ * least; ST509 leaves two small ones, 15 and 16, a door in its two looks, where they were: the game's shot does not see them). DC_ROOM_SHIFTED=0 - as before */
+typedef struct { uint32_t gp, pc; int16_t at[3]; uint8_t slot, cam; } DcRoomMade;
+static struct { uint32_t sig; int n, on, k, D[3], TR[3]; uint32_t gp[128]; uint8_t moved[64]; int16_t was[36][3], put[36][3]; } s_rz;
+static void rz_read(const uint8_t *ram) {      /* the groups made at the zero only - by the script in the memory, when it is another one */
+    int dc_room_script_made(const uint8_t *m, int room, DcRoomMade *out, int cap, uint8_t *moved);
+    const uint32_t scr = rrm_u32(ram, 0x100014u) & 0x1FFFFFu; uint32_t h = 2166136261u ^ scr ^ (uint32_t)s_bk_st;
+    if (scr >= 0x100000u && scr + 1024u < 0x200000u) for (uint32_t i = 0; i < 128u; i++) h = (h ^ rrm_u32(ram, scr + i * 4u)) * 16777619u;
+    if (h == s_rz.sig) return;
+    s_rz.sig = h; s_rz.n = 0;
+    static DcRoomMade M[512]; const int n = dc_room_script_made(ram, s_bk_st, M, 512, s_rz.moved);
+    for (int i = 0; i < n && s_rz.n < 128; i++) {
+        int zero = 1;
+        for (int j = 0; j < n && zero; j++) if (M[j].gp == M[i].gp && (M[j].at[0] || M[j].at[1] || M[j].at[2] || rrm_s16(ram, M[j].pc + 18u) || rrm_s16(ram, M[j].pc + 20u) || rrm_s16(ram, M[j].pc + 22u))) zero = 0;
+        for (int j = 0; j < s_rz.n && zero; j++) if (s_rz.gp[j] == M[i].gp) zero = 0;
+        if (zero) s_rz.gp[s_rz.n++] = M[i].gp;
+    }
+}
+static uint32_t rz_table(void) { const uint8_t *sp = memory_get_scratchpad_ptr(); const uint32_t S = sp ? rrm_u32(sp, 0) & 0x1FFFFFFFu : 0u; return !S || S + 0x9000u >= 0x200000u ? 0u : S + 0x7CDCu; }
+static void rz_begin(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_ROOM_SHIFTED"); on = (e && *e == '0') ? 0 : 1; fprintf(stderr, "room: a room its script shifts as a whole for a ride stands at its own zero - its light, its shade and what we add to it go with it: %s (DC_ROOM_SHIFTED=0 - as before)%c", on ? "on" : "off", 10); }
+    s_rz.on = 0;
+    uint8_t *ram = memory_get_ram_ptr(); const uint32_t T = rz_table();
+    if (!on || !ram || !T || s_bk_st < 0) return;
+    rz_read(ram);
+    if (s_rz.n < 2) return;
+    int cnt = 0, D[3] = { 0, 0, 0 }, kb = -1, nb = -1, n0 = 0, nd = 0;
+    for (int k = 0; k < 36; k++) {
+        const uint32_t e = T + 136u * (uint32_t)k, g = rrm_u32(ram, e + 60u) & 0x1FFFFFu, par = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu;
+        if ((rrm_u32(ram, e + 48u) & 3u) != 3u || ram[e + 46u] != 0 || g < 0x100000u || g + 12u >= 0x200000u || s_rz.moved[k] || (par && par != ((T - 0x7CDCu + 180u) & 0x1FFFFFFFu))) continue;
+        int in = 0; for (int j = 0; j < s_rz.n && !in; j++) in = s_rz.gp[j] == g;
+        if (!in) continue;
+        if (rrm_u16(ram, e + 40u) | rrm_u16(ram, e + 42u) | rrm_u16(ram, e + 44u)) return;
+        const int p[3] = { rrm_s16(ram, e + 32u), rrm_s16(ram, e + 34u), rrm_s16(ram, e + 36u) };
+        const int n = rrm_u16(ram, g + 8u) + rrm_u16(ram, g + 10u);
+        if (!p[0] && !p[1] && !p[2]) { n0 += n; continue; }        /* left at the zero */
+        if (cnt && (p[0] != D[0] || p[1] != D[1] || p[2] != D[2])) return;
+        for (int q = 0; q < 3; q++) D[q] = p[q];
+        if (n > nb) { nb = n; kb = k; }
+        nd += n; cnt++;
+    }
+    static int lst = -1, ld[3], said = 0;
+    if (cnt < 2 || n0 * 4 > nd) { lst = -1; return; }              /* the most of the body is at its zero - the room is there */
+    s_rz.on = 1; s_rz.k = kb;
+    for (int q = 0; q < 3; q++) { s_rz.D[q] = D[q]; s_rz.TR[q] = (int)(int32_t)rrm_u32(ram, T + 136u * (uint32_t)kb + 20u + 4u * (uint32_t)q); }
+    for (int k = 0; k < 36; k++) {
+        const uint32_t e = T + 136u * (uint32_t)k, par = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu; const int ch = par && par != ((T - 0x7CDCu + 180u) & 0x1FFFFFFFu);      /* a child stands by its parent */
+        for (int q = 0; q < 3; q++) {
+            s_rz.was[k][q] = rrm_s16(ram, e + 32u + 2u * (uint32_t)q); s_rz.put[k][q] = (int16_t)(s_rz.was[k][q] - (ch ? 0 : D[q]));
+            if (rrm_u32(ram, e + 60u) & 0x1FFFFFu) memcpy(ram + e + 32u + 2u * (uint32_t)q, &s_rz.put[k][q], 2);
+            else s_rz.put[k][q] = s_rz.was[k][q];
+        }
+    }
+    if ((lst != s_bk_st || ld[0] != D[0] || ld[1] != D[1] || ld[2] != D[2]) && said < 60) { said++; extern uint64_t gpu_flip_seq(void);
+        fprintf(stderr, "room: f=%llu ST%03X - the script has shifted the whole room to (%d,%d,%d), %d pieces of its body: the walk counts from there (DC_ROOM_SHIFTED=0 - as before)%c", (unsigned long long)gpu_flip_seq(), (unsigned)s_bk_st, D[0], D[1], D[2], cnt, 10); }
+    lst = s_bk_st; for (int q = 0; q < 3; q++) ld[q] = D[q];
+}
+static void rz_end(void) {                     /* the memory of the game is as it was */
+    uint8_t *ram = memory_get_ram_ptr(); const uint32_t T = rz_table();
+    if (!s_rz.on || !ram || !T) { s_rz.on = 0; return; }
+    for (int k = 0; k < 36; k++) for (int q = 0; q < 3; q++) { uint8_t *p = ram + T + 136u * (uint32_t)k + 32u + 2u * (uint32_t)q; if (!memcmp(p, &s_rz.put[k][q], 2)) memcpy(p, &s_rz.was[k][q], 2); }
+    s_rz.on = 0;
+}
+static int s_md_none = 0;                      /* 26.12.2026 (ST60C, the chase on the boat: "somehow the room is lit too brightly, it is overlit"): the script of this room makes no piece that stands - all of it runs past or rides - so it never has a
+                                                * model. The light of the studio waited for one and stayed off, while the pieces were drawn without the game's paint, for that very light: textures at full brightness. 1 - such a room, its light goes on as in any other */
+static uint64_t s_md_rt_f; static int s_rtx_own = 0;
+static int s_md_alone = 0;                     /* 26.12.2026 (his slot 10): the last walk drew the room, and nothing of it stood in its model */
+/* 26.12.2026: the law of light of this walk (s_rl_law): the room has the light map of the studio and Full may be in the picture; Path Tracing Full has the light of its rays */
+static int rl_law_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_ROOM_LIGHT_LAW"); on = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "relight: a piece of the room that is not in the light map at its place is lit by one law, whoever draws it - the lamps live, by the tone its polygon has at home, else by its paint: %s "
+                                  "(DC_ROOM_LIGHT_LAW=0 - the paint of the game or the lamps by the path that draws it, as before)%c", on ? "on" : "off", 10); }
+    return on;
+}
+/* 27.12.2026. His words (slot 18, ST403): "and the light glitches on these stones when you come to them from afar. In the RTX mode". With the rays the law was off ("they have a light of their own"), but it is by the number of its polygon
+ * that a piece gets that light: the stones are pieces the shots put at their places, they went without a number and kept the light the game had painted, till the scene of the entry had brought them into the model of the room -
+ * then they took the light of the rays. The same with every piece the model does not draw. Now the law gives the numbers under the rays as well: at its place - the points of the polygon, moved without a turn - the same points where it
+ * stands now, turned - the tone of its polygon (dc_rt_fullc.comp). What the studio marked as what moves is known here too: only the tone of its material is asked of it, not the light of the map. DC_RT_LAW=0 - as before */
+static int rl_law_rays(void) {
+    extern int dcvk_rt_in_use(void); static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_RT_LAW"); on = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "relight: Path Tracing Full - a piece of the room beside its model (a stone, a door, a crate) takes the light of the rays by the number of its polygon, at its place and away from it: %s (DC_RT_LAW=0 - as before)%c", on ? "on" : "off", 10); }
+    return on && dcvk_rt_in_use() == 2;
+}
+int dc_rl_law_rays(void) { return s_rl_law && s_rl_law_rt; }
+static int rl_law_now(void) {
+    extern int dcvk_rt_in_use(void), dc_relight_moving_on(void);
+    return rl_law_env() && s_rl_target == 1 && !g_dc_calc_on && rlobj_env() && dc_relight_moving_on() && md_lm_env() && (s_rl_law_rt || dcvk_rt_in_use() != 2) && s_bk_st > 0 && dc_lmst_pick(s_bk_st) != NULL;
+}
+/* 26.12.2026: the scenery that runs past (pt_belt.inl), the whole shadow of a piece the game draws by itself (rl_left_casters) - below */
+static void blt_begin(const uint8_t *ram, uint32_t S);
+static int blt_is(int k);
+static int blt_ever(int k);
+static int blt_group(uint32_t gp);
+static int blt_rows(void);
+static void blt_zero(const uint8_t *ram, uint32_t S, int k, int hist, const float *R, const float *TR, const float *pl, const float *Rn, const float *Tn, const float *pn);
+static int blt_pair(const uint8_t *ram, uint32_t S, int k, const float *Ra, const float *Ta, const float *Rc, const float *Tc, float *oRa, float *oTa, float *oRn, float *oTn);
+static void blt_draw(const uint8_t *ram, uint32_t S, float h, float ofx, float ofy, float wsx, const float *D, const float *T, uint32_t room_tag, PwSnap *pw);
+static void rl_left_casters(const uint8_t *ram, uint32_t S, const float *D, const float *T);
+static void bp_m3mul(const float *A, const float *B, float *C);
+static int bp_parent_slot(const uint8_t *ram, uint32_t S, uint32_t e);
 static void rl_emit_walk(void) {                         /* 06.10.2026: рамка обхода для ответов «раз на обход» (rl_sor) */
     bk_frame();                                          /* 06.11 ночь (M3): запекание комнаты */
     s_rl_walkseq++; s_rl_in_walk = 1;
+    sky_sync(memory_get_ram_ptr());                      /* 24.12.2026: the dome of the sky of this room */
+    if (s_rl_target == 1) { extern uint64_t s_frame_count; s_rtx_np = s_rtx_ng = 0; s_rtx_w = (long)s_frame_count; s_rtx_f = s_frame_count; }       /* 23.12.2026: what is drawn beside the model (rtx_note) */
+    rz_begin();                                          /* 26.12.2026: a room shifted as a whole */
+    s_rl_law_rt = rl_law_rays(); s_rl_law_w = s_rl_law = rl_law_now();                /* 26.12.2026: one law of light */
     g4_walk();                                           /* 09.11 (G4): шот сцены, форма, orig_cut и ключи групп на этот обход */
     s_rl_ptag = 0; s_rl_prow = -1;
     const int twc = !bk_phys_on();                       /* 11.12 вечер: с bk_phys_on переписи нет - ничего на лету */
@@ -20787,9 +22644,12 @@ static void rl_emit_walk(void) {                         /* 06.10.2026: рамк
     if (twc) twc_end();
     g_dcvk_room_seq_side = 0;                            /* 11.12 вечер: сторона номера порядка (bk_order_side_on) - только внутри обхода */
     s_md_lm_live = (s_md_frame && s_md_lm_n == s_md_n && s_md_lm_n > 0 && s_md_lm_tot > 0) ? 1 : 0;   /* 09.11 (пункт 3): для dc_lm_model */
+    s_md_alone = (s_md_frame || s_md_none) && !s_md_lm_live && !s_rsw_frame && md_lm_env() && s_rl_tris > 0 && s_rl_target == 1;      /* 26.12.2026 */
+    if (s_rl_target == 1) { extern uint64_t s_frame_count; s_rtx_own = (s_md_frame || s_md_none) && !s_rsw_frame && md_lm_env() && s_rl_tris > 0 && s_md_rt_f != s_frame_count; }      /* 29.12.2026: the room is in the picture and nothing of it is drawn as its model (pt_rt_room.inl rtr_alone) */
+    s_rl_law_w = s_rl_law = 0; rz_end();
     sl_walk_end();                                       /* 25.11 ночь: DC_ROOM_SUBST_LIGHT - до сброса s_rsw_frame */
     glfix_follow_walk();                                 /* 26.11 ночь: таблица светильников - за мешем этого обхода (DC_GLOW_FIX_FOLLOW) */
-    s_md_frame = 0; s_md_have = 0; s_md_bonly = 0; s_md_skip_gp = 0u; s_md_live = 0; s_rsw_frame = 0;   /* 08.11 (M4) */
+    s_md_frame = 0; s_md_none = 0; s_md_have = 0; s_md_bonly = 0; s_md_skip_gp = 0u; s_md_live = 0; s_rsw_frame = 0;   /* 08.11 (M4) */
     s_rl_ptag = 0; s_rl_prow = -1;
     s_rl_in_walk = 0;
 }
@@ -20899,11 +22759,17 @@ static void rl_emit_walk_body(void) {
         static uint64_t lastf2[3] = { 0, 0, 0 };
         uint64_t nf = gpu_flip_seq();
         uint64_t fd = nf > lastf2[ci] ? nf - lastf2[ci] : lastf2[ci] - nf;
-        if (lastf2[ci] && fd > 300) {
+        /* 25.12.2026 - A LOAD IS KNOWN BY ITS COUNT. It was guessed by a jump of the frame counter of more than 300: a second quickload within five seconds (or of a save made a moment ago) jumps
+         * less, so the room went on with the history of the world before it - for a tick Regina was drawn by the game's camera, small and far away, and the lamps had no halo (ST304, ST400).
+         * DC_LOAD_BY_COUNT=0 - by the jump only, as before */
+        extern int g_savestate_loads; static int lastld[3] = { 0, 0, 0 }, bycount = -1;
+        if (bycount < 0) { const char *e = getenv("DC_LOAD_BY_COUNT"); bycount = (e && *e == '0') ? 0 : 1; }
+        const int ldnew = bycount && lastld[ci] != g_savestate_loads; lastld[ci] = g_savestate_loads;
+        if (lastf2[ci] && (fd > 300 || ldnew)) {
             memset(s_rl_have, 0, sizeof s_rl_have);
             memset(s_rl_prevgp, 0, sizeof s_rl_prevgp);
             s_rl_pairprev_ok = 0;
-            if (ci == 1) zc_reset();                /* 16.09: загрузка слепка — набор «друг на друге» собрать заново */
+            if (ci == 1) { zc_reset(); s_zc_load_pass = s_rl_passno; s_zc_load_door = 0; }                /* 16.09: загрузка слепка — набор «друг на друге» собрать заново */
             if (ci == 1 && dc_load_settle_on()) {   /* ⭐ 03.12: и комната «свежая», как после двери (dc_room_load_settling) */
                 extern int dc_room_current(void);
                 s_rs_room = dc_room_current(); s_rs_pass0 = s_rl_passno; s_rs_zf_pass = 0; s_rs_zc_pass = 0;
@@ -20915,6 +22781,9 @@ static void rl_emit_walk_body(void) {
             s_rl_fresh_left[0] = s_rl_fresh_left[1] = s_rl_fresh_left[2] = 6;
         }
         if (ci == 1) s_ld_mark = 0;                 /* ⭐ 03.12: обход растра загрузку увидел (dc_room_load_settling) */
+#ifndef DCME_RELEASE
+        { extern int g_dc_walk_tag; if (g_dc_walk_tag == 2 && rs_fresh()) g_dc_walk_tag = 1; }      /* 25.12.2026: the first walk of a loaded room is not a settled one */
+#endif
         lastf2[ci] = nf; } }
 
     float D[9], T[3];
@@ -21076,7 +22945,9 @@ static void rl_emit_walk_body(void) {
      * выключена. DC_SCENE_ROOM_BUILD=0 — как было. */
     { static int sb = -1; if (sb < 0) { const char *e = getenv("DC_SCENE_ROOM_BUILD"); sb = (e && *e == '0') ? 0 : 1; }
       extern int dc_scene_our_room(void);
-      if (sb && dc_scene_our_room()) dc_room_script_build(); }
+      if (sb && dc_scene_our_room()) dc_room_script_build();
+      else if (room_script_first()) dc_room_script_build(); }      /* 25.12.2026 */
+    blt_begin(ram, S);                      /* 26.12.2026: what of the scenery runs past now (pt_belt.inl) */
     rv_build(ram, S);                       /* 20.09: закрашенные версии комнаты (порядок консоли: слот, запись) */
     uvn_build(ram);                         /* 20.09 вечер: двойники с вложенным uv (таблица на блок комнаты) */
       const double t2 = g_rlprof_on ? rlp_ms() : 0.0;
@@ -21256,7 +23127,9 @@ static void rl_emit_walk_body(void) {
             }
         }
     }
+    if (s_rl_target == 1) g4_scene_view(S, pair_known && (!pair_switched || ref_jump > 300.f));      /* 26.12.2026: the keys of a scene by the camera of the frame */
     if (s_rl_target == 1) g4_view_pass(ram, S, pair_known, pair_switched);   /* ⭐ 03.12: orig_cut по виду кадра (DC_ROOM_BAKE_OCUT_VIEW) */
+    if (s_rl_target == 1) slw_pass(ram, pass_ok ? passR : NULL, passT);       /* 29.12.2026: the way of the game's camera to the next shot (DC_ORIG_SLIDE_NEAR) */
     if (s_rl_target == 1 && rl_trace_f_on()) {                        /* 28.11.2026 (дев): DC_MTX_TRACE_F */
         extern uint64_t gpu_flip_seq(void); extern uint64_t s_frame_count;
         fprintf(stderr, "mtxpass: f=%llu fc=%llu pass %ld | ref k=%d T=%.0f,%.0f,%.0f known %d switched %d gamecut %d | pair k=%d %s "
@@ -21320,10 +23193,13 @@ static void rl_emit_walk_body(void) {
                 for (int q = 0; q < 3; q++)
                     room_tN[q] = passTc[q] - (passRc[q * 3] * s_rl_liftm[pass_bk][0] + passRc[q * 3 + 1] * s_rl_liftm[pass_bk][1] +
                                               passRc[q * 3 + 2] * s_rl_liftm[pass_bk][2]);
-                if (rl_motion(passR, passT, passRc, room_tN, roomQ, roomC)) {
-                    for (int q = 0; q < 3; q++) { roomCr[q] = roomC[q]; room_tNr[q] = room_tN[q]; }
+                /* 26.12.2026 (pt_belt.inl; his slot 51, ST611: "it blinks madly, slides"): the biggest piece runs past itself - the room, and all that stands in it, goes by the room's zero, not with that piece */
+                float bzR[9], bzT[3], bzRn[9], bzTn[3]; const int bz = blt_pair(ram, S, pass_bk, passR, passT, passRc, room_tN, bzR, bzT, bzRn, bzTn);
+                const float *const pR = bz ? bzR : passR, *const pT = bz ? bzT : passT, *const pRn = bz ? bzRn : passRc;
+                if (rl_motion(pR, pT, pRn, bz ? bzTn : room_tN, roomQ, roomC)) {
+                    for (int q = 0; q < 3; q++) { roomCr[q] = roomC[q]; room_tNr[q] = room_tN[q]; if (bz) room_tN[q] = bzTn[q]; }
                     const uint32_t bkgp = rrm_u32(ram, S + 0x7CDCu + 136u * (uint32_t)pass_bk + 60u) & 0x1FFFFFFFu;
-                    const int tread = rl_tread(pass_bk, bkgp, roomQ, roomC, &room_wrap);
+                    const int tread = bz ? 0 : rl_tread(pass_bk, bkgp, roomQ, roomC, &room_wrap);
                     if (room_wrap)                           /* перескок дорожки: цель пары тела - ход прошлого такта */
                         for (int q = 0; q < 3; q++)
                             room_tN[q] = roomQ[q * 3] * passT[0] + roomQ[q * 3 + 1] * passT[1] + roomQ[q * 3 + 2] * passT[2] + roomC[q];
@@ -21331,8 +23207,13 @@ static void rl_emit_walk_body(void) {
                     const int steady = rl_motion_steady(pass_bk, bkgp, roomQ, roomC, &st_ang, &st_pt);
                     const int mcut = rl_motion_cut(roomQ, roomC);
                     if (tread || !mcut || steady) {
-                        room_tag = rl_ptag_of(36, 0x524F4F4Du, 0u, passR, passT, passRc, room_tN);
+                        room_tag = rl_ptag_of(36, 0x524F4F4Du, 0u, pR, pT, pRn, room_tN);
                         ok = room_tag != 0;
+                        if (ok && !room_wrap) {          /* 30.12.2026: the biggest piece stands at its place (or the zero of the room is told): this is how the room goes in this tick (gte.cpp dc_pair_room_set) */
+                            extern void dc_pair_room_set(int pass, uint32_t tag); const uint32_t eb = S + 0x7CDCu + 136u * (uint32_t)pass_bk; int still = 1;
+                            if (!bz) for (int q = 0; q < 3; q++) if (s_rl_prevPL[pass_bk][q] != rrm_s16(ram, eb + 32u + 2u * (uint32_t)q) || s_rl_prevRO[pass_bk][q] != rrm_s16(ram, eb + 40u + 2u * (uint32_t)q)) still = 0;
+                            if (still) dc_pair_room_set(g_dc_dma_pass, room_tag);
+                        }
                         if (ok && mcut && steady && !tread) {
                             static long ns = 0;
                             if (++ns <= 8 || ns % 300 == 0)
@@ -21473,8 +23354,21 @@ static void rl_emit_walk_body(void) {
               for (int q = 0; q < 3; q++) pw_cur->T[q] = T[q];
           }
       } }
+    if (s_rl_target == 1) shk_roll(ram, S);               /* 24.12.2026: what the script shakes at its place */
+    /* 25.12.2026: the lamps ride with what they hang on (gpu_vk_lampride.inl) - the sections as the game has them now, before any of them is drawn */
+    extern int dc_nots_active(void); extern int g_savestate_loads;
+    const int lr_walk = s_rl_target == 1 && !g_dc_calc_on;
     door_pass_update(ram, S);                             /* 28.11 (DC_DOOR_OURS): места двери ST506/ST609 кадра A и следующего такта */
-    md_prewalk(ram, S);                                   /* 08.11 (M4): статика комнаты - одна модель */
+    md_prewalk(ram, S);
+    if (s_rsw_frame) s_rl_law = s_rl_law_w = 0;           /* 26.12.2026: a room drawn by the model of another one - its numbers are of that one's map */
+                                                          /* 08.11 (M4): статика комнаты - одна модель */
+    /* 29.12.2026, night (his slot 59). "Our camera is in the picture, a cut of the game's is not seen" was asked of dc_nots_active - in Modern that is on in the scenes too, so no cut of a scene was ever known there: a boat, a tram, a wall put elsewhere at the
+     * change of a shot had its lamps out, and they came up anew over 20 ticks. Now a cut is left out only where the picture of this tick and the one of the next are both by our camera. DC_LAMP_CUT_SCENE=0 - as before */
+    int lr_ours = dc_nots_active();
+    {   static int lc = -1; if (lc < 0) { const char *ec = getenv("DC_LAMP_CUT_SCENE"); lc = (ec && *ec == '0') ? 0 : 1; }
+        extern int dc_scripted_now(void); extern int dc_scene_flag_on(void); extern int dc_cut_camera(void);
+        if (lc && lr_ours) lr_ours = !rl_delta_unit(D, T) && !(dc_scripted_now() || dc_scene_flag_on() || dc_cut_camera()); }
+    if (lr_walk) dc_lampride_tick(ram, S, s_bk_st, s_rl_passno, g_savestate_loads, lr_ours);      /* after md_prewalk: whose map it is (dc_room_subst_now) */
     bk_layer_lift(ram, S);                                /* 13.11: hide слоя студии - пока кусок слоя выше на месте */
     for (int k = 0; k < 36; k++) {
         s_rl_live_k = -1; s_oc_k = -1;
@@ -21680,6 +23574,8 @@ static void rl_emit_walk_body(void) {
                     fprintf(stderr, "strobe: slot %d grp %06X (%d polys) follows the game's strobe%c", k, gps & 0xFFFFFFu,
                             (gps >= 0x100000u && gps + 12u < 0x200000u) ? rrm_u16(ram, gps + 8) + rrm_u16(ram, gps + 10) : -1, 10); }
             } } }
+        if (!gate_on && deb_eff > 0 && s_rl_target == 1 && s_on_flip[k]) {      /* 29.12.2026: a piece whose lamps the story has just put out is not held (gpu_vk_lampride.inl) */
+            const uint32_t gpo = rrm_u32(ram, e + 60) & 0x1FFFFFu; if (dc_lamp_piece_out(s_bk_st, gpo)) deb_eff = 0; }
         /* ⭐ 28.09 (6) — МЕДЛЕННОЕ МИГАНИЕ ПЛАШЕК МЯГЧЕ (игрок, слот 13, комната 39 = ST30B: «плашки ламп слишком сильно мигают,
          * можешь смягчить? меньше гораздо амплитуду яркости»). Замер (blink_probe.py + blink_an.py, dump_prims подряд): мигают
          * три индикатора таблицы (страница 0x37, палитра 816,507 — плашка на лампе над капсулой и на кодовой панели), фазы по
@@ -21882,7 +23778,8 @@ static void rl_emit_walk_body(void) {
         float cT[3] = { (float)(int32_t)rrm_u32(ram, 0xBFA08u),
                         (float)(int32_t)rrm_u32(ram, 0xBFA0Cu),
                         (float)(int32_t)rrm_u32(ram, 0xBFA10u) };
-        if (wc_foreign) { cT[0] = wc_T[0]; cT[1] = wc_T[1]; cT[2] = wc_T[2]; }   /* 06.12 (DC_WALK_CAM_SITE): в ячейке не камера */
+        if (s_rz.on) { cT[0] = (float)s_rz.TR[0]; cT[1] = (float)s_rz.TR[1]; cT[2] = (float)s_rz.TR[2]; }      /* 26.12.2026: the zero of the shifted room */
+        else if (wc_foreign) { cT[0] = wc_T[0]; cT[1] = wc_T[1]; cT[2] = wc_T[2]; }   /* 06.12 (DC_WALK_CAM_SITE): в ячейке не камера */
         /* ONE BUILD BACK, LIKE THE DELTA.
          * A room piece's translation IS the camera's, so while she walks it
          * changes every build - and the picture we land in was projected by
@@ -21949,7 +23846,7 @@ static void rl_emit_walk_body(void) {
                 for (int q = 0; q < 9; q++) s_rl_prevR[k][q] = R[q];
                 for (int q = 0; q < 3; q++) s_rl_prevTR[k][q] = TRcur[q];
                 s_rl_have[k] = 1; s_rl_prevgp[k] = gp; s_rl_prevseen[k] = s_rl_passno;
-                for (int q = 0; q < 3; q++) s_rl_prevPL[k][q] = rrm_s16(ram, e + 32u + 2u * (uint32_t)q);
+                for (int q = 0; q < 3; q++) { s_rl_prevPL[k][q] = rrm_s16(ram, e + 32u + 2u * (uint32_t)q); s_rl_prevRO[k][q] = rrm_s16(ram, e + 40u + 2u * (uint32_t)q); }
             }
             continue;
         }
@@ -21967,12 +23864,14 @@ static void rl_emit_walk_body(void) {
         float trP[3] = { (float)rrm_s16(ram, e + 32u), (float)rrm_s16(ram, e + 34u), (float)rrm_s16(ram, e + 36u) };
         const float plNow[3] = { trP[0], trP[1], trP[2] };
         const int pp_hist = rl_pair_place_hist_env();
+        for (int q = 0; q < 3; q++) s_rl_vRO[q] = rrm_s16(ram, e + 40u + 2u * (uint32_t)q);      /* 29.12.2026: the turn of the record the matrix is of (DC_LAMP_TURNED_CAM) */
         /* room body or a placed thing? needed before the substitution below */
         float dtr0 = fabsf(TRcur[0]-cT[0]) + fabsf(TRcur[1]-cT[1]) + fabsf(TRcur[2]-cT[2]);
         int body_piece = (dtr0 <= 1.0f);
         /* 15.09: кусок со СВОИМ размещением (лазер, панель) — перемещение не как у эталона */
         int own_place = ref_known && (fabsf(TRcur[0]-ref_T[0]) + fabsf(TRcur[1]-ref_T[1]) + fabsf(TRcur[2]-ref_T[2]) > 1.0f);
         int hide_piece = 0;      /* first build of a new piece: see below */
+        const int bl_k = blt_is(k);                       /* 26.12.2026: a piece of the scenery that runs past */
         { float (*prevR)[9] = s_rl_prevR; float (*prevTR)[3] = s_rl_prevTR; uint8_t *have = s_rl_have;
           static int mprev_env = -1;
           if (mprev_env < 0) { const char *e2 = getenv("DC_ROOM_MTX_PREV"); mprev_env = (e2 && *e2 == '0') ? 0 : 1; }
@@ -22011,6 +23910,12 @@ static void rl_emit_walk_body(void) {
               float hm = 0.f;                          /* R здесь — текущая запись таблицы */
               for (int q = 0; q < 9; q++) { float dq = fabsf(R[q] - prevR[slot][q]); if (dq > hm) hm = dq; }
               hist_crosscut = (hm > 0.25f);            /* история из другого ракурса, пара уже новая */
+              /* 29.12.2026. His words: "the fans of the boat are not in their place, they lie somewhere aside, and a garbage frame with them slips through". The history of a slot is of the shot before when it is OLDER than the cut: two passes and more.
+               * Written on the pass before, it is of the same build as the pair of the room. The blades turn by 45 degrees a tick: the test by the turn alone took that for another shot on every tick, and they were drawn one tick ahead of the boat and
+               * the camera. Every piece that turns faster than 14 degrees a tick, in every room. DC_ROOM_SPIN_HIST=0 - as before */
+              { static int sh = -1; if (sh < 0) { const char *e = getenv("DC_ROOM_SPIN_HIST"); sh = (e && *e == '0') ? 0 : 1;
+                    fprintf(stderr, "room: a piece that turns fast keeps its history of the pass before, a cut or none: %s (DC_ROOM_SPIN_HIST=0 - taken for another shot's, as before)%c", sh ? "on" : "off", 10); }
+                if (sh && s_rl_passno - s_rl_prevseen[slot] == 1) hist_crosscut = 0; }
               if (hist_crosscut) { static int nx = 0;
                   if (nx++ < 40) fprintf(stderr, "mtx: slot %d grp %06X history from the previous shot dropped (d=%.2f)%c", slot, gp & 0xFFFFFFu, hm, 10); }
           }
@@ -22153,6 +24058,7 @@ static void rl_emit_walk_body(void) {
               float Rc[9]; for (int q = 0; q < 9; q++) Rc[q] = R[q];
               for (int q = 0; q < 9; q++) R[q] = prevR[slot][q];
               for (int q = 0; q < 3; q++) TR[q] = prevTR[slot][q];
+              if (pp_hist) for (int q = 0; q < 3; q++) s_rl_vRO[q] = s_rl_prevRO[slot][q];
               if (pp_hist) for (int q = 0; q < 3; q++) trP[q] = (float)s_rl_prevPL[slot][q];   /* 28.11: место той же записи */
               for (int q = 0; q < 9; q++) prevR[slot][q] = Rc[q];
               for (int q = 0; q < 3; q++) prevTR[slot][q] = TRcur[q];
@@ -22204,7 +24110,7 @@ static void rl_emit_walk_body(void) {
               for (int q = 0; q < 9; q++) R[q] = passR[q];
               for (int q = 0; q < 3; q++) TR[q] = passT[q];
               if (pp_hist && pass_bk >= 0 && pass_bk < 90)                /* 28.11: пара прохода - место истории её куска */
-                  for (int q = 0; q < 3; q++) trP[q] = (float)s_rl_prevPL[pass_bk][q];
+                  for (int q = 0; q < 3; q++) { trP[q] = (float)s_rl_prevPL[pass_bk][q]; s_rl_vRO[q] = s_rl_prevRO[pass_bk][q]; }
               for (int q = 0; q < 9; q++) prevR[slot][q] = Rc[q];
               for (int q = 0; q < 3; q++) prevTR[slot][q] = TRcur[q];
               have[slot] = 1;
@@ -22280,6 +24186,7 @@ static void rl_emit_walk_body(void) {
                   tri2 >= 0x100000u && tri2 < 0x200000u) {
                   s_rl_piece_npoly = ntri2 + nquad2;
                   s_rl_emit_src = "fillm";
+                  { const RmCall rc = { ram, tri2, quad2, ntri2, nquad2, s_fillprev_R[1], fmT0, fmD, fmDT, h, ofx, ofy, wsx, 1, 0, -1, NULL, 0u, NULL, 0u }; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the piece */
                   for (int i = 0; i < ntri2; i++)
                       rl_emit_poly(ram, tri2 + (uint32_t)i * 40u, 3,
                                    s_fillprev_R[1], fmT0,
@@ -22290,12 +24197,14 @@ static void rl_emit_walk_body(void) {
                                    s_fillprev_R[1], fmT0,
                                    fmD, fmDT,
                                    h, ofx, ofy, wsx, 1, 0);
+                  } }
                   /* it is this frame's room body: it may carry the reference
                    * vote, so the completion stays in the same basis */
                   { long w = (long)ntri2 + (long)nquad2 * 2;
                     rl_lcv_add_raw(-1, 0u, w, s_fillprev_R[1], fmT0, fm_now ? fmT0 : s_fillprev_Cw[1]);   /* 28.11 ночь: голос за камеру ламп - тем переносом, которым рисует (второй круг) */
                     if (w > s_rl_best_w) { s_rl_best_w = w;
                         for (int q = 0; q < 9; q++) s_rl_best_R[q] = s_fillprev_R[1][q];
+                        for (int q = 0; q < 3; q++) s_rl_best_RO[q] = s_rl_pairprev_RO[q];
                         for (int q = 0; q < 3; q++) { s_rl_best_T[q] = s_fillprev_T[1][q]; s_rl_best_P[q] = s_fillprev_P[1][q];
                                                       s_rl_best_Cw[q] = s_fillprev_Cw[1][q]; }   /* 28.11: камера мира той достройки */
                         s_rl_best_cwk = -1; s_rl_best_cwgp = 0u; } }
@@ -22317,6 +24226,7 @@ static void rl_emit_walk_body(void) {
                   float Rc[9]; for (int q = 0; q < 9; q++) Rc[q] = R[q];
                   for (int q = 0; q < 9; q++) R[q] = s_rl_pairprev_R[q];
                   for (int q = 0; q < 3; q++) TR[q] = s_rl_pairprev_T[q];
+                  if (pp_hist) for (int q = 0; q < 3; q++) s_rl_vRO[q] = s_rl_pairprev_RO[q];
                   if (pp_hist) for (int q = 0; q < 3; q++) trP[q] = s_rl_pairprev_P[q];   /* 28.11: пара прошлой сборки - её место */
                   if (s_rl_target == 1) {
                       for (int q = 0; q < 9; q++) prevR[slot][q] = Rc[q];
@@ -22385,7 +24295,8 @@ static void rl_emit_walk_body(void) {
            * сейчас (уже в prevR/prevTR); история прошлого прохода, тот же жилец (hist), пары нет (room_tag) */
           /* 21.11 вечер: вне комнат дорожки - только кусок, чьё место или поворот в комнате за такт сменились (дверь едет) */
           const int pw_mv = (s_rl_target == 1 && slot < PW_SLOTS) ? pw_slot_moved(ram, e, slot, gp, s_rl_passno) : 0;
-          if (pw_cur && slot < PW_SLOTS && !room_tag && !strcmp(msrc, "hist") && s_rl_passno - s_rl_prevseen[slot] == 1 &&
+          if (s_rl_target == 1) blt_zero(ram, S, k, !strcmp(msrc, "hist") && s_rl_passno - s_rl_prevseen[slot] == 1, R, TR, trP, prevR[slot], prevTR[slot], plNow);      /* 26.12.2026 */
+          if (pw_cur && !bl_k && slot < PW_SLOTS && !room_tag && !strcmp(msrc, "hist") && s_rl_passno - s_rl_prevseen[slot] == 1 &&
               (pw_cur->tread || pw_mv)) {
               pw_cur->ok[slot] = 1; pw_cur->gp[slot] = gp; pw_cur->n++;
               for (int q = 0; q < 9; q++) { pw_cur->Ra[slot][q] = R[q]; pw_cur->Rn[slot][q] = prevR[slot][q]; }
@@ -22394,8 +24305,9 @@ static void rl_emit_walk_body(void) {
           }
           if (s_rl_target == 1) { s_rl_prevgp[slot] = gp;
                                   s_rl_prevseen[slot] = s_rl_passno;
+                                  for (int q = 0; q < 3; q++) s_rl_prevRO[slot][q] = rrm_s16(ram, e + 40u + 2u * (uint32_t)q);
                                   for (int q = 0; q < 3; q++) s_rl_prevPL[slot][q] = (int16_t)plNow[q]; }   /* 28.11: место записи истории */
-          if (room_tag) {                                   /* 26.10.2026: чьей парой кусок едет между тактами (rl_ptag_of) */
+          if (room_tag && !bl_k) {                          /* 26.10.2026: чьей парой кусок едет между тактами (rl_ptag_of) */
               if (!strcmp(msrc, "hist") ||                  /* кадр A - история, следующий такт - запись сейчас */
                   !strcmp(msrc, "curp"))                    /* 01.12 (5): кадр A - место парой прохода, следующий такт - запись сейчас */
                   s_rl_ptag = (rl_moves_with(roomQ, roomC, R, TR, prevR[slot], prevTR[slot]) ||
@@ -22459,7 +24371,14 @@ static void rl_emit_walk_body(void) {
                 lw[slot][0] = w0; lw[slot][1] = w1; lw[slot][2] = w2; lgp[slot] = gp; lpass[slot] = s_rl_passno;
             } } }
         float dtr = fabsf(TRcur[0]-cT[0]) + fabsf(TRcur[1]-cT[1]) + fabsf(TRcur[2]-cT[2]);
-        int is_object = (dtr > 1.0f);
+        if (s_rl_target == 1 && k < PW_SLOTS && s_shk[k].gp == (gp & 0x1FFFFFu) && !(s_shk[k].p[0] | s_shk[k].p[1] | s_shk[k].p[2])) {
+            /* 26.12.2026 (the engine of ST10F, his slot 1): while she walks the matrix of the piece and the one of the room's body are a tick apart now and then - the piece "stood apart" for that tick, lost the light of the map and took the lamps live:
+             * the whole mesh blinked. The game's rounding of a record is the same in every tick: apart is what has never stood with the body since it is watched. DC_ROOM_OBJ_PLACE=0 - by this tick alone, as before */
+            ShkRec *q = &s_shk[k];
+            if (!q->zs || dtr < q->zd || !rlobj_place_on()) { q->zs = 1; q->zd = dtr; }
+            q->o0 = q->zd > 1.0f;
+        }
+        int is_object = (dtr > 1.0f) || shk_hot(k, gp) || blt_ever(k);      /* 24.12.2026: what is shaken - in the ticks at its place too; 26.12: and what never stops */
         uint32_t tri_ptr  = rrm_u32(ram, gp + 0) & 0x1FFFFFFFu;
         uint32_t quad_ptr = rrm_u32(ram, gp + 4) & 0x1FFFFFFFu;
         int n_tri  = rrm_u16(ram, gp + 8);
@@ -22501,7 +24420,7 @@ static void rl_emit_walk_body(void) {
             if (weight > s_rl_best_w) {
                 s_rl_best_w = weight;
                 for (int i = 0; i < 9; i++) s_rl_best_R[i] = R[i];
-                for (int i = 0; i < 3; i++) s_rl_best_T[i] = TR[i];
+                for (int i = 0; i < 3; i++) { s_rl_best_T[i] = TR[i]; s_rl_best_RO[i] = s_rl_vRO[i]; }
                 for (int i = 0; i < 3; i++) s_rl_best_P[i] = rl_pair_place_env() ? trP[i] : 0.f;   /* 02.10; 28.11 - место записи переноса */
                 rl_best_cw_set(ram, e, k, gp, R, TR, trP, s_rl_target == 1);   /* 28.11: камера мира этого куска (DC_LAMP_WORLD_CAM) */
                 const float ppd = fabsf(trP[0] - plNow[0]) + fabsf(trP[1] - plNow[1]) + fabsf(trP[2] - plNow[2]);
@@ -22516,11 +24435,12 @@ static void rl_emit_walk_body(void) {
         }
         if (s_rsw_frame && world_space && rsw_dst_static(gp)) { pieces++; continue; }   /* 25.11 днём: статику рисует модель источника */
         if (!world_space) {
+            if (lr_walk && k < 36) dc_lampride_drawn(k, gp, trP);      /* 25.12.2026: the game draws it (the boat of ST610, a child of its water) - it is in the picture, its lamps burn */
             /* leave it to the game, and remember its extent so the takeover
              * lets it through - by RANGE, because the submitter is not always
              * handed the address the group header names */
             if (s_rl_leave_n < RL_MAXLEAVE - 1) {
-                s_rl_leave_lo[s_rl_leave_n] = tri_ptr;
+                s_rl_leave_lo[s_rl_leave_n] = tri_ptr; s_rl_leave_k[s_rl_leave_n] = s_rl_leave_k[s_rl_leave_n + 1] = (short)(s_rl_target == 1 && k < 36 ? k : -1);
                 s_rl_leave_hi[s_rl_leave_n] = tri_ptr + (uint32_t)n_tri * 40u;
                 s_rl_leave_n++;
                 s_rl_leave_lo[s_rl_leave_n] = quad_ptr;
@@ -22529,6 +24449,7 @@ static void rl_emit_walk_body(void) {
             }
             continue;
         }
+        if (bl_k) { if (lr_walk && k < 36) dc_lampride_drawn(k, gp, trP); pieces++; continue; }      /* 26.12.2026: drawn as the row it is a part of (blt_draw, below) */
         if (is_object) {
             if (ram[e + 46u] == 2 && ig_live_skip(ram, k, e)) { pieces++; continue; }   /* 19.10: предмет ещё не в позе своего призрака (ig_*) */
             /* PLACED THINGS GO LAST. A keypad, a readout or a sign is mounted
@@ -22543,7 +24464,7 @@ static void rl_emit_walk_body(void) {
                 for (int q = 0; q < 3; q++) { ob->TR[q] = TR[q]; ob->Dt[q] = T[q]; }
                 ob->tri = tri_ptr; ob->quad = quad_ptr;
                 ob->n_tri = n_tri; ob->n_quad = n_quad;
-                ob->plate = 0; ob->dim = piece_dim;
+                ob->plate = 0; ob->dim = piece_dim; for (int q = 0; q < 3; q++) ob->pl[q] = trP[q];      /* 25.12.2026: the place its matrix was taken with */
                 /* 01.12 ночь (DC_GAME_GLOW_CAMPAIR): камера мира - до места-двойника (камера от места не зависит); станция ST611 - здесь */
                 ga_cw_set(ram, e, R, TR, trP); ob->cwv = s_ga_cwv; for (int q = 0; q < 3; q++) ob->cw[q] = s_ga_cwT[q]; s_ga_cwv = 0;
                 rsw_tw_walk(ram, e, gp, R, ob->TR);                 /* 25.11 днём: место-двойник (DC_ROOM_SUBST_TWIN_PLACE) */
@@ -22562,9 +24483,10 @@ static void rl_emit_walk_body(void) {
          * the panel can show it, and ping-blink works everywhere; but a
          * sheet leaves the normal body path ONLY when the player has given
          * it a non-zero offset - by default rendering is exactly stock. */
-        if (rl_piece_is_plate(ram, tri_ptr, n_tri, quad_ptr, n_quad)) {
+        const int plate_ = rl_plate_of(ram, tri_ptr, n_tri, quad_ptr, n_quad);
+        if (plate_) {
             plov_load();
-            uint32_t ph = rl_piece_hash(ram, tri_ptr, n_tri, quad_ptr, n_quad);
+            uint32_t ph = rl_name_of(ram, tri_ptr, n_tri, quad_ptr, n_quad);
             int pull = plov_get(ph);
             if (s_plview_n < 32) {
                 s_plview[s_plview_n].hash  = ph;
@@ -22580,7 +24502,7 @@ static void rl_emit_walk_body(void) {
                 for (int q = 0; q < 3; q++) { ob->TR[q] = TR[q]; ob->Dt[q] = T[q]; }
                 ob->tri = tri_ptr; ob->quad = quad_ptr;
                 ob->n_tri = n_tri; ob->n_quad = n_quad;
-                ob->plate = 1; ob->dim = piece_dim;
+                ob->plate = 1; ob->dim = piece_dim; for (int q = 0; q < 3; q++) ob->pl[q] = trP[q];
                 ga_cw_set(ram, e, R, TR, trP); ob->cwv = s_ga_cwv; for (int q = 0; q < 3; q++) ob->cw[q] = s_ga_cwT[q]; s_ga_cwv = 0;   /* 01.12 ночь */
                 ob->ot_mode = s_rl_ot_mode; ob->ot_slot = s_rl_ot_slot; ob->ot_order = s_rl_ot_order; ob->live_k = s_rl_live_k; ob->oc_k = s_oc_k;
                 ob->ptag = s_rl_ptag; ob->prow = s_rl_prow;
@@ -22600,10 +24522,26 @@ static void rl_emit_walk_body(void) {
                       own ? s_rl_prevR[k] : NULL, own ? s_rl_prevTR[k] : NULL, own ? roomQ : NULL, own ? roomC : NULL);
         }
         ga_cw_set(ram, e, R, TR, trP);                         /* 01.12 ночь (DC_GAME_GLOW_CAMPAIR): камера мира куска - списку граней */
+        s_rl_rest = 0;
+        if (s_rl_law && k < 36) { const uint32_t rp = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu; s_rl_rest = ram[e + 46u] == 0 && (!rp || rp == ((S + 180u) & 0x1FFFFFFFu)); }
+        if (plate_ || is_ind) s_rl_law = 0;                    /* 26.12.2026: a lamp plate, an indicator - as the game painted it */
+        const void *wlh = s_rl_target == 1 && !plate_ && !is_ind && rlobj_env() && (s_rl_law || rlbody_full() || (pw_room_on() && dc_lampride_on())) ? dc_lmst_pick(s_bk_st) : NULL;      /* 24.12.2026; 25.12: the rooms that run past the camera too */
+        /* 25.12.2026 (gpu_vk_lampride.inl): a piece that rides, in the tick it passes the room's zero (elsewhere it is an object of its own) */
+        const uint32_t *wlr = NULL;
+        if (lr_walk && k < 36) {
+            float wM[9]; bp_rot(rrm_s16(ram, e + 40u), rrm_s16(ram, e + 42u), rrm_s16(ram, e + 44u), wM);
+            dc_lampride_drawn(k, gp, trP);
+            if (!plate_ && !is_ind && rlobj_env() && dc_lampride_active() && !dc_lampride_piece(dc_lmst_pick(s_bk_st), k, gp, trP, wM, &wlr)) wlr = NULL;
+        }
+        { const RmCall rc = { ram, tri_ptr, quad_ptr, n_tri, n_quad, R, TR, D, T, h, ofx, ofy, wsx, world_space, 0, -1, wlr ? wlr : wlh ? rm_ids_body(ram, wlh, tri_ptr, n_tri, quad_ptr, n_quad) : NULL, s_rl_lmid, NULL, 0u }; s_rl_emit_src = "walk"; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the piece */
         for (int i = 0; i < n_tri; i++)
-            { s_rl_emit_src = "walk"; rl_emit_poly(ram, tri_ptr + (uint32_t)i * 40u, 3, R, TR, D, T, h, ofx, ofy, wsx, world_space, 0); }
+            { s_rl_emit_src = "walk"; if (wlr) s_rl_lmid = wlr[i]; else if (wlh) s_rl_lmid = rlbody_lmid(ram, wlh, tri_ptr + (uint32_t)i * 40u, 3);
+              rl_emit_poly(ram, tri_ptr + (uint32_t)i * 40u, 3, R, TR, D, T, h, ofx, ofy, wsx, world_space, 0); }
         for (int i = 0; i < n_quad; i++)
-            { s_rl_emit_src = "walk"; rl_emit_poly(ram, quad_ptr + (uint32_t)i * 52u, 4, R, TR, D, T, h, ofx, ofy, wsx, world_space, 0); }
+            { s_rl_emit_src = "walk"; if (wlr) s_rl_lmid = wlr[n_tri + i]; else if (wlh) s_rl_lmid = rlbody_lmid(ram, wlh, quad_ptr + (uint32_t)i * 52u, 4);
+              rl_emit_poly(ram, quad_ptr + (uint32_t)i * 52u, 4, R, TR, D, T, h, ofx, ofy, wsx, world_space, 0); }
+        } }
+        s_rl_lmid = 0u; s_rlobj_stl = 0; s_rl_law = s_rl_law_w;
         s_ga_cwv = 0;
         s_rl_dim = 1.f;
         s_mvo_set = 0;
@@ -22760,6 +24698,7 @@ static void rl_emit_walk_body(void) {
             if (dup) continue;                       /* 16.09 вечер: мигающий кусок в выключенном кадре (строб игры) */
             if (sf_is_dead_fwd(gp)) continue;          /* 20.09 вечер: группа невзятой ветки сюжетной развилки (sf_*) */
             if (sfc_held(ram, S, gp)) continue;        /* 27.11 (слот 61): сцена ещё создаст эту группу (DC_SCENE_FUTURE_CREATE) */
+            if (blt_group(gp)) continue;               /* 26.12.2026: it runs past (pt_belt.inl) */
             if (ivl_held(ram, S, gp)) continue;        /* 07.12 (слот 74): её слот держит прежнюю версию, её сменит игра (DC_INIT_VERSION_LIVE) */
             if (ss_group_blocked(ram, S, gp)) {      /* 20.09 день: сюжет убрал или спрятал эту группу (ss_*) */
                 static uint32_t shown_b[16]; static int shown_bn = 0; int hadb = 0;
@@ -22823,9 +24762,9 @@ static void rl_emit_walk_body(void) {
             /* completion plate sheets: same opt-in as the walk - list for
              * the F8 panel, blink on ping, leave the body path only with a
              * non-zero user offset */
-            if (rl_piece_is_plate(ram, tri_ptr, n_tri, quad_ptr, n_quad)) {
+            if (rl_plate_of(ram, tri_ptr, n_tri, quad_ptr, n_quad)) {
                 plov_load();
-                uint32_t ph = rl_piece_hash(ram, tri_ptr, n_tri, quad_ptr, n_quad);
+                uint32_t ph = rl_name_of(ram, tri_ptr, n_tri, quad_ptr, n_quad);
                 int pull = plov_get(ph);
                 { int have = 0;
                   for (int q = 0; q < s_plview_n; q++)
@@ -22848,7 +24787,7 @@ static void rl_emit_walk_body(void) {
                     for (int q = 0; q < 3; q++) { ob->TR[q] = fT0[q]; ob->Dt[q] = fDT[q]; }
                     ob->tri = tri_ptr; ob->quad = quad_ptr;
                     ob->n_tri = n_tri; ob->n_quad = n_quad;
-                    ob->plate = 1; ob->dim = 1.f;
+                    ob->plate = 1; ob->dim = 1.f; ob->pl[0] = ob->pl[1] = ob->pl[2] = 0.f;
                     ob->ot_mode = s_rl_ot_mode; ob->ot_slot = s_rl_ot_slot; ob->ot_order = s_rl_ot_order; ob->live_k = s_rl_live_k;
                     ob->oc_k = oc_k_of_group(ram, S, gp, NULL);           /* 06.11 (2) */
                     ob->ptag = 0u; ob->prow = -1;
@@ -22895,12 +24834,21 @@ static void rl_emit_walk_body(void) {
             s_oc_k = oc_k_of_group(ram, S, gp, NULL);                  /* 06.11 (2): кусок консоли, если игра рисует эту группу */
             /* 12.10: сюжетная накладка - глубина как у объекта (без отодвигания тела DC_ROOM_ZBIAS): её двойник у пульта ST405 -
              * живая запись, объект, тело уходило за него на 8 ед. */
-            for (int i = 0; i < n_tri; i++)
+            s_rl_rest = 0;
+            if (fill_ovl || s_rl_emit_src[4] == 'i') s_rl_law = 0;  /* 26.12.2026: an indicator, a cover of the story */
+            const void *flh = s_rl_law || (lr_walk && rlobj_env() && pw_room_on() && dc_lampride_on()) ? dc_lmst_pick(s_bk_st) : NULL;      /* 25.12.2026: his light on them in the rooms that run past the camera */
+            if (lr_walk) { const float z3[3] = { 0.f, 0.f, 0.f }; dc_lampride_drawn(-1, gp, z3); }
+            { const RmCall rc = { ram, tri_ptr, quad_ptr, n_tri, n_quad, fR, fT0, fD, fDT, h, ofx, ofy, wsx, 1, fill_ovl ? 1 : 0, -1, flh ? rm_ids_body(ram, flh, tri_ptr, n_tri, quad_ptr, n_quad) : NULL, s_rl_lmid, NULL, 0u }; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the piece */
+            for (int i = 0; i < n_tri; i++) {
+                if (flh) s_rl_lmid = rlbody_lmid(ram, flh, tri_ptr + (uint32_t)i * 40u, 3);
                 rl_emit_poly(ram, tri_ptr + (uint32_t)i * 40u, 3,
-                             fR, fT0, fD, fDT, h, ofx, ofy, wsx, 1, fill_ovl ? 1 : 0);
-            for (int i = 0; i < n_quad; i++)
+                             fR, fT0, fD, fDT, h, ofx, ofy, wsx, 1, fill_ovl ? 1 : 0); }
+            for (int i = 0; i < n_quad; i++) {
+                if (flh) s_rl_lmid = rlbody_lmid(ram, flh, quad_ptr + (uint32_t)i * 52u, 4);
                 rl_emit_poly(ram, quad_ptr + (uint32_t)i * 52u, 4,
-                             fR, fT0, fD, fDT, h, ofx, ofy, wsx, 1, fill_ovl ? 1 : 0);
+                             fR, fT0, fD, fDT, h, ofx, ofy, wsx, 1, fill_ovl ? 1 : 0); }
+            } }
+            s_rl_lmid = 0u; s_rlobj_stl = 0; s_rl_law = s_rl_law_w;
             s_oc_k = -1;
             if (seen_n < 64) seen_gp[seen_n++] = gp;
             scf_note(gp); drew++; pieces++;   /* 26.11 (слот 51): для правила cutnew */
@@ -22939,6 +24887,7 @@ static void rl_emit_walk_body(void) {
             if (ar == 0 || agp + 12u >= 0x200000u) continue;
             if (s_rsw_frame && rsw_dst_static(agp)) continue;
             if (md_owns_at(agp, apl)) continue;                   /* 08.11 (M4): место уже в модели */
+            if (blt_group(agp)) continue;                         /* 26.12.2026 */
             uint32_t atri = rrm_u32(ram, agp) & 0x1FFFFFFFu, aquad = rrm_u32(ram, agp + 4) & 0x1FFFFFFFu;
             int ant = rrm_u16(ram, agp + 8), anq = rrm_u16(ram, agp + 10);
             if (ant > 8000 || anq > 8000 || atri < 0x100000u || atri >= 0x200000u) continue;
@@ -22946,8 +24895,11 @@ static void rl_emit_walk_body(void) {
             float aT[3];
             for (int q = 0; q < 3; q++) aT[q] = fT[q] + fR[q * 3] * (apl[0] - fP[0]) + fR[q * 3 + 1] * (apl[1] - fP[1]) + fR[q * 3 + 2] * (apl[2] - fP[2]);
             s_rl_ot_mode = amode; s_rl_ot_slot = aot; s_rl_ot_order = 64 + 40 + ai; s_rl_emit_src = "story"; s_oc_k = oc_k_of_group(ram, S, agp, apl); s_rl_dim = 1.f; s_rl_piece_npoly = ant + anq;
+            s_rl_rest = 0; const uint32_t *aid = rl_law_ids(ram, atri, ant, aquad, anq, NULL, apl);      /* 26.12.2026 */
+            { const RmCall rc = { ram, atri, aquad, ant, anq, fR, aT, fD, fDT, h, ofx, ofy, wsx, 1, 0, -1, aid, s_rl_lmid, NULL, 0u }; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the piece */
             for (int q = 0; q < ant; q++) rl_emit_poly(ram, atri + (uint32_t)q * 40u, 3, fR, aT, fD, fDT, h, ofx, ofy, wsx, 1, 0);
             for (int q = 0; q < anq; q++) rl_emit_poly(ram, aquad + (uint32_t)q * 52u, 4, fR, aT, fD, fDT, h, ofx, ofy, wsx, 1, 0);
+            } }
             pieces++;
         }
         /* 24.09: куски, которые ракурсы фазы ставят на своё место (вентиляторы комнаты 22, bp_*), — пока игра их не держит */
@@ -23008,6 +24960,7 @@ static void rl_emit_walk_body(void) {
           static int lastb = -1;
           if (bdrew != lastb && s_rl_target == 1) { lastb = bdrew;
               fprintf(stderr, "room placed: %d pieces drawn by us this frame%c", bdrew, 10); } }
+        }      /* 29.12.2026: the dim phase of a plate below - in a scene too (it stood inside "not a scene") */
         /* ⭐ 28.09 (6b) — ТУСКЛАЯ ФАЗА ПЛАШКИ ВНЕ СОБРАННОЙ КОМНАТЫ (игрок, слот 13: «плашки ламп слишком сильно мигают»).
          * Замер (blink_probe.py + blink_amp.py, серии снимков стоя): после мягкого мигания (6) размах яркости плашек тот же —
          * 125 из 255 и 77 из 255. Плашки ST30B — группа 10A42C (слот 13, два квада страницы 0x37, палитра 816,507); их мигает
@@ -23018,7 +24971,9 @@ static void rl_emit_walk_body(void) {
          * записи таблицы, как включённый индикатор («filli»). DC_LAMP_BLINK_SOFT_FREE=0 — как было. */
         { static int sfree = -1;
           if (sfree < 0) { const char *esf = getenv("DC_LAMP_BLINK_SOFT_FREE"); sfree = (esf && *esf == '0') ? 0 : 1; }
-          for (int q = 0; sfree && q < soft_n; q++) {
+          static int sscene = -1;
+          if (sscene < 0) { const char *ess = getenv("DC_LAMP_BLINK_SOFT_SCENE"); sscene = (ess && *ess == '0') ? 0 : 1; }
+          for (int q = 0; sfree && (!scene_bk || sscene) && q < soft_n; q++) {
               uint32_t sg = soft_gp[q];
               int dup = 0;
               for (int j = 0; j < seen_n; j++) if (seen_gp[j] == sg) { dup = 1; break; }   /* уже нарисован (собранный набор) */
@@ -23034,11 +24989,15 @@ static void rl_emit_walk_body(void) {
               uint32_t ei = S + 0x7CDCu + 136u * (uint32_t)soft_k[q];
               s_rl_ot_mode = ram[ei + 72u]; s_rl_ot_slot = rrm_u16(ram, ei + 74u); s_rl_ot_order = soft_k[q];
               s_rl_emit_src = "filli"; s_rl_piece_npoly = snt + snq;
+              s_rl_law = 0;                                  /* 26.12.2026: a lamp plate */
               s_oc_k = -1; s_oc_force = 1;                   /* 06.11: мягкое мигание плашки (28.09) - и в наборе консоли */
               s_rl_dim = 1.f;
               for (int j = 0; j < dim_n; j++) if (dim_gp[j] == sg) { s_rl_dim = dim_f[j]; break; }
+              { const RmCall rc = { ram, stri, squad, snt, snq, fR, fT, fD, fDT, h, ofx, ofy, wsx, 1, 0, -1, NULL, s_rl_lmid, NULL, 0u }; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the piece */
               for (int i = 0; i < snt; i++) rl_emit_poly(ram, stri + (uint32_t)i * 40u, 3, fR, fT, fD, fDT, h, ofx, ofy, wsx, 1, 0);
               for (int i = 0; i < snq; i++) rl_emit_poly(ram, squad + (uint32_t)i * 52u, 4, fR, fT, fD, fDT, h, ofx, ofy, wsx, 1, 0);
+              } }
+              s_rl_law = s_rl_law_w;
               if (seen_n < 64) seen_gp[seen_n++] = sg;
               pieces++;
               { static uint32_t shown_s[16]; static int shown_sn = 0; int had = 0;
@@ -23048,7 +25007,6 @@ static void rl_emit_walk_body(void) {
                             sg & 0xFFFFFFu, snt + snq, soft_k[q], s_rl_dim, 10); } }
           }
           s_rl_dim = 1.f; s_oc_force = 0; }
-        }
         if (scene_bk) {   /* 07.11 ночь: сцена с запечённой комнатой */
             static int lastsb = -1, nsb = 0;
             if (drew != lastsb && nsb < 40) { lastsb = drew; nsb++;
@@ -23078,6 +25036,7 @@ static void rl_emit_walk_body(void) {
      * here ONLY when the player gave them a non-zero F8 offset (see the
      * walk); the offset in units is the only depth change they get. */
     md_draw_rest(ram, S, h, ofx, ofy, wsx);                  /* 08.11 (M4): куски модели после стен */
+    { const int law_ = s_rl_law; if (s_rl_law_rt) s_rl_law = 0; blt_draw(ram, S, h, ofx, ofy, wsx, D, T, room_tag, pw_cur); s_rl_law = law_; }      /* 26.12.2026: the scenery that runs past (27.12: under the rays by its paint, as it was) */
     { if (s_pl_ping_left > 0) s_pl_ping_left--;
       for (int oi = 0; oi < s_rl_obj_n; oi++) {
         const RLObj *ob = &s_rl_obj[oi];
@@ -23085,7 +25044,7 @@ static void rl_emit_walk_body(void) {
         s_cur_plate_pull_units = 0.f;
         if (ob->plate)
             s_cur_plate_pull_units =
-                (float)plov_get(rl_piece_hash(ram, ob->tri, ob->n_tri,
+                (float)plov_get(rl_name_of(ram, ob->tri, ob->n_tri,
                                               ob->quad, ob->n_quad));
         s_rl_piece_npoly = ob->n_tri + ob->n_quad;
         s_rl_dim = (ob->dim > 0.f) ? ob->dim : 1.f;
@@ -23097,20 +25056,69 @@ static void rl_emit_walk_body(void) {
             mvo_piece(ram, mk, ob->tri, ob->n_tri, ob->quad, ob->n_quad, ob->R, ob->TR, ob->Dm, ob->Dt, ob->ot_mode, ob->ot_slot,
                       own ? s_rl_prevR[mk] : NULL, own ? s_rl_prevTR[mk] : NULL, own ? roomQ : NULL, own ? roomC : NULL);
         }
+        s_rl_item = ob->glint && (s_rl_target & 1) && rl_item_noao();             /* 26.12.2026: no ambient occlusion on it */
         s_rl_glint = (ob->glint && rl_glint_frame_on())                          /* 12.10: блеск предмета (rl_glint_*) */
                      ? rl_glint_setup(ram, ob->tri, ob->n_tri, ob->quad, ob->n_quad, ob->R, ob->TR, ob->Dm, ob->Dt) : 0;
         s_ga_cwv = ob->cwv; for (int q = 0; q < 3; q++) s_ga_cwT[q] = ob->cw[q];   /* 01.12 ночь (DC_GAME_GLOW_CAMPAIR): камера мира куска очереди */
+        s_rl_rest = 0;
+        if (s_rl_law_w && !ob->plate && ob->live_k >= 0 && ob->live_k < 36) { const uint32_t re = S + 0x7CDCu + 136u * (uint32_t)ob->live_k, rp = rrm_u32(ram, re + 64u) & 0x1FFFFFFFu;
+            s_rl_rest = ram[re + 46u] == 0 && (!rp || rp == ((S + 180u) & 0x1FFFFFFFu)); }
+        s_rl_law = ob->plate ? 0 : s_rl_law_w;                                     /* 26.12.2026: one law of light */
+        /* 26.12.2026 (his slot 53, ST60A: "look at the water. It vanishes at one moment and shows ... it was baked, but as the water moves the bake goes off"): the water goes round in a circle and once in four seconds passes the very place the
+         * studio baked it at: for that tick it took the light of the map, dark, then the lamps live again. What a routine of the script keeps in motion for ever has the live light in every tick (blt_ever, by the script) */
+        s_rl_ever = blt_ever(ob->live_k);
+        const void *olh = (rlobj_env() && s_rl_target == 1) ? dc_lmst_pick(s_bk_st) : NULL;   /* 21.12.2026 (5): his light on objects */
+        /* 23.12.2026: the room's zero in the game's view for this piece (the camera of the world), and the piece that carries its light along */
+        float olz[3]; const float *olzp = NULL; const uint32_t *orid = NULL; int ormv = 0;
+        if (olh && rlobj_room_on() && s_rl_best_w > 0) { zc_world(ob->cwv ? ob->cw : s_rl_best_Cw, olz); olzp = olz; }
+        /* 24.12.2026: a piece of the room's body the model does not draw, SHAKEN at its place: the light it has at rest - what the game painted, in Full the rays' */
+        const int zn = olzp && !ob->plate && ob->live_k >= 0 && ob->live_k < PW_SLOTS && s_shk_zn[ob->live_k] && !s_shk_ok[ob->live_k] && shk_hot(ob->live_k, s_shk[ob->live_k].gp) && !s_shk[ob->live_k].o0, znf = zn && ob->n_tri + ob->n_quad >= 3 && (s_rl_law || rlbody_full());
+        if (lr_walk && ob->live_k >= 0 && ob->live_k < 36) {       /* 25.12.2026 (gpu_vk_lampride.inl): a big piece on its way - with the light it was baked with while its lamps are with it, else the lamps live */
+            const uint32_t oe = S + 0x7CDCu + 136u * (uint32_t)ob->live_k, ogp = rrm_u32(ram, oe + 60u) & 0x1FFFFFu;
+            dc_lampride_drawn(ob->live_k, ogp, ob->pl);
+            if (olh && !ob->plate && !s_rl_ever && dc_lampride_active()) {
+                float oM[9]; bp_rot(rrm_s16(ram, oe + 40u), rrm_s16(ram, oe + 42u), rrm_s16(ram, oe + 44u), oM);
+                ormv = dc_lampride_piece(olh, ob->live_k, ogp, ob->pl, oM, &orid);
+            }
+        }
+        if (olzp) rlobj_place(ram, S, ob);
+        if (olzp && !ob->plate && !ormv && !s_rl_ever) ormv = rlobj_ride(ram, olh, ob, olzp, znf, &orid);
+        const int ostl = olzp && !ormv && !s_rl_ever && rlobj_still(ram, S, ob); s_rlobj_stl = ostl;                       /* 26.12.2026: it stands for good - what the studio bakes */
+        if (!ormv && !ostl && rlobj_room_on() < 2 && !(pw_room_on() && dc_lampride_on())) olzp = NULL;    /* a door, a thing, a plate: the lamps live with the tone of its paint, as before; 25.12: where the model draws nothing - by the place */
+        static uint32_t *oid = NULL; static int oidn = 0; const uint32_t *oids = NULL;      /* 25.12.2026: the light numbers of the piece - for its place, not on every tick */
+        if (olh || ormv || zn) {
+            const uint32_t *pl_ = (zn && !znf) || ormv == 3 ? NULL : rm_ids_obj(ram, olh, ob->tri, ob->n_tri, ob->quad, ob->n_quad, ob->R, ob->TR, ob->plate, olzp);
+            const int no = ob->n_tri + ob->n_quad;
+            if (!ormv && pl_) oids = pl_;
+            else if (!(zn && !znf)) {
+                if (oidn < no) { free(oid); oid = (uint32_t *)malloc((size_t)no * 4u + 1024u); oidn = oid ? no : 0; }
+                if (oid) { for (int i = 0; i < no; i++) oid[i] = (ormv == 3 && (orid[i] || !zn)) || (ormv == 1 && orid[i]) ? orid[i] : ormv == 3 ? 65535u : pl_ ? pl_[i] : 0u;
+                    if (ormv == 1 && s_rl_law) {                   /* 26.12.2026 (his slot 43): on its way under the lamps live - the tone it has at home goes along */
+                        for (int i = 0; i < no; i++) if (oid[i] == 65535u) { const uint32_t rc_ = i < ob->n_tri ? ob->tri + (uint32_t)i * 40u : ob->quad + (uint32_t)(i - ob->n_tri) * 52u; float w0[2][3]; if (s_rlobj_at) rl_rec_at(ram, rc_, s_rlobj_M, s_rlobj_o, w0);
+                            const int kn = dc_lmst_known(olh, rc_ & 0x1FFFFFu, i < ob->n_tri ? 3 : 4, s_rlobj_at ? w0[0] : NULL, s_rlobj_at ? w0[1] : NULL, s_rl_rest); if (kn > 0) oid[i] = 0xF000u | (uint32_t)kn; }
+                        orid = oid; }
+                    oids = oid; }
+            }
+        }
+        int ocar = 0;
+        if (s_rlobj_at && oids && !ob->plate) { const uint32_t *cn = rl_carry_ids(ram, olh, ob->tri, ob->n_tri, ob->quad, ob->n_quad, s_rlobj_M, s_rlobj_o, oids); if (cn != oids) { ocar = 1; oids = cn; if (ormv == 1) orid = cn; } }      /* 26.12.2026 */
+        { const RmCall rc = { ram, ob->tri, ob->quad, ob->n_tri, ob->n_quad, ob->R, ob->TR, ob->Dm, ob->Dt, h, ofx, ofy, wsx, 1, ob->plate ? 2 : 1, -1, oids, 0u, NULL, 0u }; s_rl_emit_src = "obj"; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the piece */
         for (int i = 0; i < ob->n_tri; i++)
-            { s_rl_emit_src = "obj"; rl_emit_poly(ram, ob->tri + (uint32_t)i * 40u, 3, ob->R, ob->TR, ob->Dm, ob->Dt, h, ofx, ofy, wsx, 1, ob->plate ? 2 : 1); }
+            { s_rl_emit_src = "obj"; s_rl_lmid = zn && !znf ? 0u : (ormv == 3 && (orid[i] || !zn)) || (ormv == 1 && orid[i]) ? orid[i] : ormv == 3 ? 65535u : (ostl || ocar) && oids ? oids[i] : rlobj_lmid(ram, olh, ob->tri + (uint32_t)i * 40u, 3, ob->R, ob->TR, ob->plate, olzp);
+              rl_emit_poly(ram, ob->tri + (uint32_t)i * 40u, 3, ob->R, ob->TR, ob->Dm, ob->Dt, h, ofx, ofy, wsx, 1, ob->plate ? 2 : 1); }
         for (int i = 0; i < ob->n_quad; i++)
-            { s_rl_emit_src = "obj"; rl_emit_poly(ram, ob->quad + (uint32_t)i * 52u, 4, ob->R, ob->TR, ob->Dm, ob->Dt, h, ofx, ofy, wsx, 1, ob->plate ? 2 : 1); }
+            { s_rl_emit_src = "obj"; s_rl_lmid = zn && !znf ? 0u : (ormv == 3 && (orid[ob->n_tri + i] || !zn)) || (ormv == 1 && orid[ob->n_tri + i]) ? orid[ob->n_tri + i] : ormv == 3 ? 65535u : (ostl || ocar) && oids ? oids[ob->n_tri + i] : rlobj_lmid(ram, olh, ob->quad + (uint32_t)i * 52u, 4, ob->R, ob->TR, ob->plate, olzp);
+              rl_emit_poly(ram, ob->quad + (uint32_t)i * 52u, 4, ob->R, ob->TR, ob->Dm, ob->Dt, h, ofx, ofy, wsx, 1, ob->plate ? 2 : 1); }
+        } }
+        s_rl_lmid = 0u; s_rlobj_stl = 0; s_rlobj_at = 0; s_rl_law = s_rl_law_w; s_rl_rest = 0;
         s_ga_cwv = 0;
-        s_rl_glint = 0;
+        s_rl_glint = 0; s_rl_item = 0; s_rl_ever = 0;
         s_rl_dim = 1.f;
         s_mvo_set = 0;
       } }
     s_rl_live_k = -1;
     s_rl_ptag = 0; s_rl_prow = -1;
+    rl_left_casters(ram, S, D, T);                        /* 26.12.2026: the boat of ST610 - its whole shadow */
     mt_flush(ram);
     s_oc_k = -1; s_oc_force = 0;                          /* 14.09 вечер: отложенные решётки */
     if (s_rl_target == 1) f8_lists_merge(); /* 15.09: снимок списков F8 без мигания */
@@ -23125,6 +25133,7 @@ static void rl_emit_walk_body(void) {
      * and seeding from that turns the next build's new pieces with it */
     if (s_rl_target == 1 && s_rl_best_w > 0 && !s_rl_cont_build && hid_n == 0) {
         for (int i = 0; i < 9; i++) s_rl_pairprev_R[i] = s_rl_best_R[i];
+        for (int i = 0; i < 3; i++) s_rl_pairprev_RO[i] = s_rl_best_RO[i];
         for (int i = 0; i < 3; i++) { s_rl_pairprev_T[i] = s_rl_best_T[i]; s_rl_pairprev_P[i] = s_rl_best_P[i]; s_rl_pairprev_Cw[i] = s_rl_best_Cw[i]; }
         s_rl_pairprev_ok = 1;
     }
@@ -23208,9 +25217,11 @@ static void rl_emit_walk_body(void) {
     /* and finally what is see-through, over the finished opaque room */
     for (int si = 0; si < s_rl_semi_n; si++) {
         g_dcvk_room_seq_side = s_rl_semi_side[si];      /* ⭐ 11.12 вечер: сторона номера порядка (bk_order_side_on) */
+        g_dcvk_room_dk = s_rl_semi_dk[si];
         rl_push_tagged(s_rl_semi_v[si], s_rl_semi_m[si], s_rl_semi_tag[si]);
     }
     g_dcvk_room_seq_side = 0;
+    g_dcvk_room_dk = 1.f;
     /* count this frame's votes: which exported room we are in */
     { static int dbg2 = -1; static long n2 = 0;
       if (dbg2 < 0) { const char *e4 = getenv("DC_RL_DBG"); dbg2 = (e4 && *e4 == '1') ? 1 : 0; }
@@ -24108,7 +26119,12 @@ void dc_grenade_tick(void) {
             } }
         else if (dc_impact_raycast(o, d0, 9000.f, s_gl.hit, s_gl.nrm)) { tgt[0] = s_gl.hit[0]; tgt[1] = s_gl.hit[1]; tgt[2] = s_gl.hit[2]; how = "room"; s_gl.has_hit = 1; }
         else { for (int i = 0; i < 3; i++) tgt[i] = o[i] + d0[i] * 9000.f; how = "far"; s_gl.has_hit = 0; }
-        float dir[3] = { tgt[0] - pos[0], tgt[1] - pos[1], tgt[2] - pos[2] };
+        /* 30.12.2026, his words (the chase on the boat, ST60C): "when he opens his jaws and I aim at the upper part of his head, the projectile goes past, it is not counted". The way was counted from where the game has the projectile AFTER its first
+         * step, 500 ahead of the hand, and it sets out from the hand (gl_to_muzzle): with his head 600-700 from the hand it went up at 60-74 degrees and over him (his journal: 3 shots of 6). Now from the hand, as the darts; the nearer end of the way
+         * (gl_to_muzzle: not past the target) is measured from there too. DC_GRENADE_FROM_HAND=0 - as before */
+        static int fh = -1; if (fh < 0) { const char *e3 = getenv("DC_GRENADE_FROM_HAND"); fh = (e3 && *e3 == '0') || gl_env_f("DC_GRENADE_MUZZLE", 450.f) < 0.f ? 0 : 1; }
+        float from[3]; for (int i = 0; i < 3; i++) from[i] = (float)(pos[i] - (fh ? vel[i] : 0));
+        float dir[3] = { tgt[0] - from[0], tgt[1] - from[1], tgt[2] - from[2] };
         float L = sqrtf(dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]); if (L < 1.f) L = 1.f;
         for (int i = 0; i < 3; i++) dir[i] /= L;
         int nv[3]; for (int i = 0; i < 3; i++) { nv[i] = (int)lroundf(dir[i] * sp); if (nv[i] > 32767) nv[i] = 32767; if (nv[i] < -32768) nv[i] = -32768; }
@@ -24340,6 +26356,8 @@ void dc_impact_draw(void) {
             int scripted = (r2[0xB92C8] == 4);
             uint32_t aa = dc_ammo_addr(wid);
             int fired_at = -1, from = 0, to = 0;
+            { extern int g_savestate_loads; extern volatile int g_ammo_shot_cell; static int ld = 0;      /* 30.12.2026: the rounds of another quicksave are only noted: one less than in the slot before was a shot, with a mark on the wall */
+              if (ld != g_savestate_loads) { ld = g_savestate_loads; have_cells = 0; g_ammo_shot_cell = 0; } }
             int qs_sw = 0;                                /* 20.11 вечер: шла или только что кончилась загрузка быстрого слота */
             if (qs_switch_noshot()) {
                 extern int dc_qslot_pose_switch(uint64_t *f0, uint64_t *f1);
@@ -25334,7 +27352,11 @@ static const char *lj_bake_dir(void) {
     if (!d[0]) { const char *e = getenv("DC_LIGHTS_BAKE_DIR"); snprintf(d, sizeof d, "%s", (e && *e) ? e : "..\\..\\RoomBake\\lights"); }
     return d;
 }
-typedef struct { int slot, on; float col[3], dir[3]; } LjDir;      /* slot: 1 - dir1, 2 - dir2, 0 - без слота */
+/* 20.12.2026 (студия S170 / S173, его слова: «сделай еще область, чтобы я мог задавать в которой действует, собственно, этот самый
+ * directional свет... Кубической, либо spherical на выбор», затем «Передай игре»): from - светит от своего места pos (плоскость
+ * через pos поперёк хода света, свет только за ней); zone - 0 везде, 1 куб: zb - низкий угол x y z, высокий x y z; 2 сфера: zb -
+ * середина x y z, радиус (мм комнаты, Y вниз; как читает студия, lights.cpp) */
+typedef struct { int slot, on, from, zone; float col[3], dir[3], pos[3], zb[6]; } LjDir;   /* slot: 1 - dir1, 2 - dir2, 0 - без слота */
 static LjPoint s_ljp[LJ_MAXP]; static int s_ljp_n = 0;
 static LjDir   s_ljd[8];       static int s_ljd_n = 0;
 static int     s_lj_ok = 0;                        /* файл этой комнаты прочитан */
@@ -25369,16 +27391,33 @@ static int rl_env_on(void) {
     return v;
 }
 static char    s_lj_room[16] = "";
+extern void dc_sha1_20(const void *p, size_t n, unsigned char *out);   /* gpu_vk_raster.cpp (16.12.2026 вечер: готовые карты Full студии) */
 static int     s_glamp_nrec = 0;                   /* записей в таблице игры (n1 + n2, не больше GLAMP_MAX) */
 static float   s_gdir2[3], s_gdir2col[3];          /* 09.11.2026: общий направленный 2 (+18, +30) */
 static int     s_gdir2_on = 0;
-static int lj_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_LIGHTS_JSON"); v = (e && *e == '0') ? 0 : 1; } return v; }
+/* 14.12.2026: и пункт GRAPHICS -> Lighting - свет и формы ламп из lights.json комнаты только при Full (gpu_vk_raster.cpp dc_light_lj;
+ * откат DC_LIGHT_MODE=0 - как было, по одному DC_LIGHTS_JSON) */
+extern int dc_light_lj(void);
+extern int dc_light_mode(void);
+/* 24.12.2026: the file is read in Characters too - for the light on the characters alone (gpu_vk_raster.cpp chl_frame): lj_on. What changes the room, the lamps of the
+ * game's table and the moon goes by lj_full - Full alone, in Characters they are as they were */
+extern int dc_light_chl(void);
+static int lj_env(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_LIGHTS_JSON"); v = (e && *e == '0') ? 0 : 1; } return v; }
+static int lj_full(void) { return lj_env() && dc_light_lj(); }
+static int lj_on(void) { return lj_env() && (dc_light_lj() || dc_light_chl()); }
 /* 12.11.2026 (S38h, игрок: «в студии я мог бы это все установить, а в игре все вот эти установки новые параметры настроенные, на тени,
  * на антистыки, видимые, и прочее, чтобы игра их принимала»): "look" файла света комнаты (его ставит страница Lights студии) - как
  * растр запекает её свет (gpu_vk_raster.cpp rl_job_new, rl_finish): shadow - сила теней (1 как было, 0..10), painted - нарисованная
  * светотень поверх света ламп (0 как было, 0..1), smooth - сглаживание стыков: угол, до которого соседние полигоны сходятся гладко
  * (0 как было, 0..90), bounce - отражённый свет (нет или -1 - DC_ROOM_RELIGHT_BOUNCE, 0..0.95). DC_ROOM_RELIGHT_LOOK=0 - не берётся */
-static float   s_ljlook[4] = { 1.f, 0.f, 0.f, -1.f };
+static float   s_ljlook[6] = { 1.f, 0.f, 0.f, -1.f, 1.f, -1.f };   /* 16.12.2026 (студия S153): [5] bounces - сколько раз отражается свет (-1 - своё растра) */
+/* 14.12.2026 (новый свет: Lighting - Full как «My light» студии, S123): [4] ambient - множитель суммы ambient-ламп комнаты (0..4);
+ * s_ljown - числа "look", которые комната ставит сама (бит q - s_ljlook[q]); прочие - из общей базы всех комнат (lj_base_apply:
+ * у пакета модов - rooms\_lights_base.json вида модов, у его студии - RoomBake\lights\_base.json), а без неё - умолчания, как было.
+ * DC_LIGHTS_BASE=0 - базы нет; DC_LIGHTS_AMBIENT=0 - множитель ambient не берётся */
+static unsigned s_ljown = 0;
+static float    s_ljbase[6] = { 1.f, 0.f, 0.f, -1.f, 1.f, -1.f };
+static unsigned s_ljbase_own = 0;
 static int rl_look_env(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DC_ROOM_RELIGHT_LOOK"); v = (e && *e == '0') ? 0 : 1; }
@@ -25391,6 +27430,19 @@ int dc_relight_look(float *out4) {
     const float *s = on ? s_ljlook : d;
     if (out4) for (int q = 0; q < 4; q++) out4[q] = s[q];
     return on && (s[0] != 1.f || s[1] != 0.f || s[2] != 0.f || s[3] >= 0.f);
+}
+/* 16.12.2026 (студия S153, Room look -> Bounces): "look" "bounces" комнаты или базы - сколько раз отражается свет, 0..8; -1 - своё число
+ * растра (у комнаты без своего света, без числа или с DC_ROOM_RELIGHT_LOOK=0 - как было). Подпись карты уже несёт число отскоков */
+int dc_relight_look_bounces(void) {
+    const int on = lj_on() && rl_env_on() && rl_look_env() && s_lj_ok && s_lj_relit;
+    return (on && s_ljlook[5] >= 0.f) ? (int)(s_ljlook[5] + 0.5f) : -1;
+}
+/* 14.12.2026: множитель ambient "look" (dc_relight_lights, как студия: job.amb *= look.ambient); у комнаты без своего света,
+ * с DC_ROOM_RELIGHT_LOOK=0 или DC_LIGHTS_AMBIENT=0 - 1, как было */
+static float lj_amb_mul(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_LIGHTS_AMBIENT"); v = (e && *e == '0') ? 0 : 1; }
+    return (v && lj_on() && rl_env_on() && rl_look_env() && s_lj_ok && s_lj_relit) ? s_ljlook[4] : 1.f;
 }
 static int lj_shadow_table(void) {
     static int v = -1;
@@ -25421,20 +27473,223 @@ static int lj_bool(const char *o, const char *key, int def) {
     char *e; const long k = strtol(v, &e, 10);
     return e != v ? (k != 0) : def;
 }
+/* 14.12.2026: "look" {shadow, painted, smooth, bounce, ambient, v} в k[5], как студия (lights.cpp look_from_json): "v" 2 и больше -
+ * каждое число файла своё; файл до 13.12 (без "v") - своё только отличное от умолчания; чего нет - умолчание. Возврат - биты своих */
+static unsigned lj_look_read(const char *js, float *k) {
+    /* 16.12.2026 (студия S153, lights.cpp look_from_json): [5] "bounces" - целое 0..8 (округлено), меньше нуля - -1 (своё растра);
+     * есть в файле - своё всегда, и -1 тоже (студия пишет его только своим) */
+    static const float g[6] = { 1.f, 0.f, 0.f, -1.f, 1.f, -1.f }, hi[6] = { 10.f, 1.f, 90.f, 0.95f, 4.f, 8.f };
+    static const char *const nm[6] = { "shadow", "painted", "smooth", "bounce", "ambient", "bounces" };
+    unsigned own = 0;
+    for (int q = 0; q < 6; q++) k[q] = g[q];
+    const char *lk = js ? bkj_get(js, "look") : NULL;
+    if (!lk || *lk != '{') return 0;
+    const int v2 = lj_num(lk, "v", 0.f) >= 2.f;
+    for (int q = 0; q < 6; q++) {
+        const char *v = bkj_get(lk, nm[q]);
+        char *e;
+        if (!v) continue;
+        const double d = strtod(v, &e);
+        if (e == v || d != d) continue;
+        float x = (float)d;
+        if ((q == 3 || q == 5) && x < 0.f) x = -1.f;
+        else x = x < 0.f ? 0.f : (x > hi[q] ? hi[q] : x);
+        if (q == 5 && x >= 0.f) x = roundf(x);
+        k[q] = x;
+        if (q == 5 || v2 || (q == 3 ? x >= 0.f : x != g[q])) own |= 1u << q;
+    }
+    for (int q = 0; q < 6; q++) if (!(own & (1u << q))) k[q] = g[q];
+    return own;
+}
+/* 14.12.2026 (студия S129, WORK_2026-10-31_STUDIO\room_display\r56\s129_emissive\EMISSIVE_FORMAT.md): "emissive" файла света
+ * комнаты - области её текстур, что светятся сами: [{"tpage","clut","rect":[u0,v0,u1,v1],"round","soft","power"}], не больше 8 на
+ * текстуру (страница - место и глубина, палитра; у 15-битной без неё) и 64 на комнату, лишние не берутся (как в студии). Растр
+ * прибавляет полигону карты relight тексель × power, где середина текселя внутри области (gpu_vk_raster.cpp rl_em_row, dc_raster.frag).
+ * DC_LIGHTS_EMISSIVE=0 - не берутся */
+#define LJ_EM_MAX 64
+/* 20.12.2026 (the player: "there are scenes where I picked the very polygons the emissive must glow on ... and you applied it to
+ * everything ... to the whole texture, without the selection I made"): "polys" of an area (the studio's S137, EMISSIVE_FORMAT.md) -
+ * {"gp": the group's header in memory & 0x1FFFFF (hex), "t": "t" | "q", "i": its record in the group's array}. only = 1 - the key
+ * is there: the area glows on these polygons alone (an empty list - on none); no key - on every polygon with its texture, as before.
+ * A wrong entry is left out (as the studio does); 4096 at most. dc_relight_em_off gives the raster the mask of each map polygon */
+#define LJ_EM_POLYS 4096
+typedef struct { uint32_t gp; int i; char t; } LjEmPoly;
+typedef struct { int tp, clut; float r[4], rd, sf, pw; int only, np; LjEmPoly *po; } LjEm;
+static LjEm s_lje[LJ_EM_MAX];
+static int  s_lje_n = 0;
+static int lj_em_int(const char *v, int *out) {
+    char *e;
+    if (!v) return 0;
+    const long x = strtol(v, &e, 10);
+    if (e == v || *e == '.' || *e == 'e' || *e == 'E') return 0;
+    *out = (int)(x & 0xFFFF);
+    return 1;
+}
+static int lj_em_read(const char *js, LjEm *E) {        /* 25.12.2026: into E[LJ_EM_MAX], how many - of any file, on any thread (dc_relight_file_glow) */
+    int ne = 0;
+    const char *arr = bkj_get(js, "emissive"), *p, *o;
+    if (!arr || *arr != '[') return 0;
+    p = arr;
+    while ((o = bkj_next(&p))) {
+        if (*o != '{' || ne >= LJ_EM_MAX) continue;
+        LjEm m;
+        float r4[4];
+        if (!lj_em_int(bkj_get(o, "tpage"), &m.tp) || !lj_vecn(o, "rect", r4, 4)) continue;
+        if (!lj_em_int(bkj_get(o, "clut"), &m.clut)) m.clut = 0;
+        int bad = 0;
+        for (int k = 0; k < 4; k++) { if (r4[k] != r4[k]) bad = 1; m.r[k] = r4[k] < 0.f ? 0.f : (r4[k] > 256.f ? 256.f : r4[k]); }
+        if (bad) continue;
+        if (m.r[2] < m.r[0]) { const float t = m.r[0]; m.r[0] = m.r[2]; m.r[2] = t; }
+        if (m.r[3] < m.r[1]) { const float t = m.r[1]; m.r[1] = m.r[3]; m.r[3] = t; }
+        const float rd = lj_num(o, "round", 0.f), sf = lj_num(o, "soft", 0.f), pw = lj_num(o, "power", 1.f);
+        m.rd = rd == rd ? (rd < 0.f ? 0.f : (rd > 1.f ? 1.f : rd)) : 0.f;
+        m.sf = sf == sf ? (sf < 0.f ? 0.f : (sf > 64.f ? 64.f : sf)) : 0.f;
+        m.pw = pw == pw ? (pw < 0.f ? 0.f : (pw > 4.f ? 4.f : pw)) : 1.f;
+        const int ktp = m.tp & 0x19F, kcl = ((m.tp >> 7) & 3) == 2 ? -1 : m.clut;
+        int same = 0;
+        for (int k = 0; k < ne; k++)
+            if ((E[k].tp & 0x19F) == ktp && (((E[k].tp >> 7) & 3) == 2 ? -1 : E[k].clut) == kcl) same++;
+        if (same >= 8) continue;
+        m.only = 0; m.np = 0; m.po = NULL;
+        const char *pa = bkj_get(o, "polys");                      /* 20.12.2026: the polygons it glows on */
+        if (pa && *pa == '[') {
+            m.only = 1;
+            const char *pp = pa, *pe;
+            int cap = 0;
+            while ((pe = bkj_next(&pp))) {
+                uint32_t gp; char t; int i;
+                if (*pe != '{' || m.np >= LJ_EM_POLYS || !bk_poly_of(pe, &gp, &t, &i) || !t || i < 0 || i > 0xFFFF) continue;
+                if (m.np >= cap) {
+                    const int nc = cap ? cap * 2 : 32;
+                    LjEmPoly *nv = (LjEmPoly *)realloc(m.po, (size_t)nc * sizeof *nv);
+                    if (!nv) break;
+                    m.po = nv; cap = nc;
+                }
+                m.po[m.np].gp = gp; m.po[m.np].i = i; m.po[m.np].t = t; m.np++;
+            }
+        }
+        E[ne++] = m;
+    }
+    return ne;
+}
+static void lj_em_parse(const char *js) {
+    for (int k = 0; k < s_lje_n; k++) { free(s_lje[k].po); s_lje[k].po = NULL; s_lje[k].np = 0; s_lje[k].only = 0; }
+    s_lje_n = lj_em_read(js, s_lje);
+}
+/* 14.12.2026: области emissive комнаты для карты relight (gpu_vk_raster.cpp rl_job_new): по 12 чисел - страница (место и глубина,
+ * tpage & 0x19F), палитра (-1 - 15 бит, без неё), 0, 0; u0 v0 u1 v1; round, soft, power, 0. Возврат - сколько */
+int dc_relight_emissive(float *out, int cap) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_LIGHTS_EMISSIVE"); v = (e && *e == '0') ? 0 : 1; }
+    if (!v || !out || !lj_on() || !rl_env_on() || !s_lj_ok || !s_lj_relit) return 0;
+    int n = 0;
+    for (int k = 0; k < s_lje_n && n < cap; k++, n++) {
+        const LjEm *m = &s_lje[k];
+        float *o = out + (size_t)n * 12;
+        o[0] = (float)(m->tp & 0x19F); o[1] = ((m->tp >> 7) & 3) == 2 ? -1.f : (float)m->clut; o[2] = 0.f; o[3] = 0.f;
+        for (int q = 0; q < 4; q++) o[4 + q] = m->r[q];
+        o[8] = m->rd; o[9] = m->sf; o[10] = m->pw; o[11] = 0.f;
+    }
+    return n;
+}
+/* 20.12.2026: the picked polygons of the emissive areas ("polys") for the relight map. rec[n] - the records of the map's polygons
+ * (the address of the polygon's record in the room's block, & 0x1FFFFF: the studio's map keeps them, the game's own map - the room
+ * model's, dc_lm_model_recs); off[n * 4] - 64 bits per polygon, 16 in each number: bit k (the order of dc_relight_emissive) = 1 -
+ * area k has "polys" and this polygon is not among them: it does not glow by that area. A group placed several times glows in
+ * every place (one record). Returns how many areas have "polys" (0 - nothing written: no masks needed).
+ * DC_LIGHTS_EMISSIVE_POLYS=0 - "polys" is not read: an area glows on every polygon with its texture, as it was */
+static int lj_em_u32_cmp(const void *a, const void *b) { const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+static int lj_em_records(const uint8_t *ram, const LjEm *m, uint32_t *adr, int *lost) {      /* the records of the polygons the area is picked on (adr[LJ_EM_POLYS], sorted), how many; lost - not in the room */
+    int nadr = 0;
+    for (int j = 0; j < m->np; j++) {
+        uint32_t tri, quad; int nt, nq;
+        if (!bk_grp_read(ram, m->po[j].gp, &tri, &quad, &nt, &nq)) { ++*lost; continue; }
+        if (m->po[j].t == 't') { if (m->po[j].i >= nt) { ++*lost; continue; } adr[nadr++] = (tri + (uint32_t)m->po[j].i * 40u) & 0x1FFFFFu; }
+        else { if (m->po[j].i >= nq) { ++*lost; continue; } adr[nadr++] = (quad + (uint32_t)m->po[j].i * 52u) & 0x1FFFFFu; }
+    }
+    qsort(adr, (size_t)nadr, sizeof *adr, lj_em_u32_cmp);
+    return nadr;
+}
+int dc_relight_em_off(const uint32_t *rec, int n, uint16_t *off) {
+    static int v = -1, said = 0;
+    if (v < 0) { const char *e = getenv("DC_LIGHTS_EMISSIVE_POLYS"); v = (e && *e == '0') ? 0 : 1; }
+    if (!v || !rec || !off || n <= 0 || !lj_on() || !rl_env_on() || !s_lj_ok || !s_lj_relit) return 0;
+    const uint8_t *ram = memory_get_ram_ptr();
+    if (!ram) return 0;
+    int na = 0;
+    for (int k = 0; k < s_lje_n && k < LJ_EM_MAX; k++) na += s_lje[k].only ? 1 : 0;
+    if (!na) return 0;
+    memset(off, 0, (size_t)n * 4u * sizeof *off);
+    uint32_t *adr = (uint32_t *)malloc((size_t)LJ_EM_POLYS * sizeof *adr);
+    if (!adr) return 0;
+    int lost = 0, shown = 0;
+    for (int k = 0; k < s_lje_n && k < LJ_EM_MAX; k++) {
+        const LjEm *m = &s_lje[k];
+        if (!m->only) continue;
+        const int nadr = lj_em_records(ram, m, adr, &lost);
+        int on = 0;
+        for (int i = 0; i < n; i++) {
+            const uint32_t r = rec[i] & 0x1FFFFFu;
+            if (nadr > 0 && bsearch(&r, adr, (size_t)nadr, sizeof *adr, lj_em_u32_cmp)) { on++; continue; }
+            off[(size_t)i * 4u + (size_t)(k >> 4)] |= (uint16_t)(1u << (k & 15));
+        }
+        shown += on;
+        if (said < 40) {
+            said++;
+            fprintf(stderr, "lights: ST%03X - emissive area %d (page %04X, palette %04X): \"polys\" - %d picked, %d of the map's %d polygons "
+                            "glow by it, the others with its texture do not (DC_LIGHTS_EMISSIVE_POLYS=0 - on every polygon with its texture)%c",
+                    (unsigned)s_bk_st, k, (unsigned)(m->tp & 0xFFFF), (unsigned)(m->clut & 0xFFFF), m->np, on, n, 10);
+        }
+    }
+    if (lost && said < 44) {
+        said++;
+        fprintf(stderr, "lights: ST%03X - %d picked polygon(s) of the emissive areas are not in the room's block now (left out)%c", (unsigned)s_bk_st, lost, 10);
+    }
+    free(adr);
+    (void)shown;
+    return na;
+}
+/* 20.12.2026 (студия S170 / S173, «Передай игре»): место и область направленного света - как их читает студия (lights.cpp):
+ * "from_place": true - от своего места "pos" (целые; нет "pos" - место 0 0 0, как у студии); "zone": {"box": [6 чисел]} - углы
+ * упорядочены по каждой оси, или {"sphere": [x, y, z, r]} - r не меньше 1; числа - целые, зажаты, как у студии. Правило (карта
+ * студии, relight_game.inc rl_texel): от места - свет только за плоскостью через место поперёк хода света; вне куба или сферы свет
+ * этого направленного не идёт; край резкий. Игра держит то же у персонажей и у мест, которые едут (dc_raster.frag rlDirIn) и в своей
+ * запечке (gpu_vk_raster.cpp rl_dir_in). DC_LIGHTS_DIR_AREA=0 - ключи не читаются: направленный светит везде, как было */
+static int lj_dir_area_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_LIGHTS_DIR_AREA"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "lightsjson: a directional light's place and area (the studio's from_place and zone) are kept by the game too - outside them no light of it on the characters and the moving places, as in the studio's map (DC_LIGHTS_DIR_AREA=0 - everywhere, as before): %s%c", v ? "on" : "off", 10);
+    }
+    return v;
+}
+static float lj_int_clamp(float v, float lo, float hi) { v = truncf(v); return v < lo ? lo : (v > hi ? hi : v); }
+static void lj_dir_area_parse(const char *o, LjDir *Q) {
+    float b[6], x7[7];
+    Q->from = lj_bool(o, "from_place", 0) ? 1 : 0;
+    if (Q->from) {
+        if (lj_vecn(o, "pos", b, 3)) for (int q = 0; q < 3; q++) Q->pos[q] = truncf(b[q]);
+        else Q->pos[0] = Q->pos[1] = Q->pos[2] = 0.f;
+    }
+    Q->zone = 0;
+    const char *z = bkj_get(o, "zone");
+    if (!z) return;
+    if (lj_vecn(z, "box", b, 6) && !lj_vecn(z, "box", x7, 7)) {
+        for (int k = 0; k < 6; k++) b[k] = lj_int_clamp(b[k], -32768.f, 32767.f);
+        for (int k = 0; k < 3; k++) { Q->zb[k] = fminf(b[k], b[k + 3]); Q->zb[k + 3] = fmaxf(b[k], b[k + 3]); }
+        Q->zone = 1;
+    } else if (lj_vecn(z, "sphere", b, 4) && !lj_vecn(z, "sphere", x7, 5)) {
+        for (int k = 0; k < 3; k++) Q->zb[k] = lj_int_clamp(b[k], -32768.f, 32767.f);
+        Q->zb[3] = lj_int_clamp(b[3], 1.f, 65535.f); Q->zb[4] = Q->zb[5] = 0.f;
+        Q->zone = 2;
+    }
+}
 static void lj_parse(const char *js) {
     s_ljp_n = 0; s_ljd_n = 0; s_ljs_n = 0;
     s_lja[0] = s_lja[1] = s_lja[2] = 0.f;
-    s_ljlook[0] = 1.f; s_ljlook[1] = 0.f; s_ljlook[2] = 0.f; s_ljlook[3] = -1.f;   /* 12.11.2026 (S38h): "look" */
-    {
-        const char *lk = bkj_get(js, "look");
-        if (lk && *lk == '{') {
-            const float a = lj_num(lk, "shadow", 1.f), b = lj_num(lk, "painted", 0.f), c = lj_num(lk, "smooth", 0.f), d = lj_num(lk, "bounce", -1.f);
-            s_ljlook[0] = a == a ? (a < 0.f ? 0.f : (a > 10.f ? 10.f : a)) : 1.f;
-            s_ljlook[1] = b == b ? (b < 0.f ? 0.f : (b > 1.f ? 1.f : b)) : 0.f;
-            s_ljlook[2] = c == c ? (c < 0.f ? 0.f : (c > 90.f ? 90.f : c)) : 0.f;
-            s_ljlook[3] = (d == d && d >= 0.f) ? (d > 0.95f ? 0.95f : d) : -1.f;
-        }
-    }
+    /* 12.11.2026 (S38h): "look"; 14.12.2026 - и ambient, и какие числа свои (база всех комнат - в lj_sync, lj_base_apply) */
+    s_ljown = lj_look_read(js, s_ljlook);
+    lj_em_parse(js);                                /* 14.12.2026: "emissive" - области текстур, что светятся */
     const char *arr = bkj_get(js, "lights"), *p, *o;
     if (!arr || *arr != '[') return;
     p = arr;
@@ -25488,6 +27743,7 @@ static void lj_parse(const char *js) {
             memset(Q, 0, sizeof *Q);
             Q->slot = slot; Q->on = lj_bool(o, "on", 1);
             lj_vecn(o, "color", Q->col, 3); lj_vecn(o, "dir", Q->dir, 3);
+            if (lj_dir_area_on()) lj_dir_area_parse(o, Q);              /* 20.12.2026 (S170, S173): from_place и zone */
         }
     }
 }
@@ -25498,7 +27754,7 @@ static void lj_apply(void) {
         GameLamp *L = &s_glamp[i]; L->shp = 0; L->srad = 0.f; L->sax[0] = L->sax[1] = L->sax[2] = 0.f;
     }
     int shaped = 0, nnum = 0, nnew = 0, nfound = 0, nsph = 0, ncap = 0;
-    if (s_lj_ok && s_ljp_n > 0 && s_glamp_n > 0) {
+    if (lj_full() && s_lj_ok && s_ljp_n > 0 && s_glamp_n > 0) {
         int byrec[GLAMP_MAX], claim[GLAMP_MAX];
         unsigned char placed[LJ_MAXP]; memset(placed, 0, sizeof placed);
         for (int r = 0; r < GLAMP_MAX; r++) { byrec[r] = -1; claim[r] = -1; }
@@ -25564,7 +27820,7 @@ static void lj_apply(void) {
             for (int q = 0; q < 6; q++) hs = (hs ^ (unsigned)v[q]) * 16777619u;
         }
         const int c[8] = { s_lj_ok, s_ljp_n, nnum, nnew, nfound, nsph, ncap, (int)hs };
-        if (s_lj_ok && s_glamp_n > 0 && (strcmp(lroom, s_lj_room) || memcmp(c, l, sizeof c))) {
+        if (lj_full() && s_lj_ok && s_glamp_n > 0 && (strcmp(lroom, s_lj_room) || memcmp(c, l, sizeof c))) {
             snprintf(lroom, sizeof lroom, "%s", s_lj_room); memcpy(l, c, sizeof c);
             fprintf(stderr, "lightsjson: %s - %d point light(s): %d by the table's number, %d new (%d found in the table by place%s); "
                     "with a shape: %d sphere(s), %d capsule(s)%s%c", s_lj_room, s_ljp_n, nnum, nnew, nfound,
@@ -25582,16 +27838,54 @@ static void lj_apply(void) {
         }
     }
 }
-/* файл комнаты: при входе в комнату и после загрузки - заново; иначе раз в ~2 с сверка даты и размера (студия могла сохранить) */
+/* файл комнаты: при входе в комнату и после загрузки - заново (25.12.2026: из памяти, dc_store.h); иначе - только когда файл сменился */
+/* 14.12.2026: общая база "look" всех комнат (студия ui_lights.cpp lights_base_file): у пакета модов - rooms\_lights_base.json вида
+ * модов, у его студии - RoomBake\lights\_base.json; берётся первый, что есть. 1 - нашлась (путь, время, размер) */
+static int lj_base_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_LIGHTS_BASE"); v = (e && *e == '0') ? 0 : 1; } return v; }
+static int lj_base_find(const char *mods, char *path, size_t cap, long long *mt, long long *sz) {
+    *mt = -1; *sz = -1; path[0] = 0;
+    if (!lj_base_on()) return 0;
+    for (int w = 1; w <= 2; w++) {
+        if (w == 1) { if (!mods) continue; snprintf(path, cap, "%srooms\\_lights_base.json", mods); }
+        else { if (!lj_bake_on()) continue; snprintf(path, cap, "%s\\_base.json", lj_bake_dir()); }
+        if (dc_store_stat(path, mt, sz)) return 1;
+    }
+    path[0] = 0; *mt = -1; *sz = -1;
+    return 0;
+}
+/* числа "look", которые комната не ставит сама, - из базы (студия lights.cpp look_rebase) */
+static void lj_base_apply(const char *path, long long sz) {
+    s_ljbase_own = lj_look_read(NULL, s_ljbase);
+    if (path && path[0] && sz > 0 && sz < (1ll << 20)) {
+        DcSF *f = dc_sf_open(path, "rb");
+        char *js = f ? (char *)malloc((size_t)sz + 1) : NULL;
+        if (js) {
+            const size_t got = dc_sf_read(js, 1, (size_t)sz, f);
+            js[got] = 0;
+            s_ljbase_own = lj_look_read(js, s_ljbase);
+            free(js);
+        }
+        if (f) dc_sf_close(f);
+    }
+    for (int q = 0; q < 6; q++) if (!(s_ljown & (1u << q)) && (s_ljbase_own & (1u << q))) s_ljlook[q] = s_ljbase[q];   /* 16.12 (S153): и bounces */
+}
 static void lj_sync(void) {
     extern const char *dc_mods_dir(void);
-    static int room = -99, ep = -1, tick = 0, lsrc = -1;
+    static int room = -99, ep = -1, lsrc = -1;
     static long long mt = -2, sz = -2;
-    if (!lj_on()) return;
+    static long long bmt0 = -2, bsz0 = -2;          /* 14.12.2026: файл базы "look" (lj_base_find) */
+    static char bp0[600] = "";
+    if (!lj_on()) {                                 /* 14.12.2026: Lighting не Full - прочитанное снимаем (lj_apply снимет формы) */
+        if (room != -99 || s_lj_ok) {
+            s_lj_ok = 0; s_ljp_n = 0; s_ljd_n = 0; s_lj_auto = 0; s_lj_relit = 0;
+            room = -99; ep = -1; lsrc = -1; mt = -2; sz = -2; bmt0 = -2; bsz0 = -2; bp0[0] = 0;
+        }
+        return;
+    }
     const int r = dc_room_effective(), e = dc_light_epoch();
-    int poll = 0;
-    if (r == room && e == ep) { if (++tick < 150) return; poll = 1; }
-    tick = 0;
+    int poll = 0; static unsigned gen0 = 0; const unsigned gen = dc_store_gen();      /* 25.12.2026: not a look at the disk every 2 s - the files are told of when they change (dc_store.h) */
+    if (r == room && e == ep) { if (gen == gen0) return; poll = 1; }
+    gen0 = gen;
     char path[600]; path[0] = 0;
     const char *mods = dc_mods_dir();
     long long nmt = -1, nsz = -1;
@@ -25599,27 +27893,26 @@ static void lj_sync(void) {
                                                        09.12 здесь был и bake\lights пакета модов - убран 10.12 (студия S118:
                                                        свет мода - rooms\STxxx\lights.json целиком, Bake lights у модов нет) */
     if (r >= 0) {
-        WIN32_FILE_ATTRIBUTE_DATA fa;
         for (int w = 1; w <= 2 && !src; w++) {
             if (w == 1) { if (!mods) continue; snprintf(path, sizeof path, "%srooms\\%s\\lights.json", mods, dc_room_name(r)); }
             else { if (!lj_bake_on()) continue; snprintf(path, sizeof path, "%s\\%s.json", lj_bake_dir(), dc_room_name(r)); }
-            if (GetFileAttributesExA(path, GetFileExInfoStandard, &fa) && !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                nmt = (long long)(((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime);
-                nsz = (long long)(((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow);
-                src = w;
-            }
+            if (dc_store_stat(path, &nmt, &nsz)) src = w;
         }
     }
-    if (poll && nmt == mt && nsz == sz && src == lsrc) return;
+    char bpath[600];                                /* 14.12.2026: база "look" всех комнат - её смена тоже читает файл заново */
+    long long bmt = -1, bsz = -1;
+    lj_base_find(mods, bpath, sizeof bpath, &bmt, &bsz);
+    if (poll && nmt == mt && nsz == sz && src == lsrc && bmt == bmt0 && bsz == bsz0 && !strcmp(bpath, bp0)) return;
     const int was = s_lj_ok;
     room = r; ep = e; mt = nmt; sz = nsz; lsrc = src;
+    bmt0 = bmt; bsz0 = bsz; snprintf(bp0, sizeof bp0, "%s", bpath);
     s_lj_ok = 0; s_ljp_n = 0; s_ljd_n = 0; s_lj_auto = 0; s_lj_relit = 0;
     snprintf(s_lj_room, sizeof s_lj_room, "%s", r >= 0 ? dc_room_name(r) : "?");
     if (nmt >= 0 && nsz > 0 && nsz < (8ll << 20)) {
-        FILE *f = fopen(path, "rb");
+        DcSF *f = dc_sf_open(path, "rb");
         char *js = f ? (char *)malloc((size_t)nsz + 1) : NULL;
         if (js) {
-            const size_t got = fread(js, 1, (size_t)nsz, f);
+            const size_t got = dc_sf_read(js, 1, (size_t)nsz, f);
             js[got] = 0;
             char fs[32] = "";
             const char *fm = bkj_get(js, "format");
@@ -25640,6 +27933,7 @@ static void lj_sync(void) {
                         s_lj_room, path, 10);
             else {
                 lj_parse(js);
+                lj_base_apply(bpath, bsz);                 /* 14.12.2026 */
                 s_lj_ok = 1;
                 s_lj_relit = relit_f;
                 s_lj_auto = auto_f || relit_f == 1;      /* auto-light - как автотипы: тени комнаты со светящимися текстурами от них */
@@ -25649,14 +27943,39 @@ static void lj_sync(void) {
                     fprintf(stderr, "lightsjson: %s - the room's own light (%s): %s%c", s_lj_room,
                             relit_f == 1 ? "auto-light" : relit_f == 2 ? "the studio's bake"
                                          : "the mod's lights.json from the studio, before it is baked; DC_ROOM_RELIGHT_MODS=0 - only the table lamps' shapes",
+                            !lj_full() ? "Lighting: Characters - its lamps light the characters, the room keeps the painted light (DC_LIGHT_CHARS_FULL=0 - not read)" :
                             rl_env_on() ? "the raster bakes it into the room instead of the painted light (relight; DC_ROOM_RELIGHT=0 - off), "
                                           "the characters keep the game's table"
                                         : "relight off (DC_ROOM_RELIGHT=0) - the painted light as before", 10);
-                if (relit_f && (s_ljlook[0] != 1.f || s_ljlook[1] != 0.f || s_ljlook[2] != 0.f || s_ljlook[3] >= 0.f)) {   /* 12.11.2026 (S38h) */
-                    char bn[40];
+                if (relit_f && (s_ljlook[0] != 1.f || s_ljlook[1] != 0.f || s_ljlook[2] != 0.f || s_ljlook[3] >= 0.f || s_ljlook[4] != 1.f ||
+                                s_ljlook[5] >= 0.f)) {   /* 12.11.2026 (S38h); 16.12.2026 (S153): и bounces */
+                    char bn[40], bs[700] = "", bc[40];
                     if (s_ljlook[3] >= 0.f) snprintf(bn, sizeof bn, "%.2f", s_ljlook[3]); else snprintf(bn, sizeof bn, "the raster's own");
-                    fprintf(stderr, "lightsjson: %s - the room's look: shadows x%.2f, painted shading %.2f, smooth edges up to %.0f deg, bounce %s%s%c",
-                            s_lj_room, s_ljlook[0], s_ljlook[1], s_ljlook[2], bn, rl_look_env() ? "" : " - not used (DC_ROOM_RELIGHT_LOOK=0)", 10);
+                    if (s_ljlook[5] >= 0.f) snprintf(bc, sizeof bc, "%d", (int)(s_ljlook[5] + 0.5f)); else snprintf(bc, sizeof bc, "the raster's own");
+                    if (s_ljbase_own & ~s_ljown & 63u)    /* 14.12.2026; 16.12 - и bounces */
+                        snprintf(bs, sizeof bs, "; the numbers the room does not set itself - the base of all rooms %s (DC_LIGHTS_BASE=0 - not read)", bpath);
+                    fprintf(stderr, "lightsjson: %s - the room's look: shadows x%.2f, painted shading %.2f, smooth edges up to %.0f deg, bounce %s, bounces %s, ambient x%.2f%s%s%c",
+                            s_lj_room, s_ljlook[0], s_ljlook[1], s_ljlook[2], bn, bc, s_ljlook[4], bs,
+                            rl_look_env() ? "" : " - not used (DC_ROOM_RELIGHT_LOOK=0)", 10);
+                }
+                if (relit_f && s_lje_n)               /* 14.12.2026 */
+                    fprintf(stderr, "lightsjson: %s - %d emissive area(s): those texels glow under the room's own light (DC_LIGHTS_EMISSIVE=0 - none)%c",
+                            s_lj_room, s_lje_n, 10);
+                if (relit_f && lj_dir_area_on()) {    /* 20.12.2026 (S170, S173): место и область направленных */
+                    char da[700] = "";
+                    int nda = 0, at = 0;
+                    for (int k = 0; k < s_ljd_n && at < (int)sizeof da - 160; k++) {
+                        const LjDir *Q = &s_ljd[k];
+                        if (!Q->from && !Q->zone) continue;
+                        at += snprintf(da + at, sizeof da - (size_t)at, "%s#%d%s", nda ? "; " : "", k + 1, Q->on ? "" : " (off)");
+                        if (Q->from) at += snprintf(da + at, sizeof da - (size_t)at, " from its place %.0f %.0f %.0f", Q->pos[0], Q->pos[1], Q->pos[2]);
+                        if (Q->zone == 1) at += snprintf(da + at, sizeof da - (size_t)at, " box x %.0f..%.0f y %.0f..%.0f z %.0f..%.0f",
+                                                         Q->zb[0], Q->zb[3], Q->zb[1], Q->zb[4], Q->zb[2], Q->zb[5]);
+                        else if (Q->zone == 2) at += snprintf(da + at, sizeof da - (size_t)at, " sphere %.0f %.0f %.0f r %.0f", Q->zb[0], Q->zb[1], Q->zb[2], Q->zb[3]);
+                        nda++;
+                    }
+                    if (nda)
+                        fprintf(stderr, "lightsjson: %s - %d directional light(s) with a place or an area: %s - beyond its place and outside its area no light of it on the characters and the moving places either (DC_LIGHTS_DIR_AREA=0 - everywhere)%c", s_lj_room, nda, da, 10);
                 }
                 fprintf(stderr, "lightsjson: %s - read %s%s: %d point light(s)%s, %d directional (DC_LIGHTS_JSON=0 - not read)%s%c",
                         s_lj_room, path, src == 2 ? " (the RoomBake's: the mod has no lights.json of the room; DC_LIGHTS_BAKE=0 - not read)" : "",
@@ -25666,9 +27985,161 @@ static void lj_sync(void) {
             }
             free(js);
         }
-        if (f) fclose(f);
+        if (f) dc_sf_close(f);
     } else if (was) fprintf(stderr, "lightsjson: %s - no lights.json (neither the mod's nor the RoomBake's), the lamps as in the game's table%c", s_lj_room, 10);
     lj_apply();
+}
+/* 16.12.2026 вечер (готовые карты света Full студии, gpu_vk_raster.cpp dc_lmst_pick): файл ламп комнаты r - тот же выбор, что у
+ * lj_sync (lights.json вида модов, иначе RoomBake\\lights; свой свет комнаты - тот же relit), но без чтения в lj_*: номера карты
+ * студии модели нужны в первом же кадре комнаты, а lj_sync читает её файл позже в кадре (после загрузки сейва первый кадр брал
+ * прежнюю карту игры). w: 1 - мода, 2 - RoomBake; sha1 байтов файла и базы "look" (20 нулей - базы нет); gen +1 на каждую смену.
+ * Файлы перечитываются, только если сменились путь, время или размер. 0 - своего света у комнаты нет */
+typedef struct { int room, w, ok; char path[600], bpath[600]; long long mt, sz, bmt, bsz; unsigned char sha[20], bsha[20]; unsigned gen; } LjPeek;
+static LjPeek s_ljpk = { -1, 0, 0, "", "", -2, -2, -2, -2, { 0 }, { 0 }, 0u };
+static int lj_attr(const char *p, long long *mt, long long *sz) { return dc_store_stat(p, mt, sz); }
+int dc_relight_file_state(int r, int *w, const char **path, const unsigned char **sha, const unsigned char **bsha, unsigned *gen) {
+    extern const char *dc_mods_dir(void);
+    if (!lj_on() || !rl_env_on() || r <= 0) return 0;
+    static unsigned g0 = 0; const unsigned g1 = dc_store_gen();      /* 25.12.2026: the files are the same - so is the answer */
+    if (s_ljpk.room == r && g0 == g1) { if (!s_ljpk.ok) return 0; *w = s_ljpk.w; *path = s_ljpk.path; *sha = s_ljpk.sha; *bsha = s_ljpk.bsha; *gen = s_ljpk.gen; return 1; }
+    g0 = g1;
+    const char *mods = dc_mods_dir();
+    char nm[16];                                   /* r - код комнаты (0x10D), не номер библиотеки, что берёт dc_room_name */
+    snprintf(nm, sizeof nm, "ST%03X", (unsigned)r);
+    char fp[600] = ""; int src = 0; long long mt = -1, sz = -1;
+    for (int k = 1; k <= 2 && !src; k++) {
+        if (k == 1) { if (!mods) continue; snprintf(fp, sizeof fp, "%srooms\\%s\\lights.json", mods, nm); }
+        else { if (!lj_bake_on()) continue; snprintf(fp, sizeof fp, "%s\\%s.json", lj_bake_dir(), nm); }
+        if (lj_attr(fp, &mt, &sz)) src = k;
+    }
+    if (!src) fp[0] = 0;
+    char bp[600]; long long bmt = -1, bsz = -1;
+    lj_base_find(mods, bp, sizeof bp, &bmt, &bsz);
+    LjPeek *P = &s_ljpk;
+    if (!(P->room == r && P->w == src && !strcmp(P->path, fp) && P->mt == mt && P->sz == sz && !strcmp(P->bpath, bp) && P->bmt == bmt && P->bsz == bsz)) {
+        P->room = r; P->w = src; snprintf(P->path, sizeof P->path, "%s", fp); P->mt = mt; P->sz = sz;
+        snprintf(P->bpath, sizeof P->bpath, "%s", bp); P->bmt = bmt; P->bsz = bsz; P->ok = 0; P->gen++;
+        memset(P->sha, 0, sizeof P->sha); memset(P->bsha, 0, sizeof P->bsha);
+        if (src && sz > 0 && sz < (8ll << 20)) {
+            DcSF *f = dc_sf_open(fp, "rb");
+            char *js = f ? (char *)malloc((size_t)sz + 1) : NULL;
+            if (js) {
+                const size_t got = dc_sf_read(js, 1, (size_t)sz, f);
+                js[got] = 0;
+                char fs[32] = "", mb[48] = "";
+                const char *fm = bkj_get(js, "format"), *mv = bkj_get(js, "made_by");
+                const int mb_ok = mv && bkj_str(mv, mb, sizeof mb);
+                const int auto_f = (mb_ok && !strcmp(mb, "DinoCrisisME auto-types")) ? 1 : 0;
+                const char *ae = getenv("DC_LIGHTS_AUTO");
+                const int auto_on = (ae && *ae == '0') ? 0 : 1;
+                const int relit_f = (src == 2 && mb_ok) ? (!strcmp(mb, "DinoCrisisME auto-light") ? 1 : !strcmp(mb, "DinoCrisisME Studio") ? 2 : 0)
+                                  : (src == 1 && !auto_f && rl_mods_on()) ? 3 : 0;   /* как lj_sync */
+                const int fmt_ok = !(fm && bkj_str(fm, fs, sizeof fs) && strncmp(fs, "dc-lights-", 10));
+                if (fmt_ok && !(auto_f && !auto_on) && relit_f) { dc_sha1_20(js, got, P->sha); P->ok = 1; }
+                free(js);
+            }
+            if (f) dc_sf_close(f);
+            if (P->ok && bp[0] && bsz > 0 && bsz < (1ll << 20)) {
+                DcSF *fb = dc_sf_open(bp, "rb");
+                char *bj = fb ? (char *)malloc((size_t)bsz) : NULL;
+                if (bj) { const size_t got = dc_sf_read(bj, 1, (size_t)bsz, fb); dc_sha1_20(bj, got, P->bsha); free(bj); }
+                if (fb) dc_sf_close(fb);
+            }
+        }
+    }
+    if (!P->ok) return 0;
+    *w = P->w; *path = P->path; *sha = P->sha; *bsha = P->bsha; *gen = P->gen;
+    return 1;
+}
+const char *dc_relight_bake_dir(void) { return lj_bake_dir(); }   /* RoomBake\lights (DC_LIGHTS_BAKE_DIR) */
+/* 16.12.2026 ночь (карта студии - при входе, gpu_vk_raster.cpp lmst_prefetch_tick): путь готовой карты комнаты r - тот же выбор файла
+ * ламп, что у dc_relight_file_state (lights.json вида модов, иначе RoomBake\lights), без чтения файла; 0 - файла ламп нет */
+int dc_relight_map_path(int r, char *out, int cap) {
+    extern const char *dc_mods_dir(void);
+    if (!out || cap <= 0 || !lj_on() || !rl_env_on() || r <= 0) return 0;
+    const char *mods = dc_mods_dir();
+    char nm[16], fp[600];
+    long long mt = -1, sz = -1;
+    snprintf(nm, sizeof nm, "ST%03X", (unsigned)r);
+    if (mods) {
+        snprintf(fp, sizeof fp, "%srooms\\%s\\lights.json", mods, nm);
+        if (lj_attr(fp, &mt, &sz)) { snprintf(out, (size_t)cap, "%srooms\\%s\\light.dclm", mods, nm); return 1; }
+    }
+    if (lj_bake_on()) {
+        snprintf(fp, sizeof fp, "%s\\%s.json", lj_bake_dir(), nm);
+        if (lj_attr(fp, &mt, &sz)) { snprintf(out, (size_t)cap, "%s\\%s.dclm", lj_bake_dir(), nm); return 1; }
+    }
+    return 0;
+}
+/* 25.12.2026 (gpu_vk_lampride.inl, at the start of the game): the lights file of a room and its light map - the same choice, whatever Lighting is now. 0 - the room has no light of its own */
+int dc_relight_room_files(int r, char *lights, char *map, int cap) {
+    extern const char *dc_mods_dir(void);
+    if (r <= 0 || !lj_env() || !rl_env_on()) return 0;
+    const char *mods = dc_mods_dir(); long long mt = -1, sz = -1;
+    if (mods) {
+        snprintf(lights, (size_t)cap, "%srooms\\ST%03X\\lights.json", mods, (unsigned)r);
+        if (lj_attr(lights, &mt, &sz)) { snprintf(map, (size_t)cap, "%srooms\\ST%03X\\light.dclm", mods, (unsigned)r); return 1; }
+    }
+    if (lj_bake_on()) {
+        snprintf(lights, (size_t)cap, "%s\\ST%03X.json", lj_bake_dir(), (unsigned)r);
+        if (lj_attr(lights, &mt, &sz)) { snprintf(map, (size_t)cap, "%s\\ST%03X.dclm", lj_bake_dir(), (unsigned)r); return 1; }
+    }
+    return 0;
+}
+/* ... and its lamps as the law of dc_lampride.h asks for them: the middle, a capsule's axis and half; key - "ride" of the lamp (the studio's S193): 0 - by the rule, 1 - "no", it stays, 2 - on the piece gp
+ * at the place at. How many */
+typedef struct { float c[3], ax[3], half; int key; unsigned gp; int at[3]; float size; } DcFileLamp;      /* size - the radius of a point lamp's body, a spot has none (the studio's S197) */
+/* 25.12.2026 (the studio's S197, lights.cpp glow_class): on which polygons of a room the emissive areas of its lights file glow - the page and the palette of the area, its rectangle over the texels of the polygon
+ * (of its first three corners, as the studio asks); an area with "polys" - on the picked ones alone. ram - a memory with the room's block at its place, rec, nv - the record and the corners of each
+ * polygon, glow[n] - 1. How many. DC_LAMP_GLOW=0 - none */
+int dc_relight_file_glow(const char *path, const uint8_t *ram, const uint32_t *rec, const uint8_t *nv, int n, uint8_t *glow) {
+    if (!path || !ram || !rec || !nv || !glow || n <= 0) return 0;
+    memset(glow, 0, (size_t)n);
+    const char *v = getenv("DC_LAMP_GLOW"); if (v && *v == '0') return 0;
+    long len = 0; char *js = bk_read(path, &len); if (!js) return 0;
+    LjEm *E = (LjEm *)calloc(LJ_EM_MAX, sizeof *E); uint32_t *adr = (uint32_t *)malloc((size_t)LJ_EM_POLYS * sizeof *adr);
+    const int ne = E && adr ? lj_em_read(js, E) : 0; int on = 0, lost = 0; free(js);
+    for (int k = 0; k < ne; k++) {
+        const LjEm *m = &E[k]; const int na = m->only ? lj_em_records(ram, m, adr, &lost) : 0, deep = ((m->tp >> 7) & 3) == 2;
+        for (int i = 0; i < n; i++) {
+            const int q = nv[i] == 4; const uint32_t r = rec[i] & 0x1FFFFFu;
+            if (glow[i] || r < 0x100000u || r + (q ? 52u : 40u) > 0x200000u) continue;
+            const uint8_t *p = ram + r; const uint16_t tp = rrm_u16(p, q ? 32u : 24u), cl = rrm_u16(p, q ? 34u : 26u);
+            if (!(p[q ? 39 : 31] & 4) || tp == 0xFFFFu || (tp & 0x19F) != (m->tp & 0x19F) || (!deep && cl != (uint16_t)m->clut)) continue;
+            int u0 = 255, u1 = 0, v0 = 255, v1 = 0;
+            for (int c = 0; c < 3; c++) { const int u = p[c * 8 + 6], w = p[c * 8 + 7]; if (u < u0) u0 = u; if (u > u1) u1 = u; if (w < v0) v0 = w; if (w > v1) v1 = w; }
+            if (!(m->r[0] < (float)(u1 + 1) && m->r[2] > (float)u0 && m->r[1] < (float)(v1 + 1) && m->r[3] > (float)v0)) continue;
+            if (m->only && !(na > 0 && bsearch(&r, adr, (size_t)na, sizeof *adr, lj_em_u32_cmp))) continue;
+            glow[i] = 1; on++;
+        }
+    }
+    for (int k = 0; k < ne; k++) free(E[k].po);
+    free(E); free(adr); return on;
+}
+int dc_relight_file_lamps(const char *path, DcFileLamp *out, int cap) {
+    long n = 0; char *js = bk_read(path, &n); if (!js) return 0;
+    const char *arr = bkj_get(js, "lights"), *p, *o; int k = 0;
+    if (arr && *arr == '[') for (p = arr; k < cap && (o = bkj_next(&p));) {
+        if (*o != '{') continue;
+        char ty[16] = "", sh[16] = "", rs[16] = ""; const char *v = bkj_get(o, "type"), *g;
+        if (!v || !bkj_str(v, ty, sizeof ty)) continue;
+        const int spot = !strcmp(ty, "spot"); if (!spot && strcmp(ty, "point")) continue;
+        DcFileLamp *L = &out[k++]; memset(L, 0, sizeof *L); lj_vecn(o, "pos", L->c, 3);
+        for (int q = 0; q < 3; q++) { L->c[q] = roundf(L->c[q]); if (L->c[q] < -32768.f) L->c[q] = -32768.f; if (L->c[q] > 32767.f) L->c[q] = 32767.f; }
+        float len = lj_num(o, "length", 0.f), tr[2] = { 0.f, 0.f }; if (!(len > 0.f)) len = 0.f; if (len > 60000.f) len = 60000.f;
+        if (!spot && len >= 1.f && (v = bkj_get(o, "shape")) != NULL && bkj_str(v, sh, sizeof sh) && !strcmp(sh, "capsule")) {
+            lj_vecn(o, "turn", tr, 2); const float k1 = 0.017453293f, y = tr[0] * k1, pt = tr[1] * k1;
+            L->half = 0.5f * len; L->ax[0] = cosf(pt) * sinf(y); L->ax[1] = -sinf(pt); L->ax[2] = cosf(pt) * cosf(y);
+        }
+        if (!spot) { const float z = lj_num(o, "size", 0.f); L->size = z >= 1.f ? (float)(int)(z < 60000.f ? z : 60000.f) : 0.f; }
+        if ((v = bkj_get(o, "ride"))) {
+            if (*v == '"') { if (bkj_str(v, rs, sizeof rs) && !strcmp(rs, "no")) L->key = 1; }
+            else if (*v == '{' && (g = bkj_get(v, "gp")) && *g == '"' && bkj_str(g, rs, sizeof rs)) {
+                float a[3] = { 0.f, 0.f, 0.f }; lj_vecn(v, "at", a, 3); L->key = 2; L->gp = (unsigned)strtoul(rs, NULL, 16) & 0x1FFFFFu; for (int q = 0; q < 3; q++) L->at[q] = (int)a[q];
+            }
+        }
+    }
+    free(js); return k;
 }
 /* 10.11.2026 RELIGHT: свет комнаты из её файла - для растра (gpu_vk_raster.cpp lm_relight_frame), как его собирает вид Lit студии
  * (lights_build + litAt): ambient - сумма включённых (каждый 0..255, всего до 255) / 256; направленных - 2 места таблицы (помеченные
@@ -25685,7 +28156,14 @@ int dc_relight_lights(int *st, float *amb3, float *dir12, int *ndir, float *lamp
     if (st) *st = (int)sv;
     unsigned h = 2166136261u;
 #define RL_H(x) do { float hv_ = (float)(x); unsigned hb_; memcpy(&hb_, &hv_, 4); h = (h ^ hb_) * 16777619u; } while (0)
-    for (int q = 0; q < 3; q++) { amb3[q] = (s_lja[q] > 255.f ? 255.f : s_lja[q]) / 256.f; RL_H(amb3[q]); }
+    /* 14.12.2026: × ambient "look" комнаты или базы (студия ui_lights.cpp: job.amb *= look.ambient); 1 - подпись как была */
+    const float am = lj_amb_mul();
+    for (int q = 0; q < 3; q++) { amb3[q] = (s_lja[q] > 255.f ? 255.f : s_lja[q]) / 256.f * am; RL_H(amb3[q]); }
+    {   /* 14.12.2026: области emissive - в подпись карты (их строка уходит на видеокарту с ней, gpu_vk_raster.cpp rl_em_row) */
+        float em[LJ_EM_MAX * 12];
+        const int ne = dc_relight_emissive(em, LJ_EM_MAX);
+        if (ne > 0) { h = (h ^ 0x454D4953u) * 16777619u; for (int i = 0; i < ne * 12; i++) RL_H(em[i]); }
+    }
     int s0 = -1, s1 = -1;
     for (int k = 0; k < s_ljd_n; k++) { if (s_ljd[k].slot == 1 && s0 < 0) s0 = k; else if (s_ljd[k].slot == 2 && s1 < 0) s1 = k; }
     for (int k = 0; k < s_ljd_n; k++) {
@@ -25703,6 +28181,11 @@ int dc_relight_lights(int *st, float *amb3, float *dir12, int *ndir, float *lamp
             D[q] = c / 32.f; D[3 + q] = v / 4096.f;
         }
         for (int q = 0; q < 6; q++) RL_H(D[q]);
+        if (s_ljd[k].from || s_ljd[k].zone) {                           /* 20.12.2026 (S170, S173): место и область - в подписи; без них как было */
+            h = (h ^ 0x44415245u) * 16777619u;
+            RL_H(s_ljd[k].from); for (int q = 0; q < 3; q++) RL_H(s_ljd[k].from ? s_ljd[k].pos[q] : 0.f);
+            RL_H(s_ljd[k].zone); for (int q = 0; q < 6; q++) RL_H(s_ljd[k].zone ? s_ljd[k].zb[q] : 0.f);
+        }
         nd++;
     }
     if (ndir) *ndir = nd;
@@ -25749,6 +28232,17 @@ int dc_relight_lights(int *st, float *amb3, float *dir12, int *ndir, float *lamp
                 }
             }
             for (int q = 0; q < 28; q++) RL_H(o[q]);
+            /* 16.12.2026 (студия S152, S153): прожектор с гранью больше 1 м печётся по-новому (gpu_vk_raster.cpp rl_face_big: коробка
+             * своего тела - грань и слой у неё, тени - с части грани под лучом, обе стороны двустороннего) - соль в подписи его карты:
+             * такие карты печёт новый код, остальные остаются (свет у них тот же до цифры). Граница - та же, что у rl_face_big */
+            if ((int)(o[7] + 0.5f) == 2) {
+                extern float dc_rl_face_big_min(void);
+                const float fb = dc_rl_face_big_min();
+                const float hx = fmaxf(0.f, o[25]) * 0.5f, hy = o[27] > 0.5f ? fmaxf(0.f, o[26]) * 0.5f : hx;
+                if (fb >= 0.f && (hx >= 1.f || hy >= 1.f) && fmaxf(o[25], o[27] > 0.5f ? o[26] : o[25]) * 0.5f > fb) {
+                    h = (h ^ 0x46424F58u) * 16777619u; RL_H(fb);
+                }
+            }
             n++;
         }
     {   /* 12.11.2026 (S38h): "look" не как было - в подписи карты (как было - подпись прежняя) */
@@ -25760,12 +28254,80 @@ int dc_relight_lights(int *st, float *amb3, float *dir12, int *ndir, float *lamp
     if (hash) *hash = h ? h : 1u;
     return n;
 }
+/* 20.12.2026 (студия S170 / S173, «Передай игре»): место и область направленных - тем же порядком, что их цвет и вектор у
+ * dc_relight_lights (dir12: помеченные dir1 / dir2, потом прочие; погашенные пропущены), по 12 чисел: from (1 - от своего места),
+ * место x y z, вид области (0 везде, 1 куб, 2 сфера), 6 чисел области (куб - низкий угол, высокий; сфера - середина, радиус, 0, 0),
+ * 0 (gpu_vk_raster.cpp rl_job_new -> LmMap::dpa). Возврат - сколько */
+int dc_relight_dir_area(float *out24) {
+    if (!out24) return 0;
+    memset(out24, 0, sizeof(float) * 24);
+    if (!lj_on() || !rl_env_on() || !s_lj_ok || !s_lj_relit) return 0;
+    int s0 = -1, s1 = -1;
+    for (int k = 0; k < s_ljd_n; k++) { if (s_ljd[k].slot == 1 && s0 < 0) s0 = k; else if (s_ljd[k].slot == 2 && s1 < 0) s1 = k; }
+    for (int k = 0; k < s_ljd_n; k++) {
+        if (k == s0 || k == s1) continue;
+        if (s0 < 0) s0 = k; else if (s1 < 0) s1 = k;
+    }
+    int nd = 0;
+    for (int s = 0; s < 2; s++) {
+        const int k = s ? s1 : s0;
+        if (k < 0 || !s_ljd[k].on) continue;
+        const LjDir *Q = &s_ljd[k];
+        float *a = out24 + nd * 12;
+        a[0] = Q->from ? 1.f : 0.f;
+        for (int q = 0; q < 3; q++) a[1 + q] = Q->from ? Q->pos[q] : 0.f;
+        a[4] = (float)Q->zone;
+        for (int q = 0; q < 6; q++) a[5 + q] = Q->zone ? Q->zb[q] : 0.f;
+        nd++;
+    }
+    return nd;
+}
+/* 20.12.2026 (2) (его слова через студию: «Тень персонажа от Луны — это как раз-таки directional light, который я делаю. Это одно
+ * и то же. И решаю, ставить мне Луну или нет я в студии»): в комнате, где на экране карта ЕГО света (lights.json студии в RoomBake -
+ * relit 2, или мода - 3), луна - его первый включённый направленный (тем же порядком, что у карты: dir1, dir2, прочие): есть - луна
+ * по его вектору ровно (без зажима наклона и без запасного), тень - только там, где этот свет есть (его область и место, dc_raster.frag
+ * moonGate); нет - луны нет, ни света, ни тени; в комнате вне списка неба его направленный - тоже луна. Комнаты без его света - как
+ * было. DC_MOON_HIS_DIR=0 - как было (список неба, направленный таблицы игры) */
+extern int dcvk_relight_shadow_room(float *amb);
+static int moon_his_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_MOON_HIS_DIR"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "shadow: in a room with the player's own light on the screen the moon is his directional light (the first switched on): its very way, its shadow only within its area and beyond its place; none switched on - no moon; a room out of the sky list with it - the moon too (DC_MOON_HIS_DIR=0 - the sky rooms and the game's table, as before): %s%c", v ? "on" : "off", 10);
+    }
+    return v;
+}
+/* 1 - его свет на экране и включённый направленный есть (m - вектор к свету как в файле, col - цвет); 0 - его свет, включённого нет;
+ * -1 - в этой комнате не его свет (луна - как было) */
+static int moon_his(float m[3], float col[3]) {
+    if (!moon_his_env() || !lj_on() || !rl_env_on() || !s_lj_ok || (s_lj_relit != 2 && s_lj_relit != 3)) return -1;
+    const char *nm = dc_room_name(dc_room_effective());
+    if (!nm || strcmp(nm, s_lj_room) != 0 || strncmp(s_lj_room, "ST", 2)) return -1;
+    const int scr = dcvk_relight_shadow_room(NULL);
+    if (scr < 0 || scr != (int)strtol(s_lj_room + 2, NULL, 16)) return -1;   /* на экране не карта его света этой комнаты */
+    int s0 = -1, s1 = -1;
+    for (int k = 0; k < s_ljd_n; k++) { if (s_ljd[k].slot == 1 && s0 < 0) s0 = k; else if (s_ljd[k].slot == 2 && s1 < 0) s1 = k; }
+    for (int k = 0; k < s_ljd_n; k++) {
+        if (k == s0 || k == s1) continue;
+        if (s0 < 0) s0 = k; else if (s1 < 0) s1 = k;
+    }
+    for (int s = 0; s < 2; s++) {
+        const int k = s ? s1 : s0;
+        if (k < 0 || !s_ljd[k].on) continue;
+        const float *d = s_ljd[k].dir;
+        if (d[0]*d[0] + d[1]*d[1] + d[2]*d[2] < 1.f) return 0;          /* первый включённый без вектора - света нет, луны нет */
+        for (int q = 0; q < 3; q++) { m[q] = d[q]; col[q] = s_ljd[k].col[q]; }
+        return 1;
+    }
+    return 0;
+}
 /* 09.11.2026: откуда луна - направленный 1 таблицы (как было); с lights.json студии ещё направленный 2, если первый погашен, и
  * направленный только из файла (третий и дальше, студия: «the table holds 2 directional lights»), если погашены оба. 0 - направленного
  * нет (своё направление луны); 1, 2 - слот таблицы, 3 - из файла */
 static int moon_dir_pick(float m[3], float col[3]) {
+    { const int h = moon_his(m, col); if (h >= 0) return h ? 4 : 0; }   /* 20.12.2026 (2): 4 - его направленный */
     if (s_gdir_on) { for (int q = 0; q < 3; q++) { m[q] = s_gdir[q]; col[q] = s_gdircol[q]; } return 1; }
-    if (!s_lj_ok) return 0;
+    if (!s_lj_ok || !lj_full()) return 0;                  /* 24.12.2026: Characters - the moon as it was without the file */
     if (s_gdir2_on) { for (int q = 0; q < 3; q++) { m[q] = s_gdir2[q]; col[q] = s_gdir2col[q]; } return 2; }
     int s0 = -1, s1 = -1;                                  /* слоты таблицы как у студии: помеченные dir1 / dir2, потом прочие */
     for (int k = 0; k < s_ljd_n; k++) { if (s_ljd[k].slot == 1 && s0 < 0) s0 = k; else if (s_ljd[k].slot == 2 && s1 < 0) s1 = k; }
@@ -25810,6 +28372,11 @@ static void glamp_read(void) {
     uint32_t ld = rrm_u32(ram, ctx + 348) & 0x1FFFFFu;
     if (!ld || ld + 36 > 0x200000u) return;
     s_glamp_addr = ld;
+    extern int dc_light_table_disc(void);
+    if (dc_light_mode() != 0 && dc_light_table_disc()) {      /* 29.12.2026, Shadows Only, Characters: the game reads the lamps of the disc, the shadows are thrown from those of the room's file */
+        extern const uint8_t *dc_light_table_file(uint32_t at); const uint8_t *f = dc_light_table_file(ld);
+        if (f) { ram = f; ld = 0u; }
+    }
     int n1 = (int)rrm_u16(ram, ld + 0), n2 = (int)rrm_u16(ram, ld + 2);
     if (glamp_check_on() && (n1 > GLAMP_MAX || n2 > GLAMP_MAX || n1 + n2 > GLAMP_MAX)) {
         static uint32_t bad = 0;
@@ -25855,6 +28422,7 @@ static void glamp_read(void) {
         }
         s_glamp_n++;
     }
+    if (dc_light_mode() != 0) { extern int dc_lamp_out_at(const float *p); for (int i = 0; i < s_glamp_n; i++) if (s_glamp[i].on && dc_lamp_out_at(s_glamp[i].p)) s_glamp[i].on = 0; }      /* 29.12.2026: out by the story */
     lj_apply();                                     /* 09.11.2026: форма из lights.json - лампам этой таблицы */
     {   /* 25.09 поздно: таблица сверяется каждый кадр — в журнал только при смене адреса или числа ламп */
         static uint32_t pl = 0; static int pn = -1;
@@ -25882,6 +28450,8 @@ static int glamp_refresh(void) {
     uint64_t h = 0xCBF29CE484222325ull;
 #define GL_FNV(x) (h = (h ^ (uint64_t)(x)) * 1099511628211ull)
     GL_FNV(ctx);
+    GL_FNV(dc_light_mode());                       /* 14.12.2026: сменился пункт Lighting - перечитать (формы из lights.json) */
+    { extern unsigned dc_lamp_out_bits(void); if (dc_light_mode() != 0) GL_FNV(dc_lamp_out_bits()); }      /* 29.12.2026: the story has put lamps out, or lit them */
     if (ctx + 352 <= 0x200000u) {
         const uint32_t ld = rrm_u32(ram, ctx + 348) & 0x1FFFFFu;
         GL_FNV(ld);
@@ -26212,6 +28782,8 @@ static uint64_t s_occ_frame = ~0ull;
  * этого показа, если dc_shadow_note разложил их камерой прошлого (первый кадр нового ракурса) */
 #define OCCV_MAX 16384
 static float s_occv[OCCV_MAX][3];
+static uint8_t s_occv_own[OCCV_MAX];       /* 26.12.2026: whose (dc_char_owner_of) */
+static int   s_ocl_own[OCC_CL], s_note_own = 0, s_left_own = 0;      /* s_left_own - 26.12.2026 (rl_left_casters): the owner of what the game draws of the room by itself */
 static int   s_occv_n = 0, s_occv_over = 0;
 
 static long s_occ_kind[3] = { 0, 0, 0 };     /* сколько вершин: [1] Регина, [2] прочие */
@@ -26235,9 +28807,19 @@ static int occ_gxz_on(void) {
     return s_ogxz;
 }
 
+/* ⭐ 26.12.2026, everywhere (his slot 6, ST109: "in the shot where the camera comes onto the dead dinosaur its shadow shakes badly"): A GROUP IS A CHARACTER, BY ITS OWNER. The groups were cut by place, vertex after vertex in the order of drawing, and the order follows the
+ * camera: a body that lies on the floor (over 2 m) fell into two or three groups, cut anew in every tick; the middle of the piece that owned a lamp's layer jumped 50..150 units, with it the lamp's patch and the whole shadow. The pool of the characters' polygons knows
+ * whose each one is (Regina, an entry of the creatures' table): one owner - one group, whole, however it lies and whatever is drawn first; it is nobody's fragment (DC_OCC_MERGE_FRAGS, DC_OCC_MERGE_HOLD are not asked) and keeps its number by the owner, not by the place. The
+ * parts past the frame's edge (sh_fit_groups) go to their owner the same way. Only a polygon without an owner goes by place, as before. DC_OCC_OWNER=0 - all by place, as before */
+static int occ_owner_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_OCC_OWNER"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "shadow: occluder groups - %s%c", v ? "one owner of the polygons (Regina, a creature) is one group, however it lies (DC_OCC_OWNER=0 - by place alone, as before)" : "by place alone (DC_OCC_OWNER=0), as before", 10); }
+    return v;
+}
 /* одна вершина заслонившего v (видовое пространство её кадра) -> комната матрицей M «видовое -> комната»: в габарит заслонивших
  * кадра и в свою группу (08.12.2026: вынесено из dc_shadow_note - тем же путём кадр раскладывается заново, DC_OCC_REMAP) */
-static void occ_add(const float v[3], const float M[16]) {
+static void occ_add(const float v[3], const float M[16], int own) {
     /* ⭐ 18.09 вечер: габарит копим в координатах КОМНАТЫ. В видовых он
      * зависел от поворота камеры — вместе с ним «дышал» конус лампы, и
      * тень то обрезалась, то исчезала (игрок). Матрица — с прошлого кадра,
@@ -26253,15 +28835,19 @@ static void occ_add(const float v[3], const float M[16]) {
     s_occ_n++;
     /* и в свою группу: ближайшая, иначе новая (по горизонтали - occ_gxz_on) */
     const int gxz = occ_gxz_on();
-    int best = -1; float bd = 0.f;
-    for (int c = 0; c < s_ocl_cnt; c++) {
+    int best = -1, mine = 0; float bd = 0.f;
+    if (own > 0 && occ_owner_on()) {                        /* 26.12.2026: the group of its owner */
+        for (int c = 0; c < s_ocl_cnt; c++) if (s_ocl_own[c] == own) { best = c; break; }
+        mine = best >= 0 || s_ocl_cnt < OCC_CL;
+    } else own = 0;
+    if (!mine) for (int c = 0; c < s_ocl_cnt; c++) {
         float dx = s_ocl_c[c][0]-r3[0], dy = s_ocl_c[c][1]-r3[1], dz = s_ocl_c[c][2]-r3[2];
         float dd = dx*dx + (gxz ? 0.f : dy*dy) + dz*dz;
         if (best < 0 || dd < bd) { best = c; bd = dd; }
     }
-    if (best < 0 || (bd > 900.f*900.f && s_ocl_cnt < OCC_CL)) {
+    if (best < 0 || (!mine && bd > 900.f*900.f && s_ocl_cnt < OCC_CL)) {
         best = s_ocl_cnt++;
-        s_ocl_n[best] = 0;
+        s_ocl_n[best] = 0; s_ocl_own[best] = own;
         for (int k = 0; k < 3; k++) { s_ocl_c[best][k] = r3[k]; s_ocl_lo[best][k] = r3[k]; s_ocl_hi[best][k] = r3[k]; s_ocl_lowv[best][k] = v[k]; }
     }
     float nn = (float)(s_ocl_n[best] + 1);
@@ -26277,10 +28863,12 @@ static void occ_add(const float v[3], const float M[16]) {
 }
 
 void dc_shadow_note_k(const float *fx, const float *fy, const float *w, int kind, int semi) {
+    { extern int g_sw_char_own; s_note_own = kind == 1 ? 1 : kind == 2 ? (g_sw_char_own ? g_sw_char_own : s_left_own) : 0; }      /* 26.12.2026 (occ_owner_on) */
     if (kind >= 0 && kind < 3) s_occ_kind[kind]++;
     if (kind == 2) { if (semi >= 0) s_occ_semi++; if (w[0] < 1.5f) s_occ_now++; }
     void dc_shadow_note(const float *fx, const float *fy, const float *w);
     dc_shadow_note(fx, fy, w);
+    s_note_own = 0;
 }
 
 void dc_shadow_note(const float *fx, const float *fy, const float *w) {
@@ -26308,9 +28896,9 @@ void dc_shadow_note(const float *fx, const float *fy, const float *w) {
         s_occv_n = 0; s_occv_over = 0; }                            /* 08.12.2026: видовые вершины кадра (DC_OCC_REMAP) - заново */
     for (int i = 0; i < 3; i++) {
         float v[3] = { (fx[i] - ox) * w[i] / Hs, (fy[i] - oy) * w[i] / H, w[i] };
-        if (s_occv_n < OCCV_MAX) { s_occv[s_occv_n][0] = v[0]; s_occv[s_occv_n][1] = v[1]; s_occv[s_occv_n][2] = v[2]; s_occv_n++; }
+        if (s_occv_n < OCCV_MAX) { s_occv[s_occv_n][0] = v[0]; s_occv[s_occv_n][1] = v[1]; s_occv[s_occv_n][2] = v[2]; s_occv_own[s_occv_n] = (uint8_t)s_note_own; s_occv_n++; }
         else s_occv_over = 1;
-        if (s_v2r_ok) occ_add(v, s_v2r);                            /* без матрицы - как было: в габарит и группы не идут */
+        if (s_v2r_ok) occ_add(v, s_v2r, s_note_own);                            /* без матрицы - как было: в габарит и группы не идут */
     }
 }
 
@@ -26341,6 +28929,23 @@ static int ocl_merge_on(void) {
     }
     return v;
 }
+/* ⭐ 21.12.2026 (6) (his slot 11, ST202, the scene by the bed: "the shadows shake when the camera starts turning, almost at the start
+ * of the scene"). A GROUP OF ITS OWN STAYS ONE. A body whose count of vertices hovers about 400 (a character half out of the frame, half
+ * turned away) was a fragment on one tick (joined the nearest group) and a group on the next: the middle of the group it joined - the
+ * owner and the anchor of its lamps' layers - jumped 140 units tick by tick, and with it the light point of the relight lamp's face and
+ * the shadows (his copy, ring at 240 fps: the tick frames changed 3-7 times as much as the frames between on exactly those ticks). Now a
+ * group that was a group of its own in the last frame (a reference seen then - age 0 - nearest to it along the floor within 450 and
+ * nearer to it than to any other group) stays one down to 150 vertices; a fragment that was not becomes a group at 400, as before.
+ * DC_OCC_MERGE_HOLD=0 - every tick by 400, as before */
+static int ocl_hold_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_OCC_MERGE_HOLD"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "shadow: occluder groups - a group that was a group of its own in the last frame stays one down to 150 vertices: %s%c",
+                v ? "on (DC_OCC_MERGE_HOLD=0 - a fragment under 400 joins every tick, as before)" : "off (DC_OCC_MERGE_HOLD=0), as before", 10);
+    }
+    return v;
+}
 static int ocl_ids_on(void) {
     static int v = -1;
     if (v < 0) {
@@ -26355,6 +28960,7 @@ static int   s_ocl_merged = 0;                       /* сколько обры�
 static int   s_oid_next = 0;
 #define OREF_N 8                                     /* образец номеров: середины групп прошлых кадров, их номера и сколько кадров их нет */
 static float s_oref_c[OREF_N][3], s_obak_c[OREF_N][3];
+static int   s_oref_own[OREF_N], s_obak_own[OREF_N];    /* 26.12.2026 (occ_owner_on) */
 static int   s_oref_id[OREF_N], s_oref_age[OREF_N], s_oref_cnt = 0;
 static int   s_obak_id[OREF_N], s_obak_age[OREF_N], s_obak_cnt = 0;   /* образец, каким он был до этого кадра */
 static uint64_t s_oset_frame = ~0ull;
@@ -26364,14 +28970,14 @@ static void ocl_copy(int to, int from) {
         s_ocl_c[to][k] = s_ocl_c[from][k]; s_ocl_lo[to][k] = s_ocl_lo[from][k]; s_ocl_hi[to][k] = s_ocl_hi[from][k];
         s_ocl_lowv[to][k] = s_ocl_lowv[from][k];
     }
-    s_ocl_n[to] = s_ocl_n[from]; s_ocl_id[to] = s_ocl_id[from];
+    s_ocl_n[to] = s_ocl_n[from]; s_ocl_id[to] = s_ocl_id[from]; s_ocl_own[to] = s_ocl_own[from];
 }
 static void ocl_swap(int a, int b) {
-    float t3[4][3]; long tn = s_ocl_n[a]; int ti = s_ocl_id[a];
+    float t3[4][3]; long tn = s_ocl_n[a]; int ti = s_ocl_id[a]; const int to = s_ocl_own[a];
     for (int k = 0; k < 3; k++) { t3[0][k] = s_ocl_c[a][k]; t3[1][k] = s_ocl_lo[a][k]; t3[2][k] = s_ocl_hi[a][k]; t3[3][k] = s_ocl_lowv[a][k]; }
     ocl_copy(a, b);
     for (int k = 0; k < 3; k++) { s_ocl_c[b][k] = t3[0][k]; s_ocl_lo[b][k] = t3[1][k]; s_ocl_hi[b][k] = t3[2][k]; s_ocl_lowv[b][k] = t3[3][k]; }
-    s_ocl_n[b] = tn; s_ocl_id[b] = ti;
+    s_ocl_n[b] = tn; s_ocl_id[b] = ti; s_ocl_own[b] = to;
 }
 static float ocl_gap2(int a, int b) {                /* зазор габаритов групп по горизонтали (x, z), в квадрате */
     float g2 = 0.f;
@@ -26389,10 +28995,10 @@ static void ocl_settle(int trust) {
     if (s_oset_frame == s_occ_frame && s_oset_n == s_occ_n) return;          /* этот кадр уже разобран */
     if (s_oset_frame == s_occ_frame) {               /* тот же кадр, вершин прибавилось - образец, каким он был до этого кадра */
         s_oref_cnt = s_obak_cnt;
-        for (int r = 0; r < s_obak_cnt; r++) { s_oref_id[r] = s_obak_id[r]; s_oref_age[r] = s_obak_age[r]; for (int k = 0; k < 3; k++) s_oref_c[r][k] = s_obak_c[r][k]; }
+        for (int r = 0; r < s_obak_cnt; r++) { s_oref_own[r] = s_obak_own[r]; s_oref_id[r] = s_obak_id[r]; s_oref_age[r] = s_obak_age[r]; for (int k = 0; k < 3; k++) s_oref_c[r][k] = s_obak_c[r][k]; }
     } else {
         s_obak_cnt = s_oref_cnt;
-        for (int r = 0; r < s_oref_cnt; r++) { s_obak_id[r] = s_oref_id[r]; s_obak_age[r] = s_oref_age[r]; for (int k = 0; k < 3; k++) s_obak_c[r][k] = s_oref_c[r][k]; }
+        for (int r = 0; r < s_oref_cnt; r++) { s_obak_own[r] = s_oref_own[r]; s_obak_id[r] = s_oref_id[r]; s_obak_age[r] = s_oref_age[r]; for (int k = 0; k < 3; k++) s_obak_c[r][k] = s_oref_c[r][k]; }
     }
     s_oset_frame = s_occ_frame; s_oset_n = s_occ_n;
     if (s_ocl_cnt > OCC_CL) s_ocl_cnt = OCC_CL;
@@ -26400,10 +29006,30 @@ static void ocl_settle(int trust) {
     s_ocl_merged = 0;
     if (ocl_merge_on()) {
         unsigned tried = 0u;                         /* обрывки, которым слиться не с кем */
+        unsigned hold = 0u;                          /* 21.12.2026 (6): группы прошлого кадра (ocl_hold_on) - не обрывки */
+        if (ocl_hold_on() && ocl_ids_on())
+            for (int c = 0; c < s_ocl_cnt; c++) {
+                if (s_ocl_n[c] >= 400 || s_ocl_n[c] < 150) continue;
+                int br = -1; float bd = 450.f * 450.f;
+                for (int r = 0; r < s_oref_cnt; r++) {
+                    if (s_oref_age[r] != 0) continue;
+                    const float dx = s_ocl_c[c][0] - s_oref_c[r][0], dz = s_ocl_c[c][2] - s_oref_c[r][2];
+                    const float d = dx * dx + dz * dz;
+                    if (d <= bd) { bd = d; br = r; }
+                }
+                if (br < 0) continue;
+                int mine = 1;
+                for (int c2 = 0; c2 < s_ocl_cnt && mine; c2++) {
+                    if (c2 == c) continue;
+                    const float dx = s_ocl_c[c2][0] - s_oref_c[br][0], dz = s_ocl_c[c2][2] - s_oref_c[br][2];
+                    if (dx * dx + dz * dz < bd) mine = 0;
+                }
+                if (mine) hold |= 1u << c;
+            }
         for (;;) {
             int src = -1;
             for (int c = 0; c < s_ocl_cnt; c++)
-                if (!((tried >> c) & 1u) && s_ocl_n[c] < 400 && (src < 0 || s_ocl_n[c] < s_ocl_n[src])) src = c;
+                if (s_ocl_own[c] <= 0 && !((tried >> c) & 1u) && !((hold >> c) & 1u) && s_ocl_n[c] < 400 && (src < 0 || s_ocl_n[c] < s_ocl_n[src])) src = c;
             if (src < 0) break;
             int dst = -1; float bg = 0.f;
             for (int c = 0; c < s_ocl_cnt; c++) {
@@ -26420,23 +29046,28 @@ static void ocl_settle(int trust) {
                 if (s_ocl_lo[b][k] < s_ocl_lo[a][k]) s_ocl_lo[a][k] = s_ocl_lo[b][k];
                 if (s_ocl_hi[b][k] > s_ocl_hi[a][k]) s_ocl_hi[a][k] = s_ocl_hi[b][k];
             }
-            s_ocl_n[a] += s_ocl_n[b];
+            s_ocl_n[a] += s_ocl_n[b]; s_ocl_own[a] = s_ocl_own[dst];
             for (int c = b; c + 1 < s_ocl_cnt; c++) ocl_copy(c, c + 1);
             s_ocl_cnt--;
             tried = (tried & ((1u << b) - 1u)) | ((tried >> (b + 1)) << b);
             tried &= ~(1u << a);
+            { const unsigned hd = (hold >> dst) & 1u;   /* 21.12.2026 (6): слитая держится, если держалась та, к которой слились */
+              hold = (hold & ((1u << b) - 1u)) | ((hold >> (b + 1)) << b);
+              hold = (hold & ~(1u << a)) | (hd << a); }
             s_ocl_merged++;
         }
     }
     if (ocl_ids_on()) {
         unsigned uc = 0u, ur = 0u; int mref[OCC_CL];
         for (int c = 0; c < OCC_CL; c++) mref[c] = -1;
+        for (int c = 0; c < s_ocl_cnt; c++) if (s_ocl_own[c] > 0)      /* 26.12.2026: a character - by its owner, wherever it is */
+            for (int r = 0; r < s_oref_cnt; r++) if (s_oref_own[r] == s_ocl_own[c] && !((ur >> r) & 1u)) { s_ocl_id[c] = s_oref_id[r]; mref[c] = r; uc |= 1u << c; ur |= 1u << r; break; }
         for (;;) {                                   /* пары «группа - группа образца», от самой близкой */
             int bc = -1, br = -1; float bd = 1200.f * 1200.f;
             for (int c = 0; c < s_ocl_cnt; c++) {
-                if ((uc >> c) & 1u) continue;
+                if (((uc >> c) & 1u) || s_ocl_own[c] > 0) continue;
                 for (int r = 0; r < s_oref_cnt; r++) {
-                    if ((ur >> r) & 1u) continue;
+                    if (((ur >> r) & 1u) || s_oref_own[r] > 0) continue;
                     const float dx = s_ocl_c[c][0] - s_oref_c[r][0], dz = s_ocl_c[c][2] - s_oref_c[r][2];
                     const float d = dx * dx + dz * dz;
                     if (d <= bd) { bd = d; bc = c; br = r; }
@@ -26460,13 +29091,13 @@ static void ocl_settle(int trust) {
                 if (s_oref_cnt < OREF_N) r = s_oref_cnt++;
                 else for (int q = 0; q < OREF_N; q++) if (s_oref_age[q] > 0 && (r < 0 || s_oref_age[q] > s_oref_age[r])) r = q;
                 if (r < 0) continue;
-                s_oref_id[r] = s_ocl_id[c]; s_oref_age[r] = 0;
+                s_oref_id[r] = s_ocl_id[c]; s_oref_age[r] = 0; s_oref_own[r] = s_ocl_own[c];
                 for (int k = 0; k < 3; k++) s_oref_c[r][k] = s_ocl_c[c][k];
             }
             int w = 0;                               /* кого нет дольше 12 кадров - вон */
             for (int r = 0; r < s_oref_cnt; r++) {
                 if (s_oref_age[r] > 12) continue;
-                if (w != r) { s_oref_id[w] = s_oref_id[r]; s_oref_age[w] = s_oref_age[r]; for (int k = 0; k < 3; k++) s_oref_c[w][k] = s_oref_c[r][k]; }
+                if (w != r) { s_oref_own[w] = s_oref_own[r]; s_oref_id[w] = s_oref_id[r]; s_oref_age[w] = s_oref_age[r]; for (int k = 0; k < 3; k++) s_oref_c[w][k] = s_oref_c[r][k]; }
                 w++;
             }
             s_oref_cnt = w;
@@ -26576,7 +29207,8 @@ enum { SHP_ON = 0, SHP_STR, SHP_SOFT, SHP_BIAS, SHP_FADE, SHP_SPREAD, SHP_RADK,
        SHP_V2, SHP_AMB, SHP_TEXMAX,                                               /* 27.09 (2): тени без зерна, доля света */
        SHP_MOON_CHR,                                                              /* 27.09 вечер: луна на персонажах без граней */
        SHP_EXT,                                                                   /* 19.10: тень и за радиусом лампы игры */
-       SHP_STABLE, SHP_MERGE_D, SHP_N };                                          /* 23.10: тени не зависят от того, где Регина */
+       SHP_STABLE, SHP_MERGE_D,                                                   /* 23.10: тени не зависят от того, где Регина */
+       SHP_POWER, SHP_N };                                                        /* 21.12.2026 (5): отладка - сила теней x1..x20 */
 typedef struct { const char *key; const char *env; float def, lo, hi; const char *hint; } ShPar;
 static const ShPar s_shp[SHP_N] = {
     /* ⭐ 18.09 вечер (игрок): по умолчанию ВЫКЛЮЧЕНО — игра выглядит как
@@ -26626,7 +29258,15 @@ static const ShPar s_shp[SHP_N] = {
      * работает»): см. «НОВЫЙ ПУТЬ ТЕНЕЙ» в dc_shadow_draw и «ТЕНИ БЕЗ ЗЕРНА» в gpu_vk_raster.cpp / dc_raster.frag */
     { "v2",        "DC_SHADOW_V2",       1.f, 0.f,   1.f,    "НОВЫЕ ТЕНИ: гладкие без зерна, полутень по размеру лампы, лампы складываются по доле света (0 — прежние)" },
     { "amb",       "DC_SHADOW_AMB",    0.1f, 0.f,   2.f,    "новые тени: общий свет комнаты рядом с лампами — больше: тень каждой лампы светлее" },
-    { "texmax",    "DC_SHADOW_TEXMAX", 800.f, 100.f, 6000.f, "новые тени: большая лампа-текстура (светящийся потолок) светит пятном над персонажем — полуось пятна, ед." },
+    /* ⭐ 21.12.2026 (5) (his slot 8, ST206, the 9 m strip: "inside the zone of the rectangle or the long capsule lamp the shadow shakes
+     * and falls apart into cubes"; "from a point lamp the shadow is concrete, you can tell the silhouette, it is clear the lamp shines
+     * and the shadow falls from it; from the rectangle and the long capsule lamps there is no such thing, they are broken"; on the x10
+     * walk with the patch of 150: "your last screen is quite normal, I like it"): THE PATCH 150, NOT 800. A big lamp (a face bigger than
+     * the patch, a glowing texture, a long capsule - cap_patch) casts from its part nearest to the character. With the patch's half
+     * axis 800 its softness was up to 9 copies of her silhouette along the strip, clipped by the windows and the seams of the cube map:
+     * straight edges and pieces that jumped as she walked. Now the patch is about a point lamp's source (soft 130): one clear silhouette
+     * cast across the lamp, the same along all of it. DC_SHADOW_TEXMAX=800 - as before */
+    { "texmax",    "DC_SHADOW_TEXMAX", 150.f, 100.f, 6000.f, "новые тени: большая лампа (грань, светящаяся текстура, длинная капсула) светит пятном у ближайшей к персонажу точки - полуось пятна, ед. (было 800)" },
     /* 27.09 вечер (игрок: «грани четкие видны вблизи - из-за включенных теней наших. При выключенных меня все устраивает и лица
      * вблизи гладкие»): лунный свет на персонаже шёл по плоской нормали полигона — каждый полигон своей ровной долей, лицо и
      * руки гранились (замер слот 11, ST10D: разница «луна светит / нет» — ровно мозаика полигонов). Теперь на персонаже он
@@ -26639,7 +29279,14 @@ static const ShPar s_shp[SHP_N] = {
     /* 23.10.2026 (игрок, слот 1, ST10D: «смотришь на Гейла, на тень под ним, и идёшь Региной вперёд и назад - тень меняется;
      * сделай, чтобы тени были стабильны на всей комнате»): см. «СТАБИЛЬНЫЕ ТЕНИ» перед dc_shadow_draw */
     { "stable",    "DC_SHADOW_STABLE",  1.f,    0.f, 1.f,    "тени не зависят от того, где Регина: группы ламп по их месту, слои - главным лампам каждого персонажа (0 - как было)" },
-    { "merge_d",   "DC_SHADOW_MERGE_D", 2000.f, 0.f, 8000.f, "при stable: лампы ближе этого к сильнейшей дают одну тень, единиц комнаты (merge 0 - у каждой своя)" },
+    /* 21.12.2026: the last entries carry their enum index ([SHP_...] =) - power stood before merge_d by mistake, and each
+     * read the other's value; an entry in the wrong place is now a compile error or lands on its own index */
+    [SHP_MERGE_D] = { "merge_d", "DC_SHADOW_MERGE_D", 2000.f, 0.f, 8000.f, "при stable: лампы ближе этого к сильнейшей дают одну тень, единиц комнаты (merge 0 - у каждой своя)" },
+    /* ⭐ 21.12.2026 (5) (игрок: «сделай в дебаг окне ... power настройку теней, чтобы я мог выставить там x10 и четко видеть все
+     * тени, которые падают от Регины ... динамических объектов»): ОТЛАДКА - СИЛА ТЕНЕЙ. Доля света, которую отнимает тень каждой
+     * лампы (и луны) от персонажей и того, что едет, умножается на power (не больше всего света): x10 - каждая тень видна чёрным
+     * пятном, слабая и дальняя тоже. 1 - как есть (по умолчанию); dc_raster.frag sps.z (gpu_vk_raster.cpp dcvk_shadow_power) */
+    [SHP_POWER] = { "power", "DC_SHADOW_POWER",   1.f,    1.f, 20.f,   "ОТЛАДКА: сила теней от персонажей и динамических объектов - во сколько раз больше света они отнимают (x10 - видна каждая тень; 1 - как есть; не сохраняется, после перезапуска снова 1)" },
 };
 static float s_shp_base[SHP_N];
 static int   s_shp_base_ok = 0;
@@ -26711,7 +29358,7 @@ static void shroom_load(void) {
         int room = 0; char key[32]; float val = 0.f;
         if (sscanf(line, "%d %31s %f", &room, key, &val) != 3) continue;
         for (int i = 0; i < SHP_N; i++)
-            if (!strcmp(key, s_shp[i].key)) {
+            if (i != SHP_POWER && !strcmp(key, s_shp[i].key)) {   /* 21.12.2026: power - debug, never from the file */
                 ShRoomPar *r = shroom_find(room, 1);
                 if (r) { r->v[i] = val; r->has[i] = 1; }
                 break;
@@ -26752,7 +29399,7 @@ static void shroom_save(void) {
     fprintf(f, "# shadows: per-room edits (the F8 panel). Line: <room> <parameter> <value>\n");
     for (int i = 0; i < s_shroom_n; i++)
         for (int k = 0; k < SHP_N; k++)
-            if (s_shroom[i].has[k])
+            if (s_shroom[i].has[k] && k != SHP_POWER)   /* 21.12.2026: power - debug, only for this run */
                 fprintf(f, "%d %s %.4f\n", s_shroom[i].room, s_shp[k].key, s_shroom[i].v[k]);
     fclose(f);
 }
@@ -26760,10 +29407,11 @@ static void shroom_save(void) {
 /* ⭐ 25.09 ночь — ОБЩИЙ ВЫКЛЮЧАТЕЛЬ ТЕНЕЙ (меню GRAPHICS -> Shadows, main.cpp; F8): 0 — ни теней от ламп, ни луны, диски
  * игры на месте (как в оригинале), поверх любых правок F8 и комнат */
 int g_dc_gfx_shadows = 1;
+extern int dc_light_mode(void);   /* 14.12.2026: gpu_vk_raster.cpp, GRAPHICS -> Lighting: 0 Original - теней нет, как в оригинале */
 /* действующее значение: комната -> общее */
 float dc_shadow_par(int i) {
     if (i < 0 || i >= SHP_N) return 0.f;
-    if (i == SHP_ON && !g_dc_gfx_shadows) return 0.f;
+    if (i == SHP_ON) { extern int dc_light_shadows(void); if (!dc_light_shadows()) return 0.f; }      /* 29.12.2026: Shadows Only - on whatever the row Shadows says */
     shp_base_init(); shroom_load();
     const ShRoomPar *r = shroom_find(dc_room_effective(), 0);
     if (r && r->has[i]) return r->v[i];
@@ -26971,6 +29619,7 @@ static int moon_light_room(int room) {   /* свет луны — только �
 }
 int dc_moon_now(void) {           /* луна в этой комнате: правка комнаты (F8) главнее списка комнат с небом */
     const int room = dc_room_effective();
+    { float hm[3], hc[3]; const int h = moon_his(hm, hc); if (h >= 0) return h; }   /* 20.12.2026 (2): его свет - решает его направленный */
     if (dc_shadow_par_room_has(SHP_MOON, room)) return dc_shadow_par(SHP_MOON) > 0.5f;
     return dc_shadow_par(SHP_MOON) > 0.5f && (moon_sky_room(room) || dir_shadow_room(room));
 }
@@ -27232,7 +29881,7 @@ typedef struct { int pass; int n; float v[SHX_MAXTRI][9]; unsigned char fl[SHX_M
                  uint16_t tuv[SHX_MAXTRI][3], ttp[SHX_MAXTRI], tcl[SHX_MAXTRI];
                  uint32_t tcol[SHX_MAXTRI][3], ttag[SHX_MAXTRI][3]; } ShxList;
 static ShxList *s_shx = NULL;
-static long s_shx_cnt[5];               /* за краем, спиной, промах пула, переполнение, не персонаж */
+static long s_shx_cnt[6];               /* за краем, спиной, промах пула, переполнение, не персонаж */
 /* ⭐ 10.12.2026 - ЧАСТИ ТЕЛ, КОТОРЫЕ ИГРА НЕ РИСУЕТ, - И В ОТРАЖЕНИЕ ПОЛА (слот 19, ST30A; игрок: «вне камеры не должны пропадать
  * источники света и так далее... Все должно отображаться всегда. Вот как ты с тенью сделал... Так и с отражениями надо ведь»).
  * Отражение пола (gpu_vk_raster.cpp fx_geom_pass, проход 2) строится из полигонов кадра: часть тела за краем кадра (раптор,
@@ -27434,11 +30083,80 @@ static void ev_note(CPUState *cpu, uint32_t prim, int emitted, uint32_t poolBase
     if (m < 0) s_ev_rb[s]++; else if (m == 0) s_ev_rz[s]++; else s_ev_rf[s]++;
 }
 static int sh_fit_dbg(void);                    /* 28.11.2026: DC_SHCAM_DBG (ниже, у подгонки карт ламп) */
+static ShxList *shx_list_of(int pass) {         /* the list of a pass; a new pass - in the place of the oldest */
+    if (!s_shx) { s_shx = (ShxList *)calloc(SHX_SLOTS, sizeof(ShxList)); if (!s_shx) return NULL; for (int i = 0; i < SHX_SLOTS; i++) s_shx[i].pass = -1; }
+    int o = 0;
+    for (int i = 0; i < SHX_SLOTS; i++) { if (s_shx[i].pass == pass) return &s_shx[i]; if (s_shx[i].pass < s_shx[o].pass) o = i; }
+    s_shx[o].pass = pass; s_shx[o].n = 0; return &s_shx[o];
+}
+static ShxList *shx_list_now(void) { extern int g_dc_pass_id; return shx_list_of(g_dc_pass_id); }      /* of the pass that is being built */
+/* 26.12.2026 (his slot 54, ST610: "the shadow of the boat ... when I turn the camera it breaks, it disappears gradually, by cubes"): A PIECE OF THE ROOM LEFT TO THE GAME CASTS WHOLE. The boat hangs on the water, its parts hang on the boat; a piece on
+ * a piece is drawn by the game itself, and the game sends only what the picture holds. So each polygon past the frame's edge was missing in the shadow maps of the lamps, and the maps themselves were fitted to what was left, cut by place into
+ * two or three groups that changed with every turn. Now such a piece goes into the list of what casts without being drawn (the same as the parts of the bodies past the edge) with all its polygons, by the place its chain of parents gives it in the room, and all
+ * the polygons without an owner in such a room are one group. Not where the scene lets the characters alone cast (dc_char_rule_now). DC_LEFT_CASTERS=0 - as before */
+static void rl_left_casters(const uint8_t *ram, uint32_t S, const float *D, const float *T) {
+    extern int g_dc_dma_pass, dc_orig_nogfx(void), dc_char_rule_now(void), dc_scene_our_room(void);
+    static int on = -1, last = -0x7FFFFFFF;
+    if (on < 0) { const char *e = getenv("DC_LEFT_CASTERS"); on = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "shadow: a piece of the room that hangs on another piece (the boat of ST610) is drawn by the game and casts whole, whatever of it the picture holds: %s (DC_LEFT_CASTERS=0 - only what is in the picture, as before)%c", on ? "on" : "off", 10); }
+    if (s_rl_target != 1 || g_dc_calc_on) return;
+    if (!on || s_rl_best_w <= 0 || dc_orig_nogfx() || dc_char_rule_now() || dc_shadow_par(SHP_ON) < 0.5f || dc_shadow_par(SHP_CHR_OFF) < 0.5f) { s_left_own = 0; return; }
+    const int again = last == g_dc_dma_pass, ours = bp_walk_on() && !dc_scene_our_room(); last = g_dc_dma_pass;
+    int np = 0, nt3 = 0, nat = 0; ShxList *L = NULL; int ndr = 0; extern uint32_t dc_pair_find(int pass, const int32_t rt[9], const int32_t tr[3]);
+    for (int k = 0; k < 36; k++) {
+        const uint32_t e = S + 0x7CDCu + 136u * (uint32_t)k; if (e + 136u > 0x200000u) break;
+        if ((rrm_u32(ram, e + 48u) & 3u) != 3u) continue;
+        const uint32_t gp = rrm_u32(ram, e + 60u) & 0x1FFFFFu; if (gp < 0x100000u || gp + 12u >= 0x200000u) continue;
+        int up = bp_parent_slot(ram, S, e); if (up < 0 || !(rrm_u32(ram, S + 0x7CDCu + 136u * (uint32_t)up + 48u) & 2u)) continue;
+        float P[3], M[9], a3[3], a9[9]; uint32_t ag;
+        if (ours && (bp_child_k(ram, S, k, a3, a9, &ag) || sg_pose_k(ram, S, k, a3, a9, &ag))) continue;      /* on a piece of ours: we draw it, with the room */
+        const uint32_t tri = rrm_u32(ram, gp) & 0x1FFFFFu, quad = rrm_u32(ram, gp + 4u) & 0x1FFFFFu; const int nt = rrm_u16(ram, gp + 8u), nq = rrm_u16(ram, gp + 10u);
+        if (nt + nq <= 0 || nt > 4000 || nq > 4000 || (nt && (tri < 0x100000u || tri + 40u * (uint32_t)nt > 0x200000u)) || (nq && (quad < 0x100000u || quad + 52u * (uint32_t)nq > 0x200000u))) continue;
+        bp_rot(rrm_s16(ram, e + 40u), rrm_s16(ram, e + 42u), rrm_s16(ram, e + 44u), M); for (int q = 0; q < 3; q++) P[q] = (float)rrm_s16(ram, e + 32u + 2u * (uint32_t)q);
+        for (int lv = 0; up >= 0 && lv < 6; lv++) {                /* its place in the room: through its parents */
+            const uint32_t ep = S + 0x7CDCu + 136u * (uint32_t)up; float Mp[9], Q[9], p2[3];
+            bp_rot(rrm_s16(ram, ep + 40u), rrm_s16(ram, ep + 42u), rrm_s16(ram, ep + 44u), Mp);
+            for (int q = 0; q < 3; q++) p2[q] = (float)rrm_s16(ram, ep + 32u + 2u * (uint32_t)q) + Mp[q * 3] * P[0] + Mp[q * 3 + 1] * P[1] + Mp[q * 3 + 2] * P[2];
+            bp_m3mul(Mp, M, Q); memcpy(M, Q, sizeof M); memcpy(P, p2, sizeof P); up = bp_parent_slot(ram, S, ep);
+        }
+        if (up != -1) continue;
+        np++;
+        if (again) continue;
+        if (!L && !(L = shx_list_of(g_dc_dma_pass))) return;
+        float R1[9], T1[3], R2[9], T2[3]; bp_m3mul(s_rl_best_R, M, R1);
+        for (int q = 0; q < 3; q++) T1[q] = s_rl_best_T[q] + s_rl_best_R[q * 3] * (P[0] - s_rl_best_P[0]) + s_rl_best_R[q * 3 + 1] * (P[1] - s_rl_best_P[1]) + s_rl_best_R[q * 3 + 2] * (P[2] - s_rl_best_P[2]);
+        bp_m3mul(D, R1, R2); for (int q = 0; q < 3; q++) T2[q] = D[q * 3] * T1[0] + D[q * 3 + 1] * T1[1] + D[q * 3 + 2] * T1[2] + T[q];
+        uint32_t ltag = 0u; const LeftAt *la = &s_left_at[g_dc_dma_pass & 1][k]; const int here = left_place_on() && la->pass == g_dc_dma_pass && la->tri == tri && la->quad == quad && la->nt == nt && la->nq == nq;
+        if (here) {                  /* 27.12.2026: where it is drawn; a piece all out of the picture the game does not send at all - by the table */
+            float Q2[9], q2[3]; memcpy(Q2, la->R, sizeof Q2); memcpy(q2, la->Tr, sizeof q2);
+            if (la->re) { bp_m3mul(la->Dn, la->R, Q2); for (int q = 0; q < 3; q++) q2[q] = la->Dn[q * 3] * la->Tr[0] + la->Dn[q * 3 + 1] * la->Tr[1] + la->Dn[q * 3 + 2] * la->Tr[2] + la->Tn[q]; }
+            memcpy(R2, Q2, sizeof R2); memcpy(T2, q2, sizeof T2); ltag = dc_pair_find(g_dc_dma_pass, la->rt, la->tr); nat++;
+        }
+        static const int TRI[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
+        for (int i = 0; i < nt + nq; i++) {
+            const int nv = i < nt ? 3 : 4; const uint32_t rec = i < nt ? tri + 40u * (uint32_t)i : quad + 52u * (uint32_t)(i - nt); float v[4][3];
+            if (ram[rec + 8u * (uint32_t)nv + 7u] & 2u) continue;  /* see-through */
+            if (here && i < 8000 && (la->drawn[i >> 5] >> (i & 31)) & 1u) { ndr++; continue; }      /* the game has it in the picture */
+            for (int c = 0; c < nv; c++) { const float m[3] = { (float)rrm_s16(ram, rec + 8u * (uint32_t)c), (float)rrm_s16(ram, rec + 8u * (uint32_t)c + 2u), (float)rrm_s16(ram, rec + 8u * (uint32_t)c + 4u) };
+                                           for (int q = 0; q < 3; q++) v[c][q] = R2[q * 3] * m[0] + R2[q * 3 + 1] * m[1] + R2[q * 3 + 2] * m[2] + T2[q]; }
+            for (int t = 0; t < nv - 2; t++) {
+                if (L->n >= SHX_MAXTRI) { s_shx_cnt[3]++; break; }
+                const int n = L->n++; nt3++;
+                for (int j = 0; j < 3; j++) { memcpy(&L->v[n][j * 3], v[TRI[t][j]], 12u); L->ttag[n][j] = ltag; }
+                L->fl[n] = 0; L->ck[n] = 17; L->ag[n] = 2; L->use[n] = 1;
+            }
+        }
+    }
+    s_left_own = np ? 17 : 0;
+    { static int said_r = -1; if (np && !again && said_r != s_bk_st) { said_r = s_bk_st; fprintf(stderr, "shadow: ST%03X - %d pieces of the room hang on other pieces: they cast whole, %d triangles (DC_LEFT_CASTERS=0 - as before)%c", (unsigned)s_bk_st, np, nt3, 10); }
+      static int said_d = -1; static long nd = 0; if (nat && !again && said_d != s_bk_st && ++nd > 60) { nd = 0; said_d = s_bk_st; fprintf(stderr, "shadow: ST%03X - %d of %d such pieces are in the picture, %d of their polygons drawn by the game, %d triangles more cast unseen%c", (unsigned)s_bk_st, nat, np, ndr, nt3, 10); } }
+}
 void pt_dc_poolprim_end(CPUState *cpu, uint32_t prim, uint32_t poolBase, int nv) {
     { extern int dc_burst_nodraw(void); if (dc_burst_nodraw()) { s_pp_acc_prim = 0; return; } }   /* 12.10: прогон пропуска */
     pp_dbg_note(cpu, prim, prim == s_pp_acc_prim, poolBase, nv);
     ev_note(cpu, prim, prim == s_pp_acc_prim, poolBase, nv);   /* 13.11: пропавшие враги - журнал (DC_ENEMY_VIS_LOG) */
-    if (prim == s_pp_acc_prim) { s_pp_acc_prim = 0; return; }   /* дошёл до пакета — нарисован, в карте и так */
+    const int cutn = prim == s_pp_acc_prim && s_pp_acc_cut && shx_whole_on();      /* 29.12.2026: drawn, but cut at the eye - whole into the list */
+    if (prim == s_pp_acc_prim && !cutn) { s_pp_acc_prim = 0; return; }   /* дошёл до пакета — нарисован, в карте и так */
     s_pp_acc_prim = 0;
     extern int g_dc_pass_id; extern int dc_orig_nogfx(void);   /* 28.09 (7): и в режиме O — тени персонажей целые */
     if (nv < 3 || nv > 4 || dc_orig_nogfx() || !pt_poolgeom_enabled()) return;
@@ -27460,7 +30178,7 @@ void pt_dc_poolprim_end(CPUState *cpu, uint32_t prim, uint32_t poolBase, int nv)
     const int back = mac0 < 0;
     const int w_sh = on_sh && (back ? on_back : on_off);
     int w_rf = back ? rf_back : rf_off;
-    if (!w_sh && !w_rf) return;
+    if (!w_sh && !w_rf) { return; }
     /* 10.12.2026: вид полигона для отражения - как его рисует сборщик: UV (T3: +8, +12, +6; T4: +8, +12, +16, +18), палитра
      * (+8 старшие), страница (+12 старшие), цвет вершины - таблица цветов после света игры (0x800C7400 = база пула + 0x640,
      * оба сборщика: g15 + номер вершины * 4); полупрозрачный (бит 1 кода) - не в отражение */
@@ -27516,18 +30234,7 @@ void pt_dc_poolprim_end(CPUState *cpu, uint32_t prim, uint32_t poolBase, int nv)
         if (!chr) { s_shx_cnt[4]++; return; }
         ck = (player || (c >= 0xB9280u && c < 0xB9300u)) ? 1
            : (c >= 0xB7ACCu && c < 0xB7ACCu + 16u * 608u && ((c - 0xB7ACCu) % 608u) == 0u) ? 2 + (int)((c - 0xB7ACCu) / 608u) : 0; }
-    if (!s_shx) {
-        s_shx = (ShxList *)calloc(SHX_SLOTS, sizeof(ShxList));
-        if (!s_shx) return;
-        for (int i = 0; i < SHX_SLOTS; i++) s_shx[i].pass = -1;
-    }
-    ShxList *L = NULL;
-    for (int i = 0; i < SHX_SLOTS; i++) if (s_shx[i].pass == g_dc_pass_id) { L = &s_shx[i]; break; }
-    if (!L) {                                   /* новый проход сборки — место самого старого */
-        int oi = 0;
-        for (int i = 1; i < SHX_SLOTS; i++) if (s_shx[i].pass < s_shx[oi].pass) oi = i;
-        L = &s_shx[oi]; L->pass = g_dc_pass_id; L->n = 0;
-    }
+    ShxList *L = shx_list_now(); if (!L) return;
     static const int TRI[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
     for (int tq = 0; tq < (nv == 4 ? 2 : 1); tq++) {
         if (L->n >= SHX_MAXTRI) { s_shx_cnt[3]++; break; }
@@ -27537,6 +30244,7 @@ void pt_dc_poolprim_end(CPUState *cpu, uint32_t prim, uint32_t poolBase, int nv)
         L->ck[L->n] = (unsigned char)ck;
         L->ag[L->n] = (unsigned char)((agv & 2) ? 1 : (agv & 1) ? 0 : 2);   /* 0 - легли куда игра, 1 - нет, 2 - не проверить */
         L->use[L->n] = (unsigned char)((w_sh ? 1 : 0) | (w_rf ? 2 : 0));
+        for (int j = 0; j < 3; j++) L->ttag[L->n][j] = ptg[TRI[tq][j]];   /* 21.12.2026 (6): метки кусков - и карте теней кадра с парами */
         if (w_rf) {
             for (int j = 0; j < 3; j++) { const int s = TRI[tq][j];
                 L->tuv[L->n][j] = ruv[s]; L->tcol[L->n][j] = rcol[s]; L->ttag[L->n][j] = ptg[s]; }
@@ -27544,7 +30252,46 @@ void pt_dc_poolprim_end(CPUState *cpu, uint32_t prim, uint32_t poolBase, int nv)
         }
         L->n++;
     }
-    s_shx_cnt[back ? 1 : 0]++;
+    s_shx_cnt[cutn ? 5 : back ? 1 : 0]++;
+}
+/* 23.12.2026 - THE HANDS, THE WEAPON AND THE HAIR TOO (path tracing; ST601: a stain of shade on the wall for one tick in twenty). They are not of the pool of the body: the game builds them by its own lit
+ * builder (func_8007511C - four corners, func_80075484 - three), that throws a polygon out by the same two rules - turned away from the camera, all of it past the frame - and those never came into the list
+ * above. The shadow had a hole there, and it closed for a tick whenever such a polygon turned to the camera. The hook stands at the end of a step of the builder (dc_hooks_ops.json, 0x80075458 and 0x800756D4): a
+ * polygon that has not come to pt_dc_prim is taken with the matrix of the GTE of that moment, as the drawn ones are. DC_LIT_HIDDEN=0 - without. 29.12.2026: without the rays too, and a drawn one that the eye cuts (shx_whole_on) */
+void pt_dc_litprim_end(CPUState *cpu, uint32_t prim, int nv) {
+    extern int dc_burst_nodraw(void), dc_orig_nogfx(void), g_dc_pass_id, g_dc_gfx_rt; extern int dc_nots_get_delta(float D[9], float T[3]);
+    const uint32_t acc = s_lp_acc_prim; s_lp_acc_prim = 0;
+    extern int dc_fp_view(void); const int drawn = prim == acc, whole = shx_whole_on(), fpv = whole && dc_fp_view();
+    if ((!whole && (g_dc_gfx_rt < 1 || drawn)) || dc_burst_nodraw() || dc_orig_nogfx() || !pt_poolgeom_enabled()) return;
+    if (g_dc_gfx_rt < 1 && dc_shadow_par(SHP_ON) <= 0.5f && !fpv) return;
+    static int on = -1; if (on < 0) { const char *e = getenv("DC_LIT_HIDDEN"); on = (e && *e == '0') ? 0 : 1; }
+    if (!on) return;
+    const uint32_t ctx = cpu->gpr[30], c = ctx & 0x1FFFFFu; const int player = ctx_is_player(ctx);
+    const int beast = c >= 0xB7ACCu && c < 0xB7ACCu + 16u * 608u && ((c - 0xB7ACCu) % 608u) == 0u;
+    if (dc_char_rule_now() && !player && !(c >= 0xB9280u && c < 0xB9300u) && !beast) { s_shx_cnt[4]++; return; }
+    float R[9], Tr[3], Dn[9], Tn[3], P[4][3]; pt_gte_read_matrix(cpu, R, Tr); const int reaim = dc_nots_get_delta(Dn, Tn);
+    for (int k = 0; k < nv; k++) {
+        const uint32_t xy = cpu->read_word(prim + (uint32_t)k * 8u), z = cpu->read_word(prim + (uint32_t)k * 8u + 4u);
+        const float X = (float)(int16_t)(xy & 0xFFFF), Y = (float)(int16_t)(xy >> 16), Z = (float)(int16_t)(z & 0xFFFF);
+        float v[3]; for (int i = 0; i < 3; i++) v[i] = R[i*3]*X + R[i*3+1]*Y + R[i*3+2]*Z + Tr[i];
+        for (int i = 0; i < 3; i++) P[k][i] = reaim ? Dn[i*3]*v[0] + Dn[i*3+1]*v[1] + Dn[i*3+2]*v[2] + Tn[i] : v[i];
+    }
+    if (drawn) { int c2 = 0; for (int k = 0; k < nv; k++) c2 |= P[k][2] < 2.0f; if (!c2) return; }      /* 29.12.2026: the raster has it whole */
+    const float det = P[0][0] * (P[1][1] * P[2][2] - P[1][2] * P[2][1]) - P[0][1] * (P[1][0] * P[2][2] - P[1][2] * P[2][0]) + P[0][2] * (P[1][0] * P[2][1] - P[1][1] * P[2][0]);
+    const int back = det < 0.f; if (dc_shadow_par(back ? SHP_CHR_BACK : SHP_CHR_OFF) <= 0.5f) return;
+    ShxList *L = shx_list_now(); if (!L) return;
+    /* its picture for the rays (use 4: what the floor of the old way shows stays without it): the clut and the page lie in the fourth numbers of the normals */
+    const uint32_t cl = (uint32_t)(uint16_t)cpu->read_half(prim + (nv == 4 ? 46u : 38u)), tp = (uint32_t)(uint16_t)cpu->read_half(prim + (nv == 4 ? 38u : 30u)) & 0x1FFu;
+    static const int TRI[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
+    for (int q = 0; q < nv - 2; q++) {
+        if (L->n >= SHX_MAXTRI) { s_shx_cnt[3]++; break; }
+        const int n = L->n++;
+        for (int j = 0; j < 3; j++) { const int k = TRI[q][j]; for (int i = 0; i < 3; i++) L->v[n][j*3+i] = P[k][i];
+            L->tuv[n][j] = (uint16_t)cpu->read_half(prim + (uint32_t)k * 8u + 6u); L->tcol[n][j] = s_lp_col; L->ttag[n][j] = g_dc_pair_last; }
+        L->fl[n] = (unsigned char)(player ? 1 : 0); L->ck[n] = (unsigned char)(player || (c >= 0xB9280u && c < 0xB9300u) ? 1 : beast ? 2 + (int)((c - 0xB7ACCu) / 608u) : 0); L->ag[n] = 2;
+        L->use[n] = (unsigned char)(1 | 4 | (fpv ? 2 : 0)); L->ttp[n] = (uint16_t)tp; L->tcl[n] = (uint16_t)cl;      /* 29.12.2026: in the first person view the floor mirrors her with the hair */
+    }
+    s_shx_cnt[drawn ? 5 : back ? 1 : 0]++;
 }
 /* растр, кадр A (перед проходом карты теней): вершины хвоста в dst (vfloats на вершину), число вершин */
 /* список прохода для этого кадра (28.11.2026: вынесен из pt_shx_take - тот же список берёт и подгонка карты лампы, sh_fit_groups) */
@@ -27563,7 +30310,7 @@ static const ShxList *shx_pick(void) {
     }
     return L;
 }
-int pt_shx_take(float *dst, int maxVerts, int vfloats) {
+int pt_shx_take(float *dst, int maxVerts, int vfloats, uint32_t *tags) {   /* 21.12.2026 (6): tags - метки кусков (или NULL) */
     extern int g_dc_pass_id;
     static int lg = -1; static long nk = 0;
     if (lg < 0) { const char *e = getenv("DC_SHX_LOG"); lg = (e && *e == '1') ? 1 : 0; }
@@ -27582,14 +30329,21 @@ int pt_shx_take(float *dst, int maxVerts, int vfloats) {
             for (int k = 0; k < vfloats; k++) v[k] = 0.f;
             v[0] = L->v[tq][j*3+0]; v[1] = L->v[tq][j*3+1];
             v[2] = -1000.f;                               /* метка: точка уже в видовом пространстве */
+            if (L->use[tq] & 6) {                         /* 23.12.2026: and its texture - for the rays (dc_rt_refl.comp); u stays below -500 */
+                const uint32_t c = L->tcol[tq][j]; const uint16_t cl = L->tcl[tq];
+                v[2] = -1000.f - (float)(L->tuv[tq][j] & 0xFF); v[3] = (float)(L->tuv[tq][j] >> 8);
+                v[4] = (float)(c & 255u); v[5] = (float)((c >> 8) & 255u); v[6] = (float)((c >> 16) & 255u); v[7] = 1.f;
+                v[8] = (float)L->ttp[tq]; v[9] = (float)((cl & 0x3Fu) * 16u); v[10] = (float)((cl >> 6) & 0x1FFu);
+            }
             v[11] = (float)(8388608 | (L->fl[tq] ? 16 : 0));   /* F_CHAR (+ F_ACTOR у Регины) */
             v[12] = L->v[tq][j*3+2];
+            if (tags) tags[nv] = L->ttag[tq][j];
             nv++;
         }
     }
     if (lg && (++nk % 120) == 1)
-        fprintf(stderr, "shx: pass %d (in the stream %d, now %d) - %d triangles | in all: past the edge %ld, back-facing %ld, pool miss %ld, overflow %ld, not a character %ld%c",
-                L ? L->pass : -1, want, g_dc_pass_id, nv / 3, s_shx_cnt[0], s_shx_cnt[1], s_shx_cnt[2], s_shx_cnt[3], s_shx_cnt[4], 10);
+        fprintf(stderr, "shx: pass %d (in the stream %d, now %d) - %d triangles | in all: past the edge %ld, back-facing %ld, cut at the eye %ld, pool miss %ld, overflow %ld, not a character %ld%c",
+                L ? L->pass : -1, want, g_dc_pass_id, nv / 3, s_shx_cnt[0], s_shx_cnt[1], s_shx_cnt[5], s_shx_cnt[2], s_shx_cnt[3], s_shx_cnt[4], 10);
     return nv;
 }
 /* ⭐ 10.12.2026: растр, кадр A, проход отражения (gpu_vk_raster.cpp, за хвостом rfx): полигоны персонажей, которые игра не
@@ -28284,13 +31038,13 @@ static int sh_fit_allbody_on(void) {
 }
 static float s_ofit_c[OCC_CL][3], s_ofit_lo[OCC_CL][3], s_ofit_hi[OCC_CL][3];
 static long  s_ofit_n[OCC_CL];
-static int   s_ofit_cnt = 0;
+static int   s_ofit_cnt = 0, s_ofit_own[OCC_CL];
 /* группы подгонки этого кадра: s_ocl + части тел вне кадра (по тому же правилу: ближайшая, дальше 900 - новая, пока их < 4) */
 static void sh_fit_groups(void) {
     s_ofit_cnt = s_ocl_cnt < OCC_CL ? s_ocl_cnt : OCC_CL;
     for (int c = 0; c < s_ofit_cnt; c++) {
         for (int k = 0; k < 3; k++) { s_ofit_c[c][k] = s_ocl_c[c][k]; s_ofit_lo[c][k] = s_ocl_lo[c][k]; s_ofit_hi[c][k] = s_ocl_hi[c][k]; }
-        s_ofit_n[c] = s_ocl_n[c];
+        s_ofit_n[c] = s_ocl_n[c]; s_ofit_own[c] = s_ocl_own[c];
     }
     if (!sh_fit_allbody_on() || !s_occ_v2r_ok) return;
     if (dc_shadow_par(SHP_CHR_OFF) < 0.5f && dc_shadow_par(SHP_CHR_BACK) < 0.5f) return;   /* растр их не рисует - и подгонке не нужны */
@@ -28298,6 +31052,11 @@ static void sh_fit_groups(void) {
     if (!Ls || Ls->n <= 0) return;
     extern int dc_regina_hidden(void);
     const int hid = dc_regina_hidden();          /* как в pt_shx_take: Регина скрыта - и её частей нет */
+    static int gxz = -1;
+    if (gxz < 0) { const char *e = getenv("DC_SHADOW_FIT_GROUP_XZ"); gxz = (e && *e == '0') ? 0 : occ_gxz_on();
+        fprintf(stderr, "shadow: the parts of a body past the frame's edge join its group by the %s%c", gxz
+                ? "distance along the floor - a tilt of the camera does not split her into two (DC_SHADOW_FIT_GROUP_XZ=0 - by the 3D distance, as before)"
+                : "3D distance, as before (DC_SHADOW_FIT_GROUP_XZ=0)", 10); }
     /* журнал: по чьим (0 прочее, 1 Регина, 2 + k - актёр k) - сколько вершин и габарит */
     enum { CKN = 18 * 3 };
     long add = 0, ckn[CKN] = { 0 }; float clo[CKN][3], chi[CKN][3];
@@ -28314,14 +31073,17 @@ static void sh_fit_groups(void) {
             ckn[ck]++;
             for (int k = 0; k < 3; k++) { if (r3[k] < clo[ck][k]) clo[ck][k] = r3[k]; if (r3[k] > chi[ck][k]) chi[ck][k] = r3[k]; }
             if (ck0 == 0) continue;                  /* в подгонку - только персонажи (Регина и актёры) */
-            int best = -1; float bd = 0.f;
-            for (int c = 0; c < s_ofit_cnt; c++) {
+            int best = -1, mine = 0; float bd = 0.f;
+            if (occ_owner_on()) { for (int c = 0; c < s_ofit_cnt; c++) if (s_ofit_own[c] == ck0) { best = c; break; } mine = best >= 0 || s_ofit_cnt < OCC_CL; }      /* 26.12.2026: the group of its owner */
+            if (!mine) for (int c = 0; c < s_ofit_cnt; c++) {
                 const float dx = s_ofit_c[c][0]-r3[0], dy = s_ofit_c[c][1]-r3[1], dz = s_ofit_c[c][2]-r3[2];
-                const float dd = dx*dx + dy*dy + dz*dz;
+                /* 23.12.2026 (his slot 11): along the floor, as the drawn parts (occ_add, 29.11) - her feet past the frame's edge
+                 * were 900 below the middle of her upper body and made a group of their own: a tilt of the camera re-cut the windows */
+                const float dd = dx*dx + (gxz ? 0.f : dy*dy) + dz*dz;
                 if (best < 0 || dd < bd) { best = c; bd = dd; }
             }
-            if (best < 0 || (bd > 900.f*900.f && s_ofit_cnt < OCC_CL)) {
-                best = s_ofit_cnt++; s_ofit_n[best] = 0;
+            if (best < 0 || (!mine && bd > 900.f*900.f && s_ofit_cnt < OCC_CL)) {
+                best = s_ofit_cnt++; s_ofit_n[best] = 0; s_ofit_own[best] = mine ? ck0 : 0;
                 for (int k = 0; k < 3; k++) { s_ofit_c[best][k] = r3[k]; s_ofit_lo[best][k] = r3[k]; s_ofit_hi[best][k] = r3[k]; }
             }
             const float nn = (float)(s_ofit_n[best] + 1);
@@ -28573,6 +31335,156 @@ extern int dcvk_relight_shadow_room(float *amb);    /* gpu_vk_raster.cpp: ком
 static GameLamp s_rlamp[GLAMP_MAX];
 static int s_rlamp_n = 0;
 static float s_rlamp_amb = 0.1f;
+/* ⭐ 16.12.2026 вечер (студия -> игра, игрок одобрил: «Да, передай»; игрок в студии, ST105, прожектор с прямоугольной гранью 5 x 2 м:
+ * «тень динамического объекта как будто идёт из одной точки. Должно быть: есть площадь этого прямоугольника, и где динамический
+ * объект под этой площадью, свет просто светит сверху»). ПРОЖЕКТОР С ГРАНЬЮ СВЕТИТ ПЕРСОНАЖУ ПЯТНОМ НАД НИМ. Грань пучка (lights.json
+ * "area"; оси u, v пучка и полустороны - как у запекания relight, gpu_vk_raster.cpp rl_fix_from) была для теней шаром в её середине
+ * радиусом в половину большей стороны (rlamp_fill, shp 1): тень летела вкось из середины грани и размывалась на метры. Теперь грань
+ * больше пятна (полуось больше DC_SHADOW_TEXMAX, 800 - то же пятно, что у большой лампы-текстуры, tlamp_patch) светит персонажу
+ * ближайшей к нему частью себя: точка карты тени и доля света - середина пятна в плоскости грани (под гранью - прямо над ним, вне
+ * её - у ближнего края), полутень - по размеру пятна (sh_lamp_axes). Грань не больше пятна и лампы без грани - как были.
+ * DC_SHADOW_FACE_PATCH=0 - как было. */
+static unsigned char s_rlf_on[GLAMP_MAX], s_rlf_round[GLAMP_MAX];
+static float s_rlf_A[GLAMP_MAX][3], s_rlf_B[GLAMP_MAX][3];       /* полуоси грани: u пучка × полуширина, v × полувысота */
+static int rlface_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_SHADOW_FACE_PATCH"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "shadow: a spot whose face is bigger than the patch (DC_SHADOW_TEXMAX) casts the shadow from the part of the face"
+                        " above the character - %s (DC_SHADOW_FACE_PATCH=0 - from the middle of the face, as before)%c", v ? "on" : "off", 10);
+    }
+    return v;
+}
+/* 1 - грань лампы hd (s_rlamp) больше пятна: P - середина пятна у точки at, A, B - его полуоси; 0 - лампа как есть */
+static int rlamp_face_patch(int hd, const float at[3], float pmax, float P[3], float A[3], float B[3]) {
+    if (!rlface_env() || hd < 0 || hd >= s_rlamp_n || hd >= GLAMP_MAX || !s_rlf_on[hd] || pmax <= 0.f) return 0;
+    const float *c = s_rlamp[hd].p, *LA = s_rlf_A[hd], *LB = s_rlf_B[hd];
+    const float ha = sqrtf(LA[0]*LA[0] + LA[1]*LA[1] + LA[2]*LA[2]), hb = sqrtf(LB[0]*LB[0] + LB[1]*LB[1] + LB[2]*LB[2]);
+    if (ha <= pmax && hb <= pmax) return 0;
+    float e1[3] = { 0.f, 0.f, 0.f }, e2[3] = { 0.f, 0.f, 0.f };
+    for (int q = 0; q < 3; q++) { if (ha > 1e-3f) e1[q] = LA[q] / ha; if (hb > 1e-3f) e2[q] = LB[q] / hb; }
+    const float pa = ha < pmax ? ha : pmax, pb = hb < pmax ? hb : pmax;
+    const float d[3] = { at[0] - c[0], at[1] - c[1], at[2] - c[2] };
+    float s = d[0]*e1[0] + d[1]*e1[1] + d[2]*e1[2], t = d[0]*e2[0] + d[1]*e2[1] + d[2]*e2[2];
+    if (s_rlf_round[hd]) {                               /* круглая грань: середина пятна - в круге радиуса ha - pa */
+        const float rm = ha - pa, rr = sqrtf(s*s + t*t);
+        if (rr > rm) { const float k = (rm > 0.f && rr > 1e-3f) ? rm / rr : 0.f; s *= k; t *= k; }
+    } else {
+        if (s > ha - pa) s = ha - pa;
+        if (s < -(ha - pa)) s = -(ha - pa);
+        if (t > hb - pb) t = hb - pb;
+        if (t < -(hb - pb)) t = -(hb - pb);
+    }
+    for (int q = 0; q < 3; q++) { P[q] = c[q] + e1[q] * s + e2[q] * t; A[q] = e1[q] * pa; B[q] = e2[q] * pb; }
+    return 1;
+}
+/* 16.12.2026 вечер: ГРУППА ЛАМП С ГРАНЬЮ. Лампы ближе DC_SHADOW_MERGE_D к сильнейшей дают одну тень (СЛИЯНИЕ ЛАМП, игрок 25.09 в
+ * этой же ST105: «в комнате тройная тень... надо такого избегать»), голова группы - сильнейшая. В ST105 панель 5 x 2 м слита с
+ * точечной лампой в 1.5 м от неё (голова - точка), и тень группы шла из точки между ними. Теперь у группы с прожектором с гранью
+ * одна тень - от пятна этой грани: головная лампа с гранью - она, иначе лампа с самой большой гранью среди ламп внутри коробки
+ * группы (mn..mx - места её ламп). -1 - такой нет */
+static int rlamp_face_in_group(int hd, const float mn[3], const float mx[3]) {
+    if (!rlface_env()) return -1;
+    if (hd >= 0 && hd < s_rlamp_n && hd < GLAMP_MAX && s_rlf_on[hd]) return hd;
+    int best = -1; float ba = 0.f;
+    for (int j = 0; j < s_rlamp_n && j < GLAMP_MAX; j++) {
+        if (!s_rlf_on[j]) continue;
+        const float *p = s_rlamp[j].p;
+        int in = 1;
+        for (int q = 0; q < 3 && in; q++) if (p[q] < mn[q] - 1.f || p[q] > mx[q] + 1.f) in = 0;
+        if (!in) continue;
+        const float *A = s_rlf_A[j], *B = s_rlf_B[j];
+        const float a = sqrtf(A[0]*A[0] + A[1]*A[1] + A[2]*A[2]) * sqrtf(B[0]*B[0] + B[1]*B[1] + B[2]*B[2]);
+        if (a > ba) { ba = a; best = j; }
+    }
+    return best;
+}
+/* ⭐ 21.12.2026 (5) (his slot 8, ST206: "while Regina is outside the zone of the rectangle or the long capsule lamp the shadow is fine;
+ * when she walks into it the shadow shakes and falls apart into cubes"): A LONG CAPSULE - THE PATCH AT ITS NEAREST POINT, as a big face
+ * (rlamp_face_patch). A capsule lamp (lights.json "capsule": the studio's, or a table lamp's shape) cast the characters' shadows from
+ * its middle, softened along its whole length (lj_capsule_axes: up to 9 copies of the silhouette along the axis in the windows of the
+ * cube map - the same straight edges and jumping pieces as under the big face), and the shadow swung round its middle. Now a capsule
+ * longer than the patch (half its axis over DC_SHADOW_TEXMAX) casts from its part nearest to the character: the patch's middle - the
+ * point of its axis nearest to him (kept inside the capsule), the source - a capsule of the patch's half axis there, across - its own
+ * radius; its light share - from that point. Under the capsule the shadow falls across it, the same along all of it; past its end -
+ * from its end. DC_SHADOW_CAP_PATCH=0 - from the middle, as before */
+static int cap_patch_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_SHADOW_CAP_PATCH"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "shadow: a capsule lamp longer than the patch (DC_SHADOW_TEXMAX) casts the characters' shadows from its part nearest "
+                        "to them - %s (DC_SHADOW_CAP_PATCH=0 - from its middle, softened along all of it, as before)%c", v ? "on" : "off", 10);
+    }
+    return v;
+}
+static GameLamp s_capl[SHL_MAX];          /* each layer's long capsule as its patch (cap_patch) */
+/* 1 - capsule L is longer than the patch (half axis pmax): P - the patch's middle for the point at, *out (if given) - L as a capsule
+ * of half axis pmax there; 0 - not a capsule or not longer, P untouched */
+static int cap_patch(const GameLamp *L, const float at[3], float pmax, float P[3], GameLamp *out) {
+    if (!cap_patch_env() || !L || L->shp != 2 || !(pmax > 0.f)) return 0;
+    const float hl = sqrtf(L->sax[0]*L->sax[0] + L->sax[1]*L->sax[1] + L->sax[2]*L->sax[2]);
+    if (!(hl > pmax)) return 0;
+    const float e[3] = { L->sax[0] / hl, L->sax[1] / hl, L->sax[2] / hl };
+    float s = (at[0] - L->p[0]) * e[0] + (at[1] - L->p[1]) * e[1] + (at[2] - L->p[2]) * e[2];
+    if (s > hl - pmax) s = hl - pmax;
+    if (s < -(hl - pmax)) s = -(hl - pmax);
+    for (int q = 0; q < 3; q++) P[q] = L->p[q] + e[q] * s;
+    if (out) { *out = *L; for (int q = 0; q < 3; q++) { out->p[q] = P[q]; out->sax[q] = e[q] * pmax; } }
+    return 1;
+}
+/* ⭐ 21.12.2026 (6) (his slot 11, ST202, the scene by the bed: "the shadows shake when the camera starts turning, almost at the start
+ * of the scene"). THE PATCH'S ANCHOR GLIDES. A big lamp (the face of a relight spot, a glowing texture, a long capsule) casts from its
+ * part nearest to the layer's owner (its anchor). Regina's anchor is her smoothed place (tgt, 0.25 a tick); a scene character's was the
+ * middle of its group of occluders as drawn this tick - 15-40 units a tick with the drawn parts (and 140 when a body joined the group or
+ * left it, see ocl_hold_on), and the light point and the shadows jumped with it on the tick frame. Now any owner's anchor glides the same
+ * way as Regina's; a new owner, a camera cut or a jump over 1200 - at once. DC_SHADOW_ANCHOR_K - the share a tick (0.25); 0 - raw, as
+ * before */
+static float sh_anchor_k(void) {
+    static float v = -1.f;
+    if (v < 0.f) {
+        const char *e = getenv("DC_SHADOW_ANCHOR_K");
+        float k = e ? (float)atof(e) : 0.25f;
+        if (!(k > 0.f) || k > 1.f) k = 1.f;
+        v = k;
+        fprintf(stderr, "shadow: the anchor of a layer's patch glides for every owner as for Regina - %.2f a tick (DC_SHADOW_ANCHOR_K=0 - "
+                        "a scene character's or an actor's place as drawn this tick, as before)%c", v, 10);
+    }
+    return v;
+}
+/* 26.12.2026 (his slots 31, ST60B: "in the middle of the scene ... at the sides both their shadows blink", and 32, ST507): ONE STEADY SOURCE FOR A GROUP OF BIG LAMPS. Lamps closer than DC_SHADOW_MERGE_D make one shadow. Its source
+ * was the part of the lamp that is the strongest for the character IN THIS TICK: between two long lamps on the opposite walls of a corridor the strongest one changed with every small step, and the source jumped from wall to wall
+ * (1980 units, four times in 17 ticks). Now the source is the points of the group's big lamps nearest to him, weighed by the light each gives him there: it glides from one lamp to the other as he walks. The form and the softness are
+ * those of the strongest big lamp of the group, whoever stands where. The faces of spots go first (16.12), then the long capsules; a small lamp of such a group has no say, as before. 1 - a patch of a face or of a glowing texture
+ * (P, A, B), 2 - a part of a capsule (P, *cap), 0 - no big lamp in the group. DC_SHADOW_GROUP_SRC=0 - the strongest lamp of the tick, as before */
+static int sh_group_src_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_SHADOW_GROUP_SRC"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "shadow: a group of big lamps has one source - their points nearest to the character, weighed by the light they give him: %s (DC_SHADOW_GROUP_SRC=0 - the strongest lamp of the tick, as before)%c", v ? "on" : "off", 10); }
+    return v;
+}
+static ShStGroups s_shG;                  /* the groups of this tick */
+static int sh_group_src(int tex, int rlx, const ShStGroups *G, int g, const GameLamp *LMP, int n, const float at[3], float pmax, float P[3], float A[3], float B[3], GameLamp *cap) {
+    for (int kind = 1; kind <= (tex ? 1 : 2); kind++) {
+        float sw = 0.f, S[3] = { 0.f, 0.f, 0.f }, bp = -1.f;
+        for (int i = 0; i < n && i < G->nl; i++) {
+            if (G->grp[i] != g || !LMP[i].on) continue;
+            float Q[3], a[3], b[3]; GameLamp c;
+            if (kind == 1) { if (!(tex ? tlamp_patch(i, at, pmax, Q, a, b) : rlx ? rlamp_face_patch(i, at, pmax, Q, a, b) : 0)) continue; }
+            else if (!cap_patch(&LMP[i], at, pmax, Q, &c)) continue;
+            const float dx = at[0] - Q[0], dy = at[1] - Q[1], dz = at[2] - Q[2], R = LMP[i].rad > 0.f ? LMP[i].rad : 3000.f;
+            const float k = 1.f - sqrtf(dx*dx + dy*dy + dz*dz) / R, pw = shadow_lamp_pow(&LMP[i]), w = (pw > 1e-4f ? pw : 1e-4f) * ((k > 0.f ? k : 0.f) + 1e-3f);
+            for (int q = 0; q < 3; q++) S[q] += Q[q] * w;
+            sw += w;
+            if (pw > bp) { bp = pw; if (kind == 1) { memcpy(A, a, sizeof a); memcpy(B, b, sizeof b); } else *cap = c; }
+        }
+        if (sw > 0.f) {
+            for (int q = 0; q < 3; q++) P[q] = S[q] / sw;
+            if (kind == 2) for (int q = 0; q < 3; q++) cap->p[q] = P[q];
+            return kind;
+        }
+    }
+    return 0;
+}
 static int rlsh_env(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ROOM_RELIGHT_SHADOWS"); v = (e && *e == '0') ? 0 : 1; } return v; }
 static float rlsh_ambk(void) {
     static float v = -1.f;
@@ -28581,8 +31493,11 @@ static float rlsh_ambk(void) {
 }
 /* 11.11.2026 (задача E): тот же список ламп relight - и для бликов материалов, и для дымки (dc_spec_frame, dc_vol_frame); заполняет
  * s_rlamp, 0 - карты relight на экране нет. Тени (rlamp_refresh) - ещё и со своим ключом DC_ROOM_RELIGHT_SHADOWS */
+int dc_room_subst_map_src(int st);
+static int rlamp_subst_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_RLAMP_SUBST"); v = (e && *e == '0') ? 0 : 1; } return v; }
 static int s_rlamp_room = -1;
 static unsigned s_rlamp_hash = 0u;
+extern int dc_lamp_out(int b);
 static int rlamp_fill(void) {
     s_rlamp_n = 0;
     float amb = 0.f;
@@ -28593,12 +31508,25 @@ static int rlamp_fill(void) {
     int st = -1, nd = 0;
     unsigned hh = 0u;
     const int n = dc_relight_lights(&st, a3, d12, &nd, lamps, GLAMP_MAX, &hh);
+    /* ⭐ 21.12.2026 (игрок, слот 8 в ST206: «у меня иногда складывается впечатление, что старые лампочки светят... Как будто бы
+     * старые сохранились, и вот они Регину и освещают, а новые нет»): у приёмника подмены (ST206 рисует модель ST107 на её карте
+     * студии, DC_ROOM_SUBST_STUDIO_MAP) карта на экране - источника (room = ST107), а файл ламп - самой комнаты (st = ST206): лампы
+     * не брались, и тени персонажей, блики и дымка шли от светящихся текстур старых светильников. Теперь лампы приёмника годятся
+     * и для карты его источника. DC_RLAMP_SUBST=0 - как было */
+    if (n > 0 && st != room && rlamp_subst_on() && dc_room_subst_map_src(st) == room) {
+        static int said = -1;
+        if (said != st) { said = st;
+            fprintf(stderr, "shadow: ST%03X - a subst receiver on the map of its source ST%03X: the shadows, glints and haze take the lamps of its own light file (%d), not the old fixtures (DC_RLAMP_SUBST=0 - the fixtures, as before)%c", (unsigned)st, (unsigned)room, n, 10); }
+        st = room;
+    }
     if (n <= 0 || st != room) return 0;
     for (int k = 0; k < n && s_rlamp_n < GLAMP_MAX; k++) {
         const float *o = lamps + (size_t)k * RL_STRIDE;
+        if (dc_lamp_out(k)) { hh = (hh ^ (unsigned)(k + 1)) * 16777619u; continue; }      /* 26.12.2026: the story has put it out: no shadow, no highlight, no haze */
         GameLamp *L = &s_rlamp[s_rlamp_n];
         for (int q = 0; q < 3; q++) { L->p[q] = o[q]; L->col[q] = o[3 + q] * 128.f; L->sax[q] = 0.f; }
         L->rad = o[6]; L->on = 1; L->set = 1; L->s14 = 4096.f; L->rec = k; L->shp = 0; L->srad = 0.f;
+        s_rlf_on[s_rlamp_n] = 0; s_rlf_round[s_rlamp_n] = 0;
         const int kind = (int)(o[7] + 0.5f);
         if (kind == 1 && o[9] > 0.f) {                       /* капсула: половина оси и радиус */
             L->shp = 2; L->srad = o[8];
@@ -28606,6 +31534,13 @@ static int rlamp_fill(void) {
         } else if (kind == 2) {                              /* пучок: площадка источника */
             const float h = 0.5f * (o[25] > o[26] ? o[25] : o[26]);
             if (h > 0.f) { L->shp = 1; L->srad = h; }
+            /* 16.12.2026 вечер: грань пучка для пятна теней (rlamp_face_patch) - полустороны по осям u, v, как у rl_fix_from */
+            const int rect = o[27] > 0.5f;
+            const float hx = 0.5f * (o[25] > 0.f ? o[25] : 0.f), hy = rect ? 0.5f * (o[26] > 0.f ? o[26] : 0.f) : hx;
+            if (hx >= 1.f || hy >= 1.f) {
+                s_rlf_on[s_rlamp_n] = 1; s_rlf_round[s_rlamp_n] = rect ? 0 : 1;
+                for (int q = 0; q < 3; q++) { s_rlf_A[s_rlamp_n][q] = o[16 + q] * hx; s_rlf_B[s_rlamp_n][q] = o[19 + q] * hy; }
+            }
         } else if (o[8] > 0.f) { L->shp = 1; L->srad = o[8]; }
         if (L->rad > 0.f) s_rlamp_n++;
     }
@@ -28776,7 +31711,8 @@ static int sh_cube_face_hit(const float L[3], int f, float T, float R, const flo
 static void sh_lamp_axes(int tex, int hd, int patch, const float PA[3], const float PB[3], const GameLamp *SLh, float softi,
                          const float rr[3], const float uu[3], float kuv, float ax4[4]) {
     float a2x = softi, a2y = 0.f, b2x = 0.f, b2y = softi;
-    if (tex && hd >= 0 && hd < GLAMP_MAX) {
+    /* 16.12.2026 вечер: пятно грани прожектора света комнаты (rlamp_face_patch, не tex) - его полуоси, как у пятна лампы-текстуры */
+    if ((tex && hd >= 0 && hd < GLAMP_MAX) || (!tex && patch)) {
         const float *LA = patch ? PA : s_tl_A[hd], *LB = patch ? PB : s_tl_B[hd];
         const float kk = tlamp_softk();
         a2x = (LA[0]*rr[0] + LA[1]*rr[1] + LA[2]*rr[2]) * kk; a2y = (LA[0]*uu[0] + LA[1]*uu[1] + LA[2]*uu[2]) * kk;
@@ -29037,7 +31973,7 @@ void dc_shadow_draw(void) {
         if (!s_occ_v2r_ok || er > v2r_rtol || et > v2r_ttol) {
             const long n0 = s_occ_n; const int g0 = s_ocl_cnt;
             s_occ_n = 0; s_ocl_cnt = 0;
-            for (int i = 0; i < s_occv_n; i++) occ_add(s_occv[i], V2R);
+            for (int i = 0; i < s_occv_n; i++) occ_add(s_occv[i], V2R, s_occv_own[i]);
             for (int q = 0; q < 16; q++) s_occ_v2r[q] = V2R[q];
             s_occ_v2r_ok = 1;
             if (s_oset_frame == s_occ_frame) s_oset_n = -1;   /* кадр уже разобран ocl_settle - разобрать заново (образец - как до кадра) */
@@ -29364,11 +32300,13 @@ void dc_shadow_draw(void) {
     int clnm[GLAMP_MAX];
     int ncl = 0;
     float cwc[12][GLAMP_MAX];                        /* 23.10 (stable): вес группы для каждого персонажа */
+    int hnow[GLAMP_MAX];                             /* 26.12.2026: the lamp of the group that is the strongest in this tick - for its beam alone (dcvk_shadow_lampidx) */
+    const int gsrc_on = stable && !gamerule && sh_group_src_on();
     memset(cwc, 0, sizeof cwc);
     if (stable) {
         /* 23.10: группы - по месту самих ламп (sh_static_groups); в группе этого кадра - её лампы-кандидаты (вес для персонажа -
          * наибольший из её ламп), а место, радиус, сила и размах - всей группы: от того, где Регина, не зависят */
-        static ShStGroups G;
+#define G s_shG
         const float md = dc_shadow_par(SHP_MERGE) > 0.f ? dc_shadow_par(SHP_MERGE_D) : 0.f;
         sh_static_groups(LMP, NLMP, md, &G);
         { static int ln = -1, lg = -1; static float lmd = -1.f;
@@ -29384,12 +32322,13 @@ void dc_shadow_draw(void) {
             if (k < 0) {
                 if (ncl >= GLAMP_MAX) continue;
                 k = gk[g] = ncl++;
-                idx[k] = li; wgt[k] = wa; dst[k] = da;
+                hnow[k] = li; idx[k] = gsrc_on ? G.head[g] : li; wgt[k] = wa; dst[k] = da;      /* 26.12.2026: the group's own head - for every tick the same */
                 for (int q = 0; q < 3; q++) { clp[k][q] = G.c[g][q]; clmin[k][q] = G.mn[g][q]; clmax[k][q] = G.mx[g][q]; }
                 clw[k] = wa > 1e-4f ? wa : 1e-4f; clrad[k] = G.rad[g]; clnm[k] = G.nm[g]; clpow[k] = G.pow[g];
             }
             for (int c = 0; c < nch && c < 12; c++) if (cwl[c][li] > cwc[c][k]) cwc[c][k] = cwl[c][li];
         }
+#undef G
     } else
     {   const float mang = dc_shadow_par(SHP_MERGE) * 3.14159265f / 180.f;
         const float cmin = cosf(mang);
@@ -29425,6 +32364,7 @@ void dc_shadow_draw(void) {
         }
     }
     nc = ncl;
+    if (!stable) for (int k = 0; k < nc; k++) hnow[k] = idx[k];
     int n = (nc < maxl) ? nc : maxl;
     if (moon && n > 3) n = 3;                       /* слоёв карты 4: один — луне */
     float wmax = (nc > 0) ? wgt[0] : 1.f; if (wmax < 1e-4f) wmax = 1e-4f;
@@ -29443,7 +32383,7 @@ void dc_shadow_draw(void) {
     const int v2 = dc_shadow_par(SHP_V2) > 0.5f;
     float v2pow[SHL_MAX] = { 0.f }, v2ax[SHL_MAX*4], v2lp[32], v2lw[8];   /* 27.11.2026: слоёв до 8 */
     int v2mask = 0, v2nlo = 0;
-    static int   s_v2on[SHL_MAX], s_v2hd[SHL_MAX], s_v2nm[SHL_MAX], s_v2pt[SHL_MAX], s_v2room = -99, s_v2tex = -1;
+    static int   s_v2on[SHL_MAX], s_v2hd[SHL_MAX], s_v2hn[SHL_MAX], s_v2nm[SHL_MAX], s_v2pt[SHL_MAX], s_v2cp[SHL_MAX], s_v2room = -99, s_v2tex = -1;
     static int   s_v2own[SHL_MAX] = { -2, -2, -2, -2, -2, -2, -2, -2 }; static float s_v2anc[SHL_MAX][3];   /* 23.10 (stable): чей слой и где пятно */
     int shk[8] = { 0 };                              /* 23.10: какие группы в доле света (строка DC_SHADOW_TRACE) */
     static float s_v2f[SHL_MAX], s_v2p[SHL_MAX][3], s_v2r[SHL_MAX], s_v2w[SHL_MAX], s_v2mn[SHL_MAX][3], s_v2mx[SHL_MAX][3];
@@ -29509,7 +32449,7 @@ void dc_shadow_draw(void) {
             if (s_v2f[L] <= 0.f) { s_v2on[L] = 0; s_v2f[L] = 0.f; lk[L] = -1; continue; }
             if (k >= 0) {                                   /* лампа на месте — данные свежие (группа могла сдвинуться) */
                 for (int q = 0; q < 3; q++) { s_v2p[L][q] = clp[k][q]; s_v2mn[L][q] = clmin[k][q]; s_v2mx[L][q] = clmax[k][q]; }
-                s_v2r[L] = clrad[k]; s_v2w[L] = clpow[k]; s_v2hd[L] = idx[k]; s_v2nm[L] = clnm[k];
+                s_v2r[L] = clrad[k]; s_v2w[L] = clpow[k]; s_v2hd[L] = idx[k]; s_v2hn[L] = hnow[k]; s_v2nm[L] = clnm[k];
             }                                               /* лампы уже нет — гаснет с прежними данными */
         }
         for (int k = 0; k < nc; k++) {                      /* новые — в свободный слой (нет свободного — ждёт) */
@@ -29520,7 +32460,7 @@ void dc_shadow_draw(void) {
             if (fl < 0) break;
             s_v2on[fl] = 1; s_v2f[fl] = csnap ? 1.f : FSTEP; lk[fl] = k; s_v2own[fl] = -2;   /* 13.11.2026: смена ракурса - сразу целиком */
             for (int q = 0; q < 3; q++) { s_v2p[fl][q] = clp[k][q]; s_v2mn[fl][q] = clmin[k][q]; s_v2mx[fl][q] = clmax[k][q]; }
-            s_v2r[fl] = clrad[k]; s_v2w[fl] = clpow[k]; s_v2hd[fl] = idx[k]; s_v2nm[fl] = clnm[k];
+            s_v2r[fl] = clrad[k]; s_v2w[fl] = clpow[k]; s_v2hd[fl] = idx[k]; s_v2hn[fl] = hnow[k]; s_v2nm[fl] = clnm[k];
             shadow_reach_reset(GLAMP_MAX + fl);             /* ось и раскрытие карты слоя — с этой лампы заново */
             sh_fit_reset(fl);                               /* 26.10: и карта по телам */
         }
@@ -29532,9 +32472,18 @@ void dc_shadow_draw(void) {
             if (!s_v2on[L]) continue;
             const int oc = (stable && lk[L] >= 0) ? sh_owner(lk[L], nch, cwc, chs, s_v2own[L]) : -1;
             if (oc < 0 && stable && s_v2own[L] != -2) continue;   /* ни у кого веса нет (лампа уходит) - пятно где было */
+            const int own0 = s_v2own[L];
             s_v2own[L] = oc >= 0 ? chs[oc] : -1;
             const int regi = (oc < 0 || (oc == 0 && !scene_chars));
-            for (int q = 0; q < 3; q++) s_v2anc[L][q] = regi ? tgt[q] : (q == 0 ? chx[oc] : q == 1 ? chy[oc] - 700.f : chz[oc]);
+            float ra[3];
+            for (int q = 0; q < 3; q++) ra[q] = regi ? tgt[q] : (q == 0 ? chx[oc] : q == 1 ? chy[oc] - 700.f : chz[oc]);
+            /* 21.12.2026 (6): any owner's anchor glides like Regina's tgt (sh_anchor_k); a new owner, a camera cut or a jump - at once */
+            const float ak = sh_anchor_k();
+            const float adx = ra[0] - s_v2anc[L][0], ady = ra[1] - s_v2anc[L][1], adz = ra[2] - s_v2anc[L][2];
+            if (!regi && ak < 1.f && own0 == s_v2own[L] && !csnap && adx*adx + ady*ady + adz*adz < 1200.f * 1200.f)
+                for (int q = 0; q < 3; q++) s_v2anc[L][q] += (ra[q] - s_v2anc[L][q]) * ak;
+            else
+                for (int q = 0; q < 3; q++) s_v2anc[L][q] = ra[q];
         }
         for (int L = 0; L < n; L++) {
             for (int q = 0; q < 16; q++) vp[L*16+q] = 0.f;  /* пустой слой: в его карту ничего не ляжет */
@@ -29544,13 +32493,23 @@ void dc_shadow_draw(void) {
             if (!s_v2on[L]) continue;
             float Lr[3] = { s_v2p[L][0], s_v2p[L][1], s_v2p[L][2] };
             float PA[3], PB[3];                             /* большая лампа-текстура — пятно над персонажем (tlamp_patch) */
-            const int patch = tex ? tlamp_patch(s_v2hd[L], stable ? s_v2anc[L] : tgt, texmax, Lr, PA, PB) : 0;
+            /* 16.12.2026 вечер: у света комнаты (relight) прожектор с большой гранью - так же пятно грани (rlamp_face_patch) */
+            const int gsrc = gsrc_on && s_v2nm[L] > 1 && s_v2hd[L] >= 0 && s_v2hd[L] < s_shG.nl      /* 26.12.2026: a group with big lamps - one steady source (sh_group_src) */
+                           ? sh_group_src(tex, rlx, &s_shG, s_shG.grp[s_v2hd[L]], LMP, NLMP, s_v2anc[L], texmax, Lr, PA, PB, &s_capl[L]) : 0;
+            const int patch = gsrc ? gsrc == 1 : tex ? tlamp_patch(s_v2hd[L], stable ? s_v2anc[L] : tgt, texmax, Lr, PA, PB)
+                            : rlx ? rlamp_face_patch(rlamp_face_in_group(s_v2hd[L], s_v2mn[L], s_v2mx[L]),
+                                                     stable ? s_v2anc[L] : tgt, texmax, Lr, PA, PB) : 0;
             s_v2pt[L] = patch;
+            /* 21.12.2026 (5): a long capsule - the patch at its point nearest to the character, the source a capsule of the patch (cap_patch) */
+            s_v2cp[L] = gsrc ? gsrc == 2 : (!tex && !patch && s_v2hd[L] >= 0 && s_v2hd[L] < NLMP)
+                      ? cap_patch(&LMP[s_v2hd[L]], stable ? s_v2anc[L] : tgt, texmax, Lr, &s_capl[L]) : 0;
             const float Lo[3] = { Lr[0], Lr[1], Lr[2] };    /* 20.11 ночь: сама лампа - её свет и доля (lpos) */
             sh_lift_low(Lr, stable ? s_v2anc[L] : tgt, L);  /* лампа у пола - карта тени из точки выше (sh_lift_low) */
             const float rad = s_v2r[L];
             /* 09.11.2026: головная лампа слоя - лампа таблицы с формой из lights.json: источник - её сфера (радиус size) или капсула */
-            const GameLamp *SLh = (!tex && s_v2hd[L] >= 0 && s_v2hd[L] < NLMP && LMP[s_v2hd[L]].shp > 0) ? &LMP[s_v2hd[L]] : NULL;
+            /* 16.12.2026 вечер: у пятна грани (patch) источник - само пятно (sh_lamp_axes), не шар в половину грани */
+            const GameLamp *SLh = (!tex && !patch && s_v2hd[L] >= 0 && s_v2hd[L] < NLMP && (s_v2cp[L] || LMP[s_v2hd[L]].shp > 0))
+                                ? (s_v2cp[L] ? &s_capl[L] : &LMP[s_v2hd[L]]) : NULL;   /* 21.12.2026 (5): a long capsule - its patch */
             const float soft0 = SLh ? lj_src_r(SLh, soft) : soft;
             float softi = soft0;                            /* группа ламп — источник пошире */
             if (s_v2nm[L] > 1) {
@@ -29853,7 +32812,10 @@ void dc_shadow_draw(void) {
             float anc[3] = { tgt[0], tgt[1], tgt[2] };
             if (stable) { const int oc = sh_owner(k, nch, cwc, chs, -9);
                           if (oc > 0 || (oc == 0 && scene_chars)) { anc[0] = chx[oc]; anc[1] = chy[oc] - 700.f; anc[2] = chz[oc]; } }
-            if (tex) (void)tlamp_patch(idx[k], anc, texmax, lpk, PA, PB);   /* большая — её ближняя часть */
+            int pk = 0;
+            if (tex) pk = tlamp_patch(idx[k], anc, texmax, lpk, PA, PB);   /* большая — её ближняя часть */
+            else if (rlx) pk = rlamp_face_patch(rlamp_face_in_group(idx[k], clmin[k], clmax[k]), anc, texmax, lpk, PA, PB);   /* 16.12.2026 вечер: и грань прожектора */
+            if (!tex && !pk && idx[k] >= 0 && idx[k] < NLMP) (void)cap_patch(&LMP[idx[k]], anc, texmax, lpk, NULL);   /* 21.12.2026 (5): a long capsule - its nearest part */
             shk[v2nlo] = k;
             float lv[3]; sh_room2view(R, TR, D, T, lpk, lv);
             v2lp[v2nlo*4+0] = lv[0]; v2lp[v2nlo*4+1] = lv[1]; v2lp[v2nlo*4+2] = lv[2]; v2lp[v2nlo*4+3] = clrad[k] * lfk;
@@ -29938,21 +32900,27 @@ void dc_shadow_draw(void) {
      * лампы», а расхождение края на единицу зазора (moon_soft): из PCSS шейдера kp = s·D / (2·tg). */
     if (moon && nch > 0 && n < laym) {                   /* 27.11.2026: laym - слоёв карты (4 - как было) */
         float m[3], mcol[3] = { 0.f, 0.f, 0.f };
+        float mlogc[3] = { 0.f, 0.f, 0.f }, mlogk = 0.f;  /* 20.12.2026 (2): цвет и сила света луны - в журнал (студии - «тот же цвет») */
         const int mdir = moon_dir_pick(m, mcol);         /* 09.11.2026: направленный 1; с lights.json - и 2, и только из файла */
+        const int mhis = mdir == 4;                      /* 20.12.2026 (2): его направленный - ровно его вектор, без зажима */
         if (mdir) {
-            if (m[1] > 0.f) { m[0] = -m[0]; m[1] = -m[1]; m[2] = -m[2]; }   /* луна над головой: ось Y вниз */
+            if (m[1] > 0.f && !mhis) { m[0] = -m[0]; m[1] = -m[1]; m[2] = -m[2]; }   /* луна над головой: ось Y вниз */
         } else { m[0] = 0.55f; m[1] = -0.77f; m[2] = 0.32f; }
         float ml = sqrtf(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
         if (ml < 1e-3f) { m[0] = 0.f; m[1] = -1.f; m[2] = 0.f; ml = 1.f; }
         m[0] /= ml; m[1] /= ml; m[2] /= ml;
-        {   const float emin = dc_shadow_par(SHP_MOON_ELEV) * 3.14159265f / 180.f, emax = 85.f * 3.14159265f / 180.f;
+        /* его свет от горизонта или снизу: тень персонажа на пол не ляжет - слоя луны нет */
+        const int mlow = mhis && m[1] > -0.0175f;
+        if (mlow) { static int lr = -2; const int rr = dc_room_effective();
+            if (rr != lr) { lr = rr; fprintf(stderr, "shadow: the moon of room %d is his directional light from the horizon or below (%.2f,%.2f,%.2f) - no moon shadow on the floor%c", rr, m[0], m[1], m[2], 10); } }
+        if (!mhis) {   const float emin = dc_shadow_par(SHP_MOON_ELEV) * 3.14159265f / 180.f, emax = 85.f * 3.14159265f / 180.f;
             const float el = asinf(fminf(1.f, fmaxf(-1.f, -m[1])));
             const float ec = el < emin ? emin : (el > emax ? emax : el);
             if (ec != el) {
                 float hx = m[0], hz = m[2], hl = sqrtf(hx*hx + hz*hz);
                 if (hl < 1e-4f) { hx = 1.f; hz = 0.f; hl = 1.f; }
                 m[0] = hx / hl * cosf(ec); m[1] = -sinf(ec); m[2] = hz / hl * cosf(ec);
-            } }
+            } }                                           /* 20.12.2026 (2): у его направленного - ровно, без зажима */
         const float Q = 1500.f, Dm = 30000.f;
         /* 23.10 (stable): опора - середина всех персонажей, и в карту - все в 16000 от неё (было - Регина и всё в 9000 от неё: тот,
          * кто дальше, оставался без лунной тени, а опора ползла за Региной) */
@@ -30056,7 +33024,7 @@ void dc_shadow_draw(void) {
                             !mfb ? "off" : ofresh ? "fresh" : "stale", need, 10);
             }
         }
-        if (np > 0) {
+        if (np > 0 && !mlow) {
             extern uint64_t s_frame_count;
             static float s_mw = 0.f; static uint64_t s_mw_small = 0;
             float halfw = ceilf((need + 1500.f) / 1000.f) * 1000.f; if (halfw < 5000.f) halfw = 5000.f;
@@ -30100,10 +33068,20 @@ void dc_shadow_draw(void) {
                     float mx = mcol[0]; if (mcol[1] > mx) mx = mcol[1]; if (mcol[2] > mx) mx = mcol[2];
                     if (mx > 8.f) { mc[0] = mcol[0] / mx; mc[1] = mcol[1] / mx; mc[2] = mcol[2] / mx; }
                 }
-                const float kl = moon_light_room(dc_room_effective()) ? dc_shadow_par(SHP_MOON_LIGHT) : 0.f;   /* 01.10: без неба — только тень */
+                /* 20.12.2026 (2): в комнате с его направленным светом луна - это его свет (он уже в картах и на персонажах);
+                 * свой свет луны поверх не добавляем, иначе двойной; остаётся только тень */
+                float kl = (moon_light_room(dc_room_effective()) && !mhis) ? dc_shadow_par(SHP_MOON_LIGHT) : 0.f;   /* 01.10: без неба - только тень */
+                if (kl > 0.f && dc_light_mode() == 3) {        /* 29.12.2026, Shadows Only: no light of the moon; its shadow on a floor as deep against what is round it as in Characters, where that light is gone from it too */
+                    float nl = (0.2f - m[1]) / 1.2f; if (nl < 0.f) nl = 0.f; if (nl > 1.f) nl = 1.f;
+                    par[i*4+0] = 1.f - (1.f - par[i*4+0]) / (1.f + kl * nl * (0.299f * mc[0] + 0.587f * mc[1] + 0.114f * mc[2]));
+                    kl = 0.f;
+                }
                 const float col[3] = { mc[0] * kl, mc[1] * kl, mc[2] * kl };
+                mlogc[0] = mc[0]; mlogc[1] = mc[1]; mlogc[2] = mc[2]; mlogk = kl;
                 /* обтекание 0.2; 27.09 вечер: знак — луна на персонажах ровно (+) или по граням, как было (−1 − обтекание) */
                 dcvk_moon_set(dv, col, (float)i, dc_shadow_par(SHP_MOON_CHR) > 0.5f ? 0.2f : -1.2f);
+                extern void dcvk_moon_area(int on);
+                dcvk_moon_area(mhis);                     /* 20.12.2026 (2): его направленный - тень только в его области и за местом */
             }
             {   /* 25.09 ночь: луна гладкой тенью — шаг размытия в текселях ужатой карты (σ = 3 шага): поле луны ±s_mw на
                  * dcvk_moon_pf_res() текселей, край размыт на moon_blur единиц комнаты */
@@ -30115,13 +33093,15 @@ void dc_shadow_draw(void) {
                 dcvk_moon_pf(dc_shadow_par(SHP_MOON_PF) > 0.5f, step, 1500.f, 40.f, 80.f);
             }
             n++;
-            { static int lr = -2; static long nl = 0; const int rr2 = dc_room_effective();
-              if (rr2 != lr || (++nl % 1800) == 0) { lr = rr2;
-                  fprintf(stderr, "shadow: MOON in room %d (%s) - towards the moon %.2f,%.2f,%.2f (elevation %.0f deg, %s), strength %.2f, field +-%.0f units%c",
+            { static int lr = -2, lmd = -9; static long nl = 0; const int rr2 = dc_room_effective();   /* 20.12.2026 (2): и на смене источника (его карта поднялась) */
+              if (rr2 != lr || mdir != lmd || (++nl % 1800) == 0) { lr = rr2; lmd = mdir;
+                  fprintf(stderr, "shadow: MOON in room %d (%s) - towards the moon %.2f,%.2f,%.2f (elevation %.0f deg, %s), strength %.2f, field +-%.0f units; its light: colour %.2f,%.2f,%.2f (from %.0f,%.0f,%.0f) x %.2f%c",
                           rr2, dc_room_name(rr2), m[0], m[1], m[2], asinf(-m[1]) * 57.29578f,
                           mdir == 1 ? "by the room's ambient light" : mdir == 2 ? "by the room's directional light 2 (lights.json)" :
-                          mdir == 3 ? "by a directional light of lights.json" : "the room's light is not set - our own",
-                          par[i*4+0], s_mw, 10); } }
+                          mdir == 3 ? "by a directional light of lights.json" :
+                          mdir == 4 ? "his directional light - its very way, its shadow within its area and beyond its place" :
+                          "the room's light is not set - our own",
+                          par[i*4+0], s_mw, mlogc[0], mlogc[1], mlogc[2], mcol[0], mcol[1], mcol[2], mlogk, 10); } }
         }
     }
 
@@ -30164,6 +33144,11 @@ void dc_shadow_draw(void) {
      * spread_k 0 (dc_raster.frag shadowOccPF/shadowLit). DC_SHADOW_GAPFADE=1 - как было (spread / fade). */
     static int gapfade = -1;
     if (gapfade < 0) { const char *e = getenv("DC_SHADOW_GAPFADE"); gapfade = (e && *e == '1') ? 1 : 0; }
+    /* 21.12.2026 (a check tool): DC_SHADOW_ONLY=L - only shadow layer L keeps its strength (the other layers and the moon 0), to see
+     * whose shadow a dark patch on the screen is; unset - all layers */
+    {   static int only = -2;
+        if (only == -2) { const char *e = getenv("DC_SHADOW_ONLY"); only = (e && *e) ? atoi(e) : -1; }
+        if (only >= 0) for (int L = 0; L < n; L++) if (L != only) par[L*4+0] = 0.f; }
     dcvk_shadow_set(vp, par, lpos, n, bias, (float)dbg, (float)self_sh,
                     dc_shadow_par(SHP_LOSS) / fade, gapfade ? spread / fade : 0.f);
     if (v2) {   /* 27.09 (2): новый путь — доля света, полуоси полутени, лампы без своего слоя; слои ламп — в пирамиду */
@@ -30171,10 +33156,59 @@ void dc_shadow_draw(void) {
                                    int mask, const float *lp32, const float *lw8, int nlo);
         const float v2amb = rlx ? s_rlamp_amb : dc_shadow_par(SHP_AMB);   /* 10.11: у relight - общий свет его карты */
         dcvk_shadow_v2(1, v2amb, bias, 80.f, 0.2f, v2pow, v2ax, v2mask, v2lp, v2lw, v2nlo);
+        { extern void dcvk_shadow_power(float k); dcvk_shadow_power(dc_shadow_par(SHP_POWER)); }   /* 21.12.2026 (5): F8 power */
+        /* ⭐ 21.12.2026 (his slot 13, ST10B; "look at all the kinds of lights"): THE BEAM OF A SPOT IN ITS SHADOW'S SHARE - the place of
+         * each relight layer's lamp (the lamp with the face of its group, else its head) goes to the raster, which finds the spot in its
+         * lamp row (gpu_vk_raster.cpp dcvk_shadow_lampidx, dc_raster.frag shBeam): the shadow fades with the spot's light, none where it
+         * does not shine. DC_SHADOW_BEAM_SHARE=0 - the share without the beam, as before */
+        {   static int beam = -1;
+            if (beam < 0) { const char *e = getenv("DC_SHADOW_BEAM_SHARE"); beam = (e && *e == '0') ? 0 : 1;
+                fprintf(stderr, "shadow: a spot's beam in its shadow's share of the light - its shadow lies only where its light does %s "
+                                "(DC_SHADOW_BEAM_SHARE=0 - without the beam, as before)%c", beam ? "on" : "off", 10); }
+            if (rlx && beam) {
+                extern void dcvk_shadow_lampidx(const float *pos24, const int *on8, int n);
+                float lp24[8 * 3]; int on8[8];
+                for (int L = 0; L < 8; L++) {
+                    on8[L] = 0; lp24[L*3] = lp24[L*3+1] = lp24[L*3+2] = 0.f;
+                    if (L >= nlamps || L >= SHL_MAX || !s_v2on[L]) continue;
+                    int fl = s_v2pt[L] ? rlamp_face_in_group(s_v2hn[L], s_v2mn[L], s_v2mx[L]) : s_v2hn[L];
+                    if (fl < 0 || fl >= s_rlamp_n) fl = s_v2hn[L];
+                    if (fl < 0 || fl >= s_rlamp_n) continue;
+                    on8[L] = 1;
+                    for (int q = 0; q < 3; q++) lp24[L*3+q] = s_rlamp[fl].p[q];
+                }
+                dcvk_shadow_lampidx(lp24, on8, 8);
+            }
+        }
         {   /* ⭐ 29.11.2026 (слот 64): грани кубических карт ламп (sh_cube_on) - растру и проходу карты */
             extern void dcvk_shadow_cube(int on, const float *cvp768, const float *cska192, const float *ctile48, const float *cc96,
                                          float lodmax, float A, float B);
+            extern void dcvk_shadow_cube_room(const float *v2r16);
+            dcvk_shadow_cube_room(cube ? V2R : NULL);          /* 22.12.2026: gpu_vk_raster.cpp scn_frame - the casters in the room */
+            {   /* 23.12.2026: the layers whose lamp is a patch of a bigger one (gpu_vk_raster.cpp DC_SHADOW_PANEL_NEAR) */
+                extern int g_dcvk_sh_patch; g_dcvk_sh_patch = 0;
+                for (int L = 0; L < n && L < 8; L++) if (s_v2on[L] && (s_v2pt[L] || s_v2cp[L])) g_dcvk_sh_patch |= 1 << L; }
             dcvk_shadow_cube(cube, s_cvp, s_cska, s_ctile, s_cC, sh_cube_lod(), cA, cB);
+            {   /* 23.12.2026: the very same lamps for the rays (gpu_vk_rt.inl): the middle of the source and its half axes, as sh_lamp_axes takes them for the maps */
+                extern void dcvk_rt_lamp(int L, int kind, const float *c, const float *A, const float *B, float r, float reach);
+                dcvk_rt_lamp(-1, 0, NULL, NULL, NULL, 0.f, 0.f);
+                for (int L = 0; cube && L < n && L < 8; L++) {
+                    if (!s_v2on[L]) continue;
+                    const int hd = s_v2hd[L], big = tex && hd >= 0 && hd < GLAMP_MAX;
+                    const float r = cSoft[L]; float A[3] = { 0.f, 0.f, 0.f }, B[3] = { 0.f, 0.f, 0.f }; int kind = 1;
+                    if (big || (!tex && cPt[L])) {
+                        const float *LA = cPt[L] ? cPA[L] : s_tl_A[hd], *LB = cPt[L] ? cPB[L] : s_tl_B[hd]; const float kk = tlamp_softk();
+                        for (int q = 0; q < 3; q++) { A[q] = LA[q] * kk; B[q] = LB[q] * kk; }
+                        const float la = sqrtf(A[0]*A[0] + A[1]*A[1] + A[2]*A[2]), lb = sqrtf(B[0]*B[0] + B[1]*B[1] + B[2]*B[2]);
+                        if (la > 1e-2f && lb > 1e-2f) {                /* neither half axis is shorter than the softness of a small lamp */
+                            kind = 3;
+                            if (la < r) for (int q = 0; q < 3; q++) A[q] *= r / la;
+                            if (lb < r) for (int q = 0; q < 3; q++) B[q] *= r / lb;
+                        }
+                    } else if (cSL[L] && cSL[L]->shp == 2) { kind = 2; for (int q = 0; q < 3; q++) A[q] = cSL[L]->sax[q]; }
+                    dcvk_rt_lamp(L, kind, cLr[L], A, B, r, cRf[L]);
+                }
+            }
         }
         static long nl2 = 0; static int lastm = -1;
         if (v2mask != lastm || (++nl2 % 600) == 1) {
@@ -30183,11 +33217,13 @@ void dc_shadow_draw(void) {
                     nlamps, v2mask, moon ? " + moon" : "", v2nlo, v2amb, 10);
             for (int L = 0; L < nlamps && L < SHL_MAX; L++)
                 if (s_v2on[L])
-                    fprintf(stderr, "   layer %d: %s%02d%s at %.0f,%.0f,%.0f radius %.0f light strength %.2f fade-in %.2f -> shadow %.2f | half-axes %.0f x %.0f (UV*dist)%c",
-                            L, rlx ? "R" : tex ? "T" : "G", s_v2hd[L], s_v2pt[L] ? " (a spot above the character)" : "",
+                    fprintf(stderr, "   layer %d: %s%02d%s at %.0f,%.0f,%.0f radius %.0f light strength %.2f fade-in %.2f -> shadow %.2f | half-axes %.0f x %.0f (UV*dist)"
+                            " | map from %.0f,%.0f,%.0f%c",
+                            L, rlx ? "R" : tex ? "T" : "G", s_v2hd[L], s_v2pt[L] ? " (a spot above the character)" : s_v2cp[L] ? " (the capsule's part nearest the character)" : "",
                             s_v2p[L][0], s_v2p[L][1], s_v2p[L][2], s_v2r[L], s_v2w[L], s_v2f[L],
                             par[L*4+0], sqrtf(v2ax[L*4]*v2ax[L*4] + v2ax[L*4+1]*v2ax[L*4+1]),
-                            sqrtf(v2ax[L*4+2]*v2ax[L*4+2] + v2ax[L*4+3]*v2ax[L*4+3]), 10);
+                            sqrtf(v2ax[L*4+2]*v2ax[L*4+2] + v2ax[L*4+3]*v2ax[L*4+3]),
+                            cube ? cLr[L][0] : 0.f, cube ? cLr[L][1] : 0.f, cube ? cLr[L][2] : 0.f, 10);
         }
         /* 23.10: DC_SHADOW_TRACE=1 - строка на кадр: слои (лампа, место, появление, сила тени, раскрытие и ось карты, чей) и лампы
          * доли света - проверка, что тень стоящего персонажа не зависит от шагов Регины */
@@ -30198,9 +33234,11 @@ void dc_shadow_draw(void) {
               for (int L = 0; L < nlamps && L < SHL_MAX; L++)
                   if (s_v2on[L]) {
                       const int ri = GLAMP_MAX + L;
-                      fprintf(stderr, " L%d %s%02d at %.0f,%.0f,%.0f in %.2f str %.3f half %.1f ax %.2f,%.2f,%.2f who %d;", L, tex ? "T" : "G",
+                      fprintf(stderr, " L%d %s%02d at %.0f,%.0f,%.0f in %.2f str %.3f half %.1f ax %.2f,%.2f,%.2f who %d map %.0f,%.0f,%.0f anc %.0f,%.0f,%.0f;",
+                              L, tex ? "T" : "G",
                               s_v2hd[L], s_v2p[L][0], s_v2p[L][1], s_v2p[L][2], s_v2f[L], par[L*4+0], s_rf_half[ri] * 57.2958f,
-                              s_rf_ax[ri][0], s_rf_ax[ri][1], s_rf_ax[ri][2], s_v2own[L]);
+                              s_rf_ax[ri][0], s_rf_ax[ri][1], s_rf_ax[ri][2], s_v2own[L],
+                              cube ? cLr[L][0] : 0.f, cube ? cLr[L][1] : 0.f, cube ? cLr[L][2] : 0.f, s_v2anc[L][0], s_v2anc[L][1], s_v2anc[L][2]);
                   }
               fprintf(stderr, " | share");
               for (int j = 0; j < v2nlo; j++) fprintf(stderr, " %s%02d/%.2f", tex ? "T" : "G", idx[shk[j]], v2lw[j]);
@@ -30916,6 +33954,7 @@ void dc_refl_frame(void) {
     }
     const uint8_t *ram = memory_get_ram_ptr();
     float D[9], T[3], R[9], TR[3]; int gc = 0;
+    s_rfb_ok = 0;                    /* 21.12.2026: плоскость для изнанки комнаты в отражении (rfb_faces_mirror) - ниже */
     if (!ram || !dc_room_live_on() || !dcvk_enabled() || !sh_camera(ram, 0, D, T, R, TR, &gc)) { dcvk_refl_plane(0, 0.f, 0); return; }
     rb_tick(ram);   /* 21.11.2026 вечер (слот 33): вещи комнаты, у которых стоят живые существа, - в отражение (выше rl_emit_poly) */
     float fx = (float)rrm_s16(ram, 0xB92ACu), fy = (float)rrm_s16(ram, 0xB92AEu), fz = (float)rrm_s16(ram, 0xB92B0u);
@@ -31059,6 +34098,8 @@ void dc_refl_frame(void) {
     if (d > 0.f) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; d = -d; }   /* камера (начало вида) — со стороны нормали */
     dcvk_refl_cull(grp ? scene_floor : 3.f);
     dcvk_refl_plane(n, d, 1);
+    { extern float g_dc_floor_y; g_dc_floor_y = fy; }                    /* 23.12.2026: the lamps that ride with a piece go out under this floor (lm_ride_ubo) */
+    s_rfb_pl[0] = n[0]; s_rfb_pl[1] = n[1]; s_rfb_pl[2] = n[2]; s_rfb_pl[3] = d; s_rfb_ok = 1;   /* 21.12.2026: обходу следующего кадра */
     { static int dbg = -1; static long k = 0;
       if (dbg < 0) { const char *e = getenv("DC_FX_LOG"); dbg = e ? atoi(e) : 0; }
       if (dbg == 1 && (++k % 120) == 1)
@@ -31142,7 +34183,7 @@ int g_dc_walk_tag = 0;         /* 04.11.2026 (дев): 1 - идёт обход �
 void dc_room_emit_live(void) {
     extern int g_dcvk_room_pass;
 #ifndef DCME_RELEASE
-    g_dc_walk_tag = 1;
+    g_dc_walk_tag = rs_fresh() ? 1 : 2;        /* 25.12.2026: 2 - the room has settled (DC_SAMPLE_STEADY) */
 #endif
     rr_stat_begin();           /* 04.11.2026 (дев): DC_ROOM_REUSE_STAT */
     s_rl_target = 1;
@@ -31150,7 +34191,12 @@ void dc_room_emit_live(void) {
     if (calc_live) { calc_clear(); g_dc_calc_on = 2; }
     if (g_dc_calc_on != 1) { extern void dc_meshrep_room_walk(void); dc_meshrep_room_walk(); }   /* 05.10 ночь (2): новый обход — меши комнаты из mods заново */
     g_dcvk_room_pass = 1;      /* ours: draw it, but keep it out of the vote */
+    if (s_rm_log < 0) { const char *e = getenv("DC_STATIC_MESH_LOG"); s_rm_log = e ? atoi(e) : 0; if (s_rm_log < 0) s_rm_log = 0; }
+    LARGE_INTEGER sq0, sq1, sqf; if (s_rm_log > 0) QueryPerformanceCounter(&sq0);
     rl_emit_walk();
+    if (s_rm_log > 0) { QueryPerformanceCounter(&sq1); QueryPerformanceFrequency(&sqf); s_rm_bms += (double)(sq1.QuadPart - sq0.QuadPart) * 1000.0 / (double)sqf.QuadPart; }
+    if (s_rm_log > 0) { static int ticks = 0, every = 0; if (!every) { const char *e = getenv("DC_STATIC_MESH_LOG_N"); every = e ? atoi(e) : 150; if (every < 1) every = 150; }
+      if (++ticks >= every) { rm_stat_print(ticks); ticks = 0; } }   /* 25.12.2026: DC_STATIC_MESH_LOG */
     g_dcvk_room_pass = 0;
     if (calc_live) { g_dc_calc_on = 0; calc_live_write(); }
     rr_stat_end();
@@ -31320,9 +34366,26 @@ static void calc_putenv(const char *k, const char *v) {
     char *s = (char *)malloc(n);
     if (!s) return;
     snprintf(s, n, "%s=%s", k, v);
+#ifdef _WIN32
     _putenv(s);                                  /* строка остаётся окружению - не освобождать */
+#else
+    putenv(s);                                   /* 13.12.2026 (Linux): POSIX - строка так же остаётся окружению */
+#endif
 #endif
 }
+#ifndef _WIN32
+/* 13.12.2026 (Linux, PR 27): environ as the Windows block GetEnvironmentStringsA gives - "K=V\0K=V\0\0" (free() it) */
+extern char **environ;
+static char *calc_env_block(void) {
+    size_t n = 1;
+    for (char **e = environ; e && *e; e++) n += strlen(*e) + 1;
+    char *b = (char *)malloc(n), *p = b;
+    if (!b) return NULL;
+    for (char **e = environ; e && *e; e++) { const size_t l = strlen(*e) + 1; memcpy(p, *e, l); p += l; }
+    *p = 0;
+    return b;
+}
+#endif
 static int calc_env_apply(const char *obj) {                       /* "env": {...} -> окружение процесса */
     const char *p = cj_ws(obj);
     char k[128], v[4096];
@@ -31573,7 +34636,11 @@ static int calc_write(const char *path, int live, const char *error) {
     if (zfo && !live) fprintf(stderr, "room calc: depth decisions in the answer - %d polygons pulled by console order, %d twins behind"
                              " (DC_ROOM_CALC_ZF=0 - without)\n", nzf, ndup);
     fprintf(f, "\n  ],\n  \"env\": {");
+#ifdef _WIN32
     {   char *eb = GetEnvironmentStringsA();
+#else
+    {   char *eb = calc_env_block();
+#endif
         int ne = 0;
         for (const char *e = eb; e && *e; e += strlen(e) + 1) {
             if (strncmp(e, "DC_", 3) != 0 && strncmp(e, "PSX_", 4) != 0) continue;
@@ -31585,7 +34652,11 @@ static int calc_write(const char *path, int live, const char *error) {
             fprintf(f, "%s\n    ", ne++ ? "," : "");
             calc_jstr(f, k); fprintf(f, ": "); calc_jstr(f, eq + 1);
         }
+#ifdef _WIN32
         if (eb) FreeEnvironmentStringsA(eb); }
+#else
+        free(eb); }
+#endif
     fprintf(f, "\n  }\n}\n");
     free((void *)v);
     if (fclose(f) != 0) { fprintf(stderr, "room calc: cannot write %s\n", tmp); return 0; }
@@ -32032,7 +35103,7 @@ void dc_room_script_scan(void)
  * debris in regardless of the flag.
  * DC_ROOM_BUILD=0 turns the assembly off. */
 static uint32_t s_build_gp[64];
-static int      s_build_n = 0; static uint32_t s_build_sig = 0;
+static int      s_build_n = 0; static uint32_t s_build_sig = 0; static int s_build_all = 0;      /* 29.12.2026: the build has come to its end; a room whose script puts no group of the world together (ST60C) counted as not built and was built on every tick */
 static int s_build_n_fwd(void) { return s_build_n; }
 static uint32_t s_build_gp_fwd(int g) { return (g >= 0 && g < s_build_n) ? s_build_gp[g] : 0u; }
 static int      s_build_cams = 0;
@@ -32522,6 +35593,24 @@ static int s_sk_room = -2, s_sk_nc = 0, s_sk_ok = 0, s_sk_npat = 0, s_sk_nlog = 
 static uint8_t s_sk_cr[SK_MAXC][32];                         /* новые CREATE студии - байты команды */
 static uint64_t s_sk_slots = 0;                              /* слоты студии */
 static uint32_t s_sk_key = 0, s_sk_pat[64];                  /* скрипт, в котором сняты DESTROY; их адреса */
+/* ===== 26.12.2026 - THE STUDIO'S OWN PIECES ARE THE STILL ROOM (DC_STUDIO_PIECE_STILL). His words (slot 13, ST307): the sign "1F" on the stairs goes away as one walks off. He has put a piece of wall there in the studio;
+ * the sign hangs 2 units before it. The bake knows the groups of the game alone, so a piece the studio adds by a CREATE of its own went the old way of a thing: the live order of the console (a step of 0.12 % of the depth
+ * a layer) and without the 0.5 % the room itself is set back by - from 400 mm on more than those 2 units, and the wall came out before the sign. As everything of a bake (bk_phys_on) such a piece is the geometry the studio
+ * shows: no live rules, the depth of the room. Its groups are read from the script in the memory, by the slot, the place and the turn of the new commands of script.txt. DC_STUDIO_PIECE_STILL=0 - as before */
+static uint32_t s_sk_og[SK_MAXC]; static int s_sk_ogn = 0;     /* their groups */
+static uint32_t s_sk_or[SK_MAXC][4]; static int s_sk_orn = 0;  /* and where the polygons of these are: triangles from, to, quads from, to */
+static int sk_own_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_STUDIO_PIECE_STILL"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "room studio keep: a piece the studio has added is the still room as everything of its bake - %s (DC_STUDIO_PIECE_STILL=0 - a thing with the live order of depth, as before)%c", v ? "on" : "off", 10); }
+    return v;
+}
+static void sk_own_add(uint32_t gp) {
+    gp &= 0x1FFFFFu;
+    if (gp < 0x100000u || gp + 12u > 0x200000u || bk_group(gp)) return;
+    for (int i = 0; i < s_sk_ogn; i++) if (s_sk_og[i] == gp) return;
+    if (s_sk_ogn < SK_MAXC) s_sk_og[s_sk_ogn++] = gp;
+}
 static int sk_hx(char c) { return (c >= '0' && c <= '9') ? c - '0' : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1; }
 static int sk_bytes(const char *s, uint8_t *b, int cap) {    /* hex-байты строки до ';' или до не-байта (->@XXXX, $@XXXX) */
     int n = 0;
@@ -32539,25 +35628,14 @@ static void sk_slot_list(uint64_t m, char *o, size_t cap) {
     if (!k) snprintf(o, cap, " none");
 }
 static void sk_load(int room) {
-    s_sk_room = room; s_sk_nc = 0; s_sk_slots = 0; s_sk_ok = 0; s_sk_npat = 0; s_sk_key = 0; s_sk_said_miss = 0;
+    s_sk_room = room; s_sk_nc = 0; s_sk_slots = 0; s_sk_ok = 0; s_sk_npat = 0; s_sk_key = 0; s_sk_said_miss = 0; s_sk_ogn = 0;
     extern const char *dc_mods_dir(void);
     const char *mods = dc_mods_dir(), *nm = dc_room_name(room);
     if (!mods || !nm || nm[0] != 'S' || nm[1] != 'T') return;
     char path[700]; snprintf(path, sizeof path, "%srooms\\%s\\script.txt", mods, nm);
-#ifdef DCME_RELEASE
-    /* ME 1.08 room edits: no file in the mods folder - the mod's own lines of this room's script, built into the program
-     * with the room (roomedit/rooms/STxxx/script.txt; setup writes it only for a room it put the edits onto) */
-    FILE *f = fopen(path, "rb");
-    DcMemFile *bf = NULL;
-    if (!f) { snprintf(path, sizeof path, "roomedit/rooms/%s/script.txt", nm); bf = dc_mf_open(path); }
-    if (!f && !bf) return;
+    DcSF *f = dc_sf_open(path, "rb"); if (!f) return;
     uint64_t orig = 0, mine = 0, own_d = 0; char ln[1200];
-    while (f ? (fgets(ln, sizeof ln, f) != NULL) : (dc_mf_gets(ln, sizeof ln, bf) != NULL)) {
-#else
-    FILE *f = fopen(path, "rb"); if (!f) return;
-    uint64_t orig = 0, mine = 0, own_d = 0; char ln[1200];
-    while (fgets(ln, sizeof ln, f)) {
-#endif
+    while (dc_sf_gets(ln, sizeof ln, f)) {
         const char *s = ln; while (*s == ' ' || *s == '\t') s++;
         int isnew = 1;
         if (*s == '@') { isnew = 0; s++; while (sk_hx(*s) >= 0) s++; }
@@ -32569,11 +35647,7 @@ static void sk_load(int room) {
             else if (n == 32 && s_sk_nc < SK_MAXC) { memcpy(s_sk_cr[s_sk_nc++], b, 32); mine |= 1ull << b[1]; }
         } else if (isnew && b[0] == 0x2F && b[1] == 3 && b[2] < 64) own_d |= 1ull << b[2];
     }
-#ifdef DCME_RELEASE
-    if (f) fclose(f); else dc_mf_close(bf);   /* ME 1.08 room edits */
-#else
-    fclose(f);
-#endif
+    dc_sf_close(f);
     s_sk_slots = mine & ~orig & ~own_d;
     if (s_sk_nc && s_sk_nlog < 200) { s_sk_nlog++;
         char a[200], c[200]; sk_slot_list(s_sk_slots, a, sizeof a); sk_slot_list(mine & (orig | own_d), c, sizeof c);
@@ -32585,7 +35659,7 @@ static void sk_patch(uint8_t *ram) {
     if (!sk_env() || !ram) return;
     const int room = dc_room_current();
     if (room != s_sk_room) sk_load(room);
-    if (!s_sk_slots) return;
+    if (!s_sk_slots && !s_sk_nc) return;
     if (rrm_u32(ram, 0x10001Cu) != 0x80100028u) return;                          /* блок комнаты ещё не на месте */
     const uint32_t scr = rrm_u32(ram, 0x100014u) & 0x1FFFFFu;
     if (scr < 0x100000u || scr + 128u >= 0x200000u) return;
@@ -32598,7 +35672,7 @@ static void sk_patch(uint8_t *ram) {
         for (int i = 0; i < s_sk_npat; i++) if (ram[s_sk_pat[i] + 1] != 0) { same = 0; break; }   /* комнату загрузили заново */
         if (same) return;
     }
-    s_sk_key = 0; s_sk_ok = 0; s_sk_npat = 0;
+    s_sk_key = 0; s_sk_ok = 0; s_sk_npat = 0; s_sk_ogn = 0;
     const uint32_t nsub = rrm_u32(ram, scr) / 4u;
     if (nsub == 0 || nsub > 256u) return;
     uint32_t st[256];
@@ -32610,9 +35684,9 @@ static void sk_patch(uint8_t *ram) {
         if (end - st[i] > 0x4000u) end = st[i] + 0x4000u;
         for (uint32_t pc = st[i]; pc + 4u <= end; ) {
             const uint8_t op = ram[pc];
-            if (op == 0x23 && pc + 32u <= end && ram[pc + 1] < 64 && ((s_sk_slots >> ram[pc + 1]) & 1ull)) {
+            if (op == 0x23 && pc + 32u <= end && ram[pc + 1] < 64) {
                 for (int c = 0; c < s_sk_nc; c++)                                /* группу студия при сборке копирует - её адрес другой */
-                    if (ram[pc + 1] == s_sk_cr[c][1] && !memcmp(ram + pc + 12, s_sk_cr[c] + 12, 12)) { found++; break; }
+                    if (ram[pc + 1] == s_sk_cr[c][1] && !memcmp(ram + pc + 12, s_sk_cr[c] + 12, 12)) { if ((s_sk_slots >> ram[pc + 1]) & 1ull) found++; sk_own_add(rrm_u32(ram, pc + 8u)); break; }      /* 26.12.2026: and its group */
             } else if (op == 0x2F && ram[pc + 1] == 3 && ram[pc + 2] < 64 && ((s_sk_slots >> ram[pc + 2]) & 1ull)) {
                 int had = 0; for (int q = 0; q < nd; q++) if (dpc[q] == pc) had = 1;
                 if (!had && nd < 64) dpc[nd++] = pc;
@@ -32622,7 +35696,7 @@ static void sk_patch(uint8_t *ram) {
             pc += sz;
         }
     }
-    if (!found) {                                                                /* скрипт в памяти - не тот, что у студии (ещё грузится) */
+    if (!found && !s_sk_ogn) {                                                   /* скрипт в памяти - не тот, что у студии (ещё грузится) */
         if (!s_sk_said_miss && s_sk_nlog < 200) { s_sk_said_miss = 1; s_sk_nlog++;
             fprintf(stderr, "room studio keep: %s - the room script in memory has none of the studio's new CREATE (not loaded yet, or another "
                             "file): nothing changed for now\n", dc_room_name(room)); }
@@ -32637,6 +35711,28 @@ static void sk_patch(uint8_t *ram) {
         fprintf(stderr, "room studio keep: %s - %d of the studio's new CREATE found in the room script; %d DESTROY of the studio's slots made "
                         "empty (slot@pc:%s) - the pieces it placed stay in every shot and scene (slots:%s)\n",
                 dc_room_name(room), found, nd, nd ? pl : " none", a); }
+}
+static void sk_own_tick(uint8_t *ram) {                      /* once a frame, before the ready mesh of the room is asked: where these groups are */
+    static uint32_t last = 0;
+    uint32_t h = 2166136261u; s_sk_orn = 0;
+    if (sk_own_on() && ram) sk_patch(ram);
+    if (sk_own_on() && ram && s_sk_ok && s_sk_room == dc_room_current())
+        for (int i = 0; i < s_sk_ogn; i++) {
+            const uint32_t gp = s_sk_og[i], t = rrm_u32(ram, gp) & 0x1FFFFFu, q = rrm_u32(ram, gp + 4u) & 0x1FFFFFu, nt = rrm_u16(ram, gp + 8u), nq = rrm_u16(ram, gp + 10u);
+            if (!(nt + nq) || nt > 8000u || nq > 8000u || t + nt * 40u > 0x200000u || q + nq * 52u > 0x200000u) continue;
+            uint32_t *o = s_sk_or[s_sk_orn++]; o[0] = t; o[1] = t + nt * 40u; o[2] = q; o[3] = q + nq * 52u;
+            for (int c = 0; c < 4; c++) h = (h ^ o[c]) * 16777619u;
+        }
+    if (h == last) return;
+    last = h; s_sk_own_gen++;
+    if (s_sk_orn && s_sk_nlog < 200) { int n = 0; s_sk_nlog++; for (int i = 0; i < s_sk_orn; i++) n += (int)((s_sk_or[i][1] - s_sk_or[i][0]) / 40u + (s_sk_or[i][3] - s_sk_or[i][2]) / 52u);
+        fprintf(stderr, "room studio keep: %s - %d group(s) of the studio's own pieces, %d polygons: the still room (DC_STUDIO_PIECE_STILL=0 - as before)%c", dc_room_name(s_sk_room), s_sk_orn, n, 10); }
+}
+static int sk_own_rec(uint32_t rec) {                        /* 1 - a polygon of a piece the studio has added */
+    if (!s_sk_orn || (s_rsub_mem && rec >= RSUB_BASE && rec < RSUB_BASE + s_rsub_len)) return 0;
+    rec &= 0x1FFFFFu;
+    for (int i = 0; i < s_sk_orn; i++) { const uint32_t *o = s_sk_or[i]; if ((rec >= o[0] && rec < o[1]) || (rec >= o[2] && rec < o[3])) return 1; }
+    return 0;
 }
 /* хук команды скрипта: до самого обработчика (он читает команду после входа) - снятие и запасной случай: DESTROY слота студии,
  * которого обход подпрограмм не нашёл, становится пустым в момент исполнения */
@@ -32868,7 +35964,7 @@ static uint32_t ss_cmd_len(const uint8_t *ram, uint32_t pc);
  * Конец считается один раз на скрипт (ss_index): патчи скрипта меняют только аргументы команд, не коды. =0 - как было (до конца RAM). */
 static uint32_t s_ss_lastend = 0x200000u;  /* конец кода последней по адресу подпрограммы (0x200000 - не найден / ключ =0) */
 static int ss_lastend_env(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_SS_LAST_SUB_END"); v = (e && *e == '0') ? 0 : 1; } return v; }
-static uint32_t ss_reach_end(const uint8_t *ram, uint32_t start, uint32_t lim) {
+static uint32_t ss_reach_end_by(const uint8_t *ram, uint32_t start, uint32_t lim, uint32_t (*len)(const uint8_t *, uint32_t)) {
     if (lim > 0x200000u) lim = 0x200000u;
     if (lim > start + 0x10000u) lim = start + 0x10000u;
     uint8_t seen[0x10000u / 32u];                                         /* бит на слово кода от начала подпрограммы */
@@ -32884,7 +35980,7 @@ static uint32_t ss_reach_end(const uint8_t *ram, uint32_t start, uint32_t lim) {
             const uint8_t op = ram[pc];
             if (op == 0x04 || op == 0x05 || op == 0x10 || op == 0x11) { if (pc + 4u > hi) hi = pc + 4u; break; }   /* конец пути */
             if (op >= 0x70) break;                                                                   /* не команда */
-            const uint32_t n = ss_cmd_len(ram, pc);
+            const uint32_t n = len(ram, pc);
             if (!n || pc + n > lim) break;
             if (pc + n > hi) hi = pc + n;
             const int32_t rel = (int32_t)(int16_t)(uint16_t)(ram[pc + 2] | (ram[pc + 3] << 8));
@@ -32895,6 +35991,136 @@ static uint32_t ss_reach_end(const uint8_t *ram, uint32_t start, uint32_t lim) {
     }
     return hi;
 }
+static uint32_t ss_reach_end(const uint8_t *ram, uint32_t start, uint32_t lim) { return ss_reach_end_by(ram, start, lim, ss_cmd_len); }
+/* ===== 25.12.2026 (gpu_vk_lampride.inl): WHAT THE SCRIPT OF A ROOM MAKES AND WHAT IT SENDS ON ITS WAY - by the room's file alone, once at the start of the game (the player: "let all of this be learned
+ * when the game starts ... no detecting in real time ... all the settings are in the data of the rooms already"). m - a memory with the block of the room at its place (0x100000). out - every CREATE (23)
+ * by its address: the entry of the table, the group, the place; cam - a routine of a camera of the room puts it (the start of the room, routine 0, is not one, though a camera may name it: ST611).
+ * moved[slot] - the script moves what is in it: a MOVE_BY (31) after the last SELECT of a section (22 03) in the same routine; the lift of the stages 4 (its walls k0..k2), 6 and 9 (k0..k4) - a
+ * mechanism of the stage, 58 of the type 16h. Over all 122 rooms of the disc it is the nine rooms and the pieces the studio finds by running the scripts (WORK_2026-12-25_LAMPRIDE\tools\rides_static.py) */
+static uint32_t rs_len(const uint8_t *m, uint32_t pc) {                /* the length of a command; of a zone (28) by its kind - the table of the game's handler is not in this memory */
+    static const uint8_t k28[12] = { 48, 40, 32, 36, 44, 32, 32, 52, 32, 32, 32, 32 };
+    if (m[pc] == 0x28) return m[pc + 2] < 12 ? k28[m[pc + 2]] : 4u;
+    return ss_cmd_len(m, pc);
+}
+static int rs_made_cmp(const void *a, const void *b) { const DcRoomMade *x = (const DcRoomMade *)a, *y = (const DcRoomMade *)b; return x->pc < y->pc ? -1 : x->pc > y->pc; }
+int dc_room_script_made(const uint8_t *m, int room, DcRoomMade *out, int cap, uint8_t *moved) {
+    memset(moved, 0, 64);
+    const uint32_t scr = rrm_u32(m, 0x100014u) & 0x1FFFFFu, cams = rrm_u32(m, 0x10000Cu) & 0x1FFFFFu;
+    if (rrm_u32(m, 0x10001Cu) != 0x80100028u || scr < 0x100000u || scr + 8u >= 0x200000u) return 0;
+    const uint32_t n = rrm_u32(m, scr) / 4u; if (!n || n > 256u) return 0;
+    uint32_t at[256]; uint8_t cam[256]; memset(cam, 0, sizeof cam);
+    for (uint32_t i = 0; i < n; i++) { at[i] = scr + rrm_u32(m, scr + i * 4u); if (at[i] < 0x100000u || at[i] >= 0x200000u) return 0; }
+    if (cams >= 0x100000u && cams + 8u < 0x200000u) { const uint32_t nc = rrm_u32(m, cams); for (uint32_t i = 0; i < nc && i < 64u && cams + 8u + 68u * i < 0x200000u; i++) cam[m[cams + 6u + 68u * i]] = 1; }
+    cam[0] = 0;
+    const int st = room >> 8; int got = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t end = 0x200000u; for (uint32_t j = 0; j < n; j++) if (at[j] > at[i] && at[j] < end) end = at[j];
+        if (end == 0x200000u) end = ss_reach_end_by(m, at[i], 0x200000u, rs_len);
+        int sel = -1;
+        for (uint32_t pc = at[i]; pc + 4u <= end && pc + 64u < 0x200000u;) {
+            const uint8_t op = m[pc];
+            if (op == 0x22) sel = m[pc + 1] == 3 && m[pc + 2] < 64 ? m[pc + 2] : -1;
+            else if (op == 0x31 && sel >= 0) moved[sel] = 1;
+            else if (op == 0x58 && m[pc + 2] == 0x16 && (st == 4 || st == 6 || st == 9)) for (int k = 0; k < (st == 4 ? 3 : 5); k++) moved[k] = 1;
+            else if (op == 0x23 && got < cap) {
+                DcRoomMade *q = &out[got++]; q->pc = pc; q->slot = m[pc + 1]; q->gp = rrm_u32(m, pc + 8u) & 0x1FFFFFu; q->cam = cam[i];
+                for (int u = 0; u < 3; u++) q->at[u] = rrm_s16(m, pc + 12u + 2u * (uint32_t)u);
+            }
+            const uint32_t l = rs_len(m, pc); if (!l) break; pc += l;
+        }
+    }
+    qsort(out, (size_t)got, sizeof *out, rs_made_cmp);
+    return got;
+}
+/* 29.12.2026: how[slot] - the axes (1 x, 2 y, 4 z) a routine of the script turns the piece of the slot about by steps: 45 (the step) with 33 (turn by it), or 2B on a field of the turn (6..8). m - as above */
+int dc_room_script_spun(const uint8_t *m, uint8_t *how) {
+    memset(how, 0, 64); int got = 0;
+    const uint32_t scr = rrm_u32(m, 0x100014u) & 0x1FFFFFu; if (rrm_u32(m, 0x10001Cu) != 0x80100028u || scr < 0x100000u || scr + 8u >= 0x200000u) return 0;
+    const uint32_t n = rrm_u32(m, scr) / 4u; if (!n || n > 256u || scr + 4u * n >= 0x200000u) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t a = scr + rrm_u32(m, scr + i * 4u); if (a < 0x100000u || a >= 0x200000u) return got;
+        uint32_t end = 0x200000u; for (uint32_t j = 0; j < n; j++) { const uint32_t b = scr + rrm_u32(m, scr + j * 4u); if (b > a && b < end) end = b; }
+        if (end == 0x200000u) end = ss_reach_end_by(m, a, 0x200000u, rs_len);
+        int sel = -1, st[3] = { 0, 0, 0 };
+        for (uint32_t pc = a; pc + 4u <= end && pc + 64u < 0x200000u;) {
+            const uint8_t op = m[pc]; int b = 0;
+            if (op == 0x22) sel = m[pc + 1] == 3 && m[pc + 2] < 64 ? m[pc + 2] : -1;
+            else if (op == 0x45) for (int q = 0; q < 3; q++) st[q] = rrm_s16(m, pc + 2u + 2u * (uint32_t)q);
+            else if (op == 0x33) { for (int q = 0; q < 3; q++) if (st[q]) b |= 1 << q; }
+            else if (op == 0x2B && m[pc + 2] >= 6 && m[pc + 2] <= 8) b = 1 << (m[pc + 2] - 6);
+            if (b && sel >= 0) { how[sel] |= (uint8_t)b; got++; }
+            const uint32_t l = rs_len(m, pc); if (!l) break; pc += l;
+        }
+    }
+    return got;
+}
+/* 1 - the point x, z lies in a zone of an item (28 N 4) of the script: the four corners x, z of its command */
+int dc_room_script_item_at(const uint8_t *m, int x, int z) {
+    const uint32_t scr = rrm_u32(m, 0x100014u) & 0x1FFFFFu; if (rrm_u32(m, 0x10001Cu) != 0x80100028u || scr < 0x100000u || scr + 8u >= 0x200000u) return 0;
+    const uint32_t n = rrm_u32(m, scr) / 4u; if (!n || n > 256u || scr + 4u * n >= 0x200000u) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t a = scr + rrm_u32(m, scr + i * 4u); if (a < 0x100000u || a >= 0x200000u) return 0;
+        uint32_t end = 0x200000u; for (uint32_t j = 0; j < n; j++) { const uint32_t b = scr + rrm_u32(m, scr + j * 4u); if (b > a && b < end) end = b; }
+        if (end == 0x200000u) end = ss_reach_end_by(m, a, 0x200000u, rs_len);
+        for (uint32_t pc = a; pc + 4u <= end && pc + 64u < 0x200000u;) {
+            if (m[pc] == 0x28 && m[pc + 2] == 4) {
+                int pos = 0, neg = 0;
+                for (uint32_t q = 0; q < 4; q++) {
+                    const uint32_t p0 = pc + 4u + 4u * q, p1 = pc + 4u + 4u * ((q + 1u) & 3u);
+                    const long long ax = rrm_s16(m, p0), az = rrm_s16(m, p0 + 2u), bx = rrm_s16(m, p1), bz = rrm_s16(m, p1 + 2u), c = (bx - ax) * (z - az) - (bz - az) * (x - ax);
+                    if (c > 0) pos++; else if (c < 0) neg++;
+                }
+                if (!(pos && neg)) return 1;
+            }
+            const uint32_t l = rs_len(m, pc); if (!l) break; pc += l;
+        }
+    }
+    return 0;
+}
+/* 29.12.2026. His words: "and these fans of the boat are one-sided now, the texture is one-sided. Make them two-sided". The blades are a flat piece with one face, and the script spins it in its own plane: from behind there was nothing in the ring. Such a piece
+ * - flat along the axis a routine turns it about - shows both its sides, in every room and under every camera (over the whole game: the boat of ST60C; the same boat in ST610 has a second face of its own). Found once for a room, by its file.
+ * DC_FAN_TWOSIDED=0 - as before */
+static struct { uint32_t t0, t1, q0, q1; } s_disc[8]; static int s_disc_n = 0; static uint32_t s_disc_key = 0u;
+/* 30.12.2026: the script of the room as it lies now - its table and its routines; once a pass. It comes from the disc after the pieces: the question about the blades was asked while it was not there yet, and "none" stayed for the whole visit (his slot 59, the way into
+ * ST60C through the cabin: the fans were one-sided again and stood still between two ticks). While there are none, the question is asked again when the script has changed */
+static uint32_t rl_script_sum(const uint8_t *ram) {
+    extern int g_dc_pass_id; static int pass = -1; static uint32_t sum = 0u; if (pass == g_dc_pass_id) return sum;
+    pass = g_dc_pass_id; sum = 0u; const uint32_t scr = rrm_u32(ram, 0x100014u) & 0x1FFFFFu; if (scr < 0x100000u || scr + 8u >= 0x200000u) return 0u;
+    const uint32_t n = rrm_u32(ram, scr) / 4u; if (!n || n > 256u || scr + 4u * n >= 0x200000u) return 0u;
+    uint32_t end = scr + 4u * n; for (uint32_t i = 0; i < n; i++) { const uint32_t a = scr + rrm_u32(ram, scr + i * 4u); if (a > end && a < 0x200000u) end = a; }
+    end = end + 1024u < 0x200000u ? end + 1024u : 0x200000u; uint32_t h = 2166136261u;
+    for (uint32_t a = scr & ~3u; a + 4u <= end; a += 4u) h = (h ^ rrm_u32(ram, a)) * 16777619u;
+    return sum = h ? h : 1u;
+}
+static int rl_disc_has(uint32_t rec) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DC_FAN_TWOSIDED"); on = (e && *e == '0') ? 0 : 1; }
+    const uint8_t *ram = memory_get_ram_ptr(); if (!on || !ram) return 0;
+    const uint32_t key = (rrm_u32(ram, 0x100014u) * 31u ^ rrm_u32(ram, 0x10000Cu) * 17u ^ rrm_u32(ram, 0x100000u)) + (uint32_t)s_bk_st * 65537u + 1u;
+    static uint32_t scs = 0u; static int asked = 0; if (key != s_disc_key) asked = 0;
+    const uint32_t scn = s_disc_n || asked >= 60 ? scs : rl_script_sum(ram);
+    if (key != s_disc_key || scn != scs) {
+        s_disc_key = key; scs = scn; asked++; s_disc_n = 0;
+        static DcRoomMade M[512]; uint8_t mv[64], how[64]; const int nm = dc_room_script_spun(ram, how) ? dc_room_script_made(ram, s_bk_st, M, 512, mv) : 0;
+        for (int i = 0; i < nm && s_disc_n < 8; i++) {
+            const int h = M[i].slot < 64 ? how[M[i].slot] : 0, ax = h == 1 ? 0 : h == 2 ? 1 : h == 4 ? 2 : -1; const uint32_t gp = M[i].gp; if (ax < 0 || gp < 0x100000u || gp + 12u >= 0x200000u) continue;
+            const uint32_t t = rrm_u32(ram, gp) & 0x1FFFFFu, q = rrm_u32(ram, gp + 4u) & 0x1FFFFFu; const int nt = rrm_u16(ram, gp + 8u), nq = rrm_u16(ram, gp + 10u);
+            if (nt + nq < 1 || nt + nq > 400 || t < 0x100000u || q < 0x100000u || t + 40u * (uint32_t)nt >= 0x200000u || q + 52u * (uint32_t)nq >= 0x200000u) continue;
+            int had = 0; for (int j = 0; j < s_disc_n; j++) had |= s_disc[j].t0 == t && s_disc[j].q0 == q; if (had) continue;
+            int lo[3] = { 32767, 32767, 32767 }, hi[3] = { -32768, -32768, -32768 };
+            for (int j = 0; j < nt + nq; j++) for (int k = 0; k < (j < nt ? 3 : 4); k++) for (int c = 0; c < 3; c++) {
+                const int v = rrm_s16(ram, (j < nt ? t + 40u * (uint32_t)j : q + 52u * (uint32_t)(j - nt)) + 8u * (uint32_t)k + 2u * (uint32_t)c); if (v < lo[c]) lo[c] = v; if (v > hi[c]) hi[c] = v; }
+            const int e0 = hi[(ax + 1) % 3] - lo[(ax + 1) % 3], e1 = hi[(ax + 2) % 3] - lo[(ax + 2) % 3], ea = hi[ax] - lo[ax]; if (e0 < 1 || e1 < 1 || ea * 20 > (e0 < e1 ? e0 : e1)) continue;
+            s_disc[s_disc_n].t0 = t; s_disc[s_disc_n].t1 = t + 40u * (uint32_t)nt; s_disc[s_disc_n].q0 = q; s_disc[s_disc_n++].q1 = q + 52u * (uint32_t)nq;
+            fprintf(stderr, "room: ST%03X grp %06X - flat, spun by the script in its own plane (the blades of a fan, %d x %d): both its sides are drawn (DC_FAN_TWOSIDED=0 - one, as before)%c", (unsigned)s_bk_st, gp, e0, e1, 10);
+        }
+    }
+    rec &= 0x1FFFFFu;
+    for (int i = 0; i < s_disc_n; i++) if ((rec >= s_disc[i].t0 && rec < s_disc[i].t1) || (rec >= s_disc[i].q0 && rec < s_disc[i].q1)) return 1;
+    return 0;
+}
+/* 29.12.2026: the same for what the game draws of the room by itself (a piece that hangs on another one: the fans of the boat of ST60C hang on the boat). rec - the address of the polygon's record. Asked by the test of the side in the GTE (gte.cpp) and by the
+ * drop of the back sides before the raster (gpu.c dc_scene_fx_keep) */
+int dc_room_disc(uint32_t rec) { rec &= 0x1FFFFFFFu; return rec >= 0x100000u && rec < 0x200000u && s_bk_st > 0 && rl_disc_has(rec); }
 /* 02.12: конец подпрограммы i - начало следующей по адресу; у последней - её достижимый конец (s_ss_lastend) */
 static uint32_t ss_sub_end(int i) {
     const uint32_t pc = s_ss_subpc[i]; uint32_t end = 0x200000u;
@@ -33259,6 +36485,7 @@ static void el_tick(void);
 static void pk_hook(uint32_t fn, uint32_t task); static void pk_tick(void);   /* ⭐ 01.12 (слот 91): подбор не закрывает открытое (DC_PICKUP_KEEP_OPEN) */
 #define LL_MAXG 4
 static uint32_t s_ll_sig = 0u; static uint32_t s_ll_ig[64][LL_MAXG]; static uint8_t s_ll_ign[64]; static uint8_t s_ll_init[256];
+static uint32_t s_ll_sg[64][LL_MAXG]; static uint8_t s_ll_sgn[64];   /* 20.12: groups the shot routines put into each slot */
 static int16_t s_ll_ip[64][LL_MAXG][6];            /* 17.11: поза начала (место x,y,z, поворот x,y,z) из того же CREATE инициализации */
 static uint32_t s_ll_pa[8]; static uint8_t s_ll_po[8][4], s_ll_pw[8][4], s_ll_pl[8]; static int s_ll_pn = 0, s_ll_nlog = 0;
 static int s_ll_back = 0, s_ll_back_j = -1; static uint32_t s_ll_back_pc = 0u, s_ll_back_g = 0u; static uint64_t s_ll_back_vb = 0u;
@@ -33286,8 +36513,24 @@ static uint32_t ll_sub_end(int i) {
 static void ll_index(const uint8_t *ram) {          /* группы начала по слотам: CREATE инициализации и того, что она зовёт */
     if (s_ll_sig == s_ss_sig) return;
     s_ll_sig = s_ss_sig; memset(s_ll_ign, 0, sizeof s_ll_ign); memset(s_ll_init, 0, sizeof s_ll_init);
+    memset(s_ll_sgn, 0, sizeof s_ll_sgn);
     s_ll_back = 0;
     if (s_ss_nsub <= 0) return;
+    /* 20.12.2026 (DC_STORY_LAST_LOOK_SHOT): what the shot routines (the camera table and what they call) put into each slot -
+     * a camera's set of a place, never an event's version (ll_find_back) */
+    for (int i = 1; i < s_ss_nsub; i++) {
+        if (!s_ss_camsub[i]) continue;
+        const uint32_t end = ll_sub_end(i);
+        for (uint32_t pc = s_ss_subpc[i], st = 0; pc + 4u <= end && st < 4000u; st++) {
+            if (ram[pc] == 0x23 && pc + 32u <= end && ram[pc + 1] < 64) {
+                const int sl = ram[pc + 1]; const uint32_t g = rrm_u32(ram, pc + 8u) & 0x1FFFFFu; int had = 0;
+                for (int q = 0; q < s_ll_sgn[sl]; q++) if (s_ll_sg[sl][q] == g) had = 1;
+                if (!had && s_ll_sgn[sl] < LL_MAXG) s_ll_sg[sl][s_ll_sgn[sl]++] = g;
+            }
+            const uint32_t sz = sf_cmd_len(ram, pc); if (!sz) break;
+            pc += sz;
+        }
+    }
     s_ll_init[0] = 1;
     for (int pass = 0; pass < 8; pass++) {
         int more = 0;
@@ -33318,6 +36561,30 @@ static int ll_is_init(int sl, uint32_t g) {
     if (sl < 0 || sl >= 64) return 0;
     g &= 0x1FFFFFu;
     for (int q = 0; q < s_ll_ign[sl]; q++) if (s_ll_ig[sl][q] == g) return 1;
+    return 0;
+}
+/* ⭐ 20.12.2026 (игрок, ST100: «И у стульев есть два варианта... Стул сейчас не разбивается почему-то»). Сцена с раптором (sub 6)
+ * сносит целый стол (слот 1, 103C50) и кладёт в слот 2 упавший стул 106708. Последний вид (выше) принимал 106708 за группу начала
+ * слота 2 (её кладёт ветка инициализации при флаге 0/9 - вид после сцены) и оставлял в слоте «версию события» 104FC0 - но её положила
+ * не сцена, а подпрограмма ракурса 2 (набор того же стула под камеру): после сцены стоял целый стул 104FC0, повёрнутый на 2736.
+ * Замер портом (pf_st100.py): с правилом в слоте 2 104FC0, с DC_STORY_LAST_LOOK=0 - 106708, как у консоли. Теперь группа, которую в
+ * этот слот кладёт подпрограмма ракурса, - набор камеры, не версия события: последний вид не срабатывает, сцена идёт, как у консоли.
+ * ST202 (сейф, ради него правило) не затронут: открытый сейф 106650 кладёт событие 25, ракурсы слот 3 не трогают. Общее правило для
+ * всех комнат. DC_STORY_LAST_LOOK_SHOT=0 - как было. */
+static int ll_shot_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_STORY_LAST_LOOK_SHOT"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "story last look: a group a shot routine of the room puts into the slot (a camera's set of the place) is not the "
+                        "event's version - the last look leaves such a slot to the event, as the console does: %s (DC_STORY_LAST_LOOK_SHOT)%c",
+                v ? "on" : "off - as before", 10);
+    }
+    return v;
+}
+static int ll_is_shot(int sl, uint32_t g) {
+    if (sl < 0 || sl >= 64) return 0;
+    g &= 0x1FFFFFu;
+    for (int q = 0; q < s_ll_sgn[sl]; q++) if (s_ll_sg[sl][q] == g) return 1;
     return 0;
 }
 /* ⭐ 27.11.2026 (игрок, слот 61, ST201: «В начале сцены показываются оба варианта локации, типа разбитое и целое. Надо это
@@ -33413,6 +36680,14 @@ static int ll_find_back(const uint8_t *ram, uint32_t S, uint32_t pc0, uint32_t e
                     const uint32_t A = rrm_u32(ram, pc + 8u) & 0x1FFFFFu, e = S + 0x7CDCu + 136u * (uint32_t)j;
                     const uint32_t B = rrm_u32(ram, e + 60u) & 0x1FFFFFu;
                     if ((rrm_u32(ram, e + 48u) & 1u) && B >= 0x100000u && B < 0x200000u && B != A && ll_is_init(j, A) && !ll_is_init(j, B)) {
+                        if (ll_shot_env() && ll_is_shot(j, B)) {             /* ⭐ 20.12: набор ракурса, не версия события */
+                            static int nl = 0;
+                            if (nl < 24) { nl++;
+                                fprintf(stderr, "story last look: room %d slot %d holds %06X put there by a shot routine (a camera's set, not "
+                                                "the event's version): the event's CREATE of %06X at pc %06X and its removals go as on the "
+                                                "console (DC_STORY_LAST_LOOK_SHOT=0 off)%c", dc_room_current(), j, B, A, pc, 10); }
+                            pc += 32u; continue;
+                        }
                         *pj = j; *pb = B; *pcc = pc; return 1;
                     }
                 }
@@ -33720,12 +36995,46 @@ static void ss_pose_mark(uint32_t fn, uint32_t task) {
     s_ss_pmv[k] = (uint8_t)((psub > 0 && s_ss_camsub[psub]) ? 1 : 2); s_ss_pml[k] = g_savestate_loads;
 }
 static int ss_slot_placed_by_shot(int k) { return k >= 0 && k < 36 && s_ss_pmv[k] == 1 && s_ss_pml[k] == g_savestate_loads; }
+/* 23.12.2026 (DC_LADDER_FIT, pt_anim.c): the script puts her (36) before a ladder motion (24) it leads her through (2A 00 21 = 2) - she is put where her feet
+ * and hands come to rest on the rungs. The bytes of the command are lent for the handler and given back at the next command (dh_restore), as at our doors. */
+extern int dc_ladder_place(int16_t *q, int yaw, uint32_t hdr);
+static void ladder_her_place(uint32_t task) {
+    if (s_dh_on) return;
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
+    task &= 0x1FFFFFu;
+    if (task < 0xC5010u || task >= 0xC5010u + 1760u || (task - 0xC5010u) % 176u || ram[task + 10u] != 2 || ram[task + 11u] != 10) return;   /* she is selected */
+    const uint32_t pc = rrm_u32(ram, task + 0x58u) & 0x1FFFFFu;
+    if (pc < 0x100000u || pc + 8u > 0x200000u || ram[pc] != 0x36) return;
+    int yaw = rrm_s16(ram, 0xB92B6u) & 4095, lead = 0; uint32_t hdr = 0;
+    for (uint32_t o = pc + 8u, n = 0; n < 24u && o + 8u <= 0x200000u; n++) {
+        const uint8_t op = ram[o]; const uint32_t len = sf_cmd_len(ram, o);
+        if (!len || op == 0x04 || op == 0x05 || op == 0x0C || op == 0x0E || op == 0x36) break;
+        if (op == 0x37) yaw = rrm_s16(ram, o + 4u) & 4095;
+        if (op == 0x2A && ram[o + 2u] == 0x21 && rrm_s16(ram, o + 4u) == 2) lead = 1;
+        if (op == 0x24 && !hdr) hdr = rrm_u32(ram, o + 4u) & 0x1FFFFFu;
+        o += len;
+    }
+    if (!lead || !hdr) return;
+    int16_t q[3] = { rrm_s16(ram, pc + 2u), rrm_s16(ram, pc + 4u), rrm_s16(ram, pc + 6u) };
+    if (!dc_ladder_place(q, yaw, hdr) || !memcmp(q, ram + pc + 2u, 6)) return;
+    s_dh_a = pc + 2u; memcpy(s_dh_old, ram + pc + 2u, 6); memcpy(s_dh_new, q, 6); memcpy(ram + pc + 2u, q, 6); s_dh_on = 1;
+}
 /* хук входа в обработчики команд скрипта (debug_server.c): fn — адрес обработчика, task — задача скрипта (a0) */
+/* 25.12.2026 (gpu_vk_lampride.inl): the script made a section in the slot (CREATE, 23) - the same group in the same slot is a new piece then, not one put to another place */
+static void lr_made_note(uint32_t fn, uint32_t task) {
+    extern unsigned g_dc_sec_made[36]; extern int16_t g_dc_sec_made_at[36][3]; extern int g_dc_sec_made_ld[36]; extern int g_savestate_loads;
+    if (fn != 0x800570F8u) return;
+    const uint8_t *ram = memory_get_ram_ptr(); task &= 0x1FFFFFu; if (!ram || task < 0x10000u || task + 0x60u >= 0x200000u) return;
+    const uint32_t pc = rrm_u32(ram, task + 0x58u) & 0x1FFFFFu; if (pc < 0x100000u || pc + 32u > 0x200000u || ram[pc] != 0x23 || ram[pc + 1] >= 36) return;
+    const int k = ram[pc + 1]; g_dc_sec_made[k]++; g_dc_sec_made_ld[k] = g_savestate_loads;
+    for (int q = 0; q < 3; q++) g_dc_sec_made_at[k][q] = rrm_s16(ram, pc + 12u + 2u * (uint32_t)q);
+}
 void dc_room_script_op_hook(uint32_t fn, uint32_t task) {
+    lr_made_note(fn, task);                                                 /* 25.12.2026 */
     dh_restore();                                                           /* 30.11 (DC_DOOR_HER_KEEP): прошлая команда своё прочла */
     if (fn == 0x80057D58u || fn == 0x80057E40u) { ss_pose_mark(fn, task); ll_hook(fn, task);   /* ⭐ 17.11: команды 36/37 - только последняя поза */
         pk_hook(fn, task);                                                  /* ⭐ 01.12 (слот 91): подбор не закрывает открытое */
-        if (fn == 0x80057D58u) door_her_place(task);                        /* 30.11: Регина в сцене нашей двери - без рывка */
+        if (fn == 0x80057D58u) { door_her_place(task); ladder_her_place(task); }   /* 30.11: Регина в сцене нашей двери - без рывка; 23.12: на лестнице */
         return; }
     sk_hook(fn, task);                                                      /* 14.11: куски студии остаются */
     ll_hook(fn, task);                                                      /* ⭐ 17.11: последний вид события */
@@ -33833,7 +37142,10 @@ void dc_room_script_op_hook(uint32_t fn, uint32_t task) {
                     fprintf(stderr, "slot story: room %d slot %d hidden again by shot routine %d (pc %06X) - the story show is over, the room script decides again (DC_SLOT_STORY_LIVE=0 off)%c",
                             dc_room_current(), slot, sub, pc, 10); } }
         }
-        if (on && s_ss_ovr[slot] == 1 && ss_cam_env()) {                    /* 21.09 ночь: но показ ракурсом снимает сюжетное «спрятано» — как у консоли */
+        /* 26.12.2026 (his slot 23, ST600: "slot 26 shown again by shot routine 7"): a routine that shows a slot first and hides it again by the flags of the story has not shown it - what counts is how it leaves the slot (s_ss_camvis_any: some shot
+         * of this phase leaves it shown at the current flags). DC_STORY_CAM_FINAL=0 - the first command alone, as before */
+        static int fin = -1; if (fin < 0) { const char *e = getenv("DC_STORY_CAM_FINAL"); fin = (e && *e == '0') ? 0 : 1; }
+        if (on && s_ss_ovr[slot] == 1 && ss_cam_env() && !(fin && s_ss_ready && !s_ss_camvis_any[slot])) {      /* 21.09 ночь: но показ ракурсом снимает сюжетное «спрятано» — как у консоли */
             s_ss_ovr[slot] = 0;
             if (s_ss_lognum[slot] < 6) { s_ss_lognum[slot]++;
                 fprintf(stderr, "slot story: room %d slot %d shown again by shot routine %d (pc %06X) - the story hide is over, the whole room keeps it (DC_SLOT_STORY_CAM=0 off)%c",
@@ -34136,6 +37448,16 @@ static void bs_finish(void) {
                         "different pieces on one place no shot shows together left to the game as versions (DC_ROOM_PLACED_SET=0 off)%c",
                 dc_room_current(), ng, gn ? got : " none", nver, 10);
 }
+/* 26.12.2026 (his slot 36, ST50C: "the door is not there at first, right in front of you; come closer and it loads"): TWO PIECES A SHOT SHOWS TOGETHER ARE NOT VERSIONS OF ONE PLACE. The door at the end of the corridor is two leaves put up at one
+ * point (1021B0 and 10228C at 8050,0,-4000); shots 3, 4 .. show both, the shot of the far end cuts both away. Any two different pieces at one place were taken for versions of it and left to the shots - and the doorway stood black from afar. A
+ * version is what no shot of this phase shows together with the other one (as the set of the shared slots, bs_finish, and the cut-aways of a place, pv_cutaway_with, have it already). DC_PLACE_VERSION_TOGETHER=0 - as before */
+static int bp_shown_together(int a, int b) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_PLACE_VERSION_TOGETHER"); on = (e && *e == '0') ? 0 : 1; }
+    if (!on || a == b || a < 0 || b < 0 || a >= 64 || b >= 64) return 0;
+    for (int c = 0; c < 64; c++) if (s_pv_have[c] && ((s_pv_vis[c] >> a) & 1ull) && ((s_pv_vis[c] >> b) & 1ull)) return 1;
+    return 0;
+}
 /* после всех ракурсов фазы: список кусков и лог */
 static void bp_finish(const uint8_t *ram) {
     s_bp_n = 0;
@@ -34157,7 +37479,7 @@ static void bp_finish(const uint8_t *ram) {
     }
     for (int i = 0; i < s_bp_n; i++) for (int j = i + 1; j < s_bp_n; j++)      /* разные куски на одном месте — версии под ракурс */
         if (s_bp[i].gp != s_bp[j].gp && abs(s_bp[i].p[0] - s_bp[j].p[0]) < 64 && abs(s_bp[i].p[1] - s_bp[j].p[1]) < 64 &&
-            abs(s_bp[i].p[2] - s_bp[j].p[2]) < 64) s_bp[i].bad = s_bp[j].bad = 1;
+            abs(s_bp[i].p[2] - s_bp[j].p[2]) < 64 && !bp_shown_together(s_bp[i].slot, s_bp[j].slot)) s_bp[i].bad = s_bp[j].bad = 1;
     char got[400]; int gn = 0; got[0] = 0; int ng = 0;
     for (int i = 0; i < s_bp_n; i++) {
         if (!s_bp[i].bad) ng++;
@@ -34665,9 +37987,16 @@ static int bp_child_k(const uint8_t *ram, uint32_t S, int k, float *place, float
                           "(DC_ROOM_PLACED_PARENT=0 off)%c", k, g, par, place[0], place[1], place[2], 10); } }
     return 1;
 }
+static int rl_gp_plain(const uint8_t *ram, uint32_t gp) {      /* 26.12.2026: the group is in the table as a plain piece of the room (type 0, no parent) */
+    const uint32_t T = rz_table(); if (!T) return 0;
+    for (int k = 0; k < 36; k++) { const uint32_t e = T + 136u * (uint32_t)k, rp = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu;
+        if ((rrm_u32(ram, e + 60u) & 0x1FFFFFu) == (gp & 0x1FFFFFu)) return ram[e + 46u] == 0 && (!rp || rp == ((T - 0x7CDCu + 180u) & 0x1FFFFFFFu)); }
+    return 0;
+}
 /* 02.10: кусок со своим местом pl и поворотом M (в комнате) трансформом достройки: R·M и T + R·(pl − место пары) */
 static int bp_emit(const uint8_t *ram, uint32_t gp, const float *pl, const float *M, const float *fR, const float *fT, const float *fP,
                    const float *fD, const float *fDT, float h, float ofx, float ofy, float wsx) {
+    if (blt_group(gp)) return 0;                                   /* 26.12.2026: it runs past (pt_belt.inl) */
     const uint32_t tri = rrm_u32(ram, gp) & 0x1FFFFFFFu, quad = rrm_u32(ram, gp + 4) & 0x1FFFFFFFu;
     const int nt = rrm_u16(ram, gp + 8), nq = rrm_u16(ram, gp + 10);
     if (nt > 8000 || nq > 8000 || tri < 0x100000u || tri >= 0x200000u) return 0;
@@ -34684,8 +38013,13 @@ static int bp_emit(const uint8_t *ram, uint32_t gp, const float *pl, const float
     if (s_dr_req.on) door_row_put(gp, R2, T2);                     /* 28.11 (DC_DOOR_OURS): строка куска двери - кадр A и следующий такт */
     if (s_pm_req.on) pm_row_put(gp, R2, T2);                       /* 30.11 (DC_PIECE_WARP_PLACED): едущий поставленный кусок */
     s_rl_piece_npoly = nt + nq;
-    for (int q = 0; q < nt; q++) rl_emit_poly(ram, tri + (uint32_t)q * 40u, 3, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 0);
-    for (int q = 0; q < nq; q++) rl_emit_poly(ram, quad + (uint32_t)q * 52u, 4, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 0);
+    s_rl_rest = s_rl_law && rl_gp_plain(ram, gp);
+    const float po[3] = { d[0] + fP[0], d[1] + fP[1], d[2] + fP[2] }; const uint32_t *pid = rl_carry_ids(ram, dc_lmst_pick(s_bk_st), tri, nt, quad, nq, Mt, po, rl_law_ids(ram, tri, nt, quad, nq, Mt, po)); s_rl_rest = 0;      /* 26.12.2026: at its place it has the light of the map */
+    { const RmCall rc = { ram, tri, quad, nt, nq, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 0, -1, pid, s_rl_lmid, NULL, 0u }; if (rm_piece(&rc)) return 1; }      /* 25.12.2026: the ready mesh of the piece */
+    const uint32_t plm = s_rl_lmid;
+    for (int q = 0; q < nt; q++) { if (pid) s_rl_lmid = pid[q]; rl_emit_poly(ram, tri + (uint32_t)q * 40u, 3, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 0); }
+    for (int q = 0; q < nq; q++) { if (pid) s_rl_lmid = pid[nt + q]; rl_emit_poly(ram, quad + (uint32_t)q * 52u, 4, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 0); }
+    s_rl_lmid = plm;
     return 1;
 }
 /* ⭐⭐ 07-08.11.2026 (M4) - СТАТИКА КОМНАТЫ - ОДНА МОДЕЛЬ. Игрок: «...я запекаю, редактирую и запекаю эту сцену в студии, и все
@@ -34820,6 +38154,16 @@ static int md_find_twin(const uint8_t *ram, uint32_t G, const int16_t *pl, const
     }
     return -1;
 }
+/* 24.12.2026 (SHK_STEP): the place of the model a piece of the same group stands nearer to than one step of the light's map; -1 - none */
+static int md_near(uint32_t G, const int16_t *pl, const float *M) {
+    for (int i = 0; i < s_md_n; i++) {
+        const MdPlace *P = &s_md_p[i]; int same = P->gp == G;
+        for (int q = 0; q < 3 && same; q++) if (abs(P->pl[q] - pl[q]) > SHK_STEP) same = 0;
+        for (int q = 0; q < 9 && same; q++) if (fabsf(P->M[q] - M[q]) > 0.01f) same = 0;
+        if (same) return i;
+    }
+    return -1;
+}
 static int md_add(uint32_t G, int ident, const int16_t *pl, const int16_t *rot) {
     if (s_md_n >= MD_MAX) return -1;
     MdPlace *P = &s_md_p[s_md_n];
@@ -34898,9 +38242,9 @@ static void md_nm_studio_txt(const char *nm) {
     const char *mods = dc_mods_dir();
     if (!mods || !nm || nm[0] != 'S' || nm[1] != 'T') return;
     char path[700]; snprintf(path, sizeof path, "%srooms\\%s\\script.txt", mods, nm);
-    FILE *f = fopen(path, "rb"); if (!f) return;
+    DcSF *f = dc_sf_open(path, "rb"); if (!f) return;
     static char ln[8192];
-    while (fgets(ln, sizeof ln, f)) {
+    while (dc_sf_gets(ln, sizeof ln, f)) {
         const char *p = ln;
         while (*p == ' ' || *p == '\t') p++;
         if (*p != '@' && *p != '#') continue;                                   /* не строка команды */
@@ -34933,7 +38277,7 @@ static void md_nm_studio_txt(const char *nm) {
             break;
         }
     }
-    fclose(f);
+    dc_sf_close(f);
 }
 /* 1 - скрипт комнаты разобран так, как его читает студия (placement.cpp script_walk): от каждой подпрограммы каталога по её
  * переходам - RETURN и концы (04 05 10 11) обрывают, JMP (0C) и BRANCH always (0E 00) ведут дальше на цель, BRANCH по условию
@@ -35270,6 +38614,26 @@ static int md_whole_together(int ka, int kb) {
 /* 1 - на этом месте стоит кусок ракурса (bp_*) другой группы, и ни один ракурс фазы не показывает их вместе: версия места под
  * ракурс, целой комнатой не берём (куски с общей точкой, которые ракурс показывает вместе, - дверь 11792C и осколки 100230 слота
  * 11 в ST10D, - не версии) */
+static int md_whole_bp_near(uint32_t G, const int16_t *pl, int k);
+int dc_room_model_has(uint32_t gp);
+/* 25.12.2026 (memory.c, the union of the slots; DC_UNION_SHOTS): 1 - the piece of the slot k has a place of its own, some shot of this phase shows it at the current flags, it is the only one of its
+ * slot, no other piece stands at its place instead of it, and nobody else draws it (the model of the room, the placed pieces bp_*) */
+int dc_room_slot_shot_piece(int k, uint32_t gp) {
+    const uint8_t *ram = memory_get_ram_ptr(), *sp = memory_get_scratchpad_ptr();
+    if (!ram || !sp || !s_ss_ready || k < 0 || k >= 36 || !s_ss_camvis_any[k] || s_ss_mixed[k]) return 0;
+    gp &= 0x1FFFFFu; if ((s_ss_gp[k] & 0x1FFFFFu) != gp || dc_room_model_has(gp)) return 0;
+    if (s_build_sig != s_rrm_sig || rrm_signature(ram) != s_rrm_sig) return 0;                             /* the script read is the one of this room */
+    for (int i = 0; i < s_bp_n; i++) if (s_bp[i].slot == k && (s_bp[i].gp & 0x1FFFFFu) == gp) return 0;
+    const uint32_t S = rrm_u32(sp, 0) & 0x1FFFFFu, e = S + 0x7CDCu + 136u * (uint32_t)k; if (!S || e + 136u > 0x200000u) return 0;
+    const int16_t pl[3] = { rrm_s16(ram, e + 32u), rrm_s16(ram, e + 34u), rrm_s16(ram, e + 36u) };
+    if (!(pl[0] | pl[1] | pl[2]) || md_whole_bp_near(gp, pl, k)) return 0;                             /* without a place - the body of the room */
+    for (int j = 0; j < 36; j++) {
+        const uint32_t q = S + 0x7CDCu + 136u * (uint32_t)j; const uint32_t g = rrm_u32(ram, q + 60u) & 0x1FFFFFu;
+        if (j == k || !(rrm_u32(ram, q + 48u) & 1u) || g == gp || g < 0x100000u) continue;
+        if (abs(rrm_s16(ram, q + 32u) - pl[0]) < 64 && abs(rrm_s16(ram, q + 34u) - pl[1]) < 64 && abs(rrm_s16(ram, q + 36u) - pl[2]) < 64 && !md_whole_together(k, j)) return 0;
+    }
+    return 1;
+}
 static int md_whole_bp_near(uint32_t G, const int16_t *pl, int k) {
     if (!bp_env() || s_bp_n <= 0 || s_build_sig != s_rrm_sig) return 0;
     for (int i = 0; i < s_bp_n; i++) {
@@ -35286,6 +38650,24 @@ static int md_gone(const uint8_t *ram, uint32_t S, const MdPlace *P) {
     if (!ss_env() || ss_room_sig(ram) != s_ss_sig || (s_ss_gone_n == 0 && s_sd_gone_n == 0)) return 0;
     return ss_gone_q(ram, S, P->gp, 1, P->pl[0], P->pl[1], P->pl[2]);
 }
+#ifndef DCME_RELEASE
+int dc_room_model_why(int k) {      /* 25.12.2026 (DC_UNION_DBG): the first condition of md_whole_load the slot does not meet */
+    const uint8_t *ram = memory_get_ram_ptr(); const uint32_t S = rrm_u32(memory_get_scratchpad_ptr(), 0) & 0x1FFFFFu, e = S + 0x7CDCu + 136u * (uint32_t)k, G = rrm_u32(ram, e + 60u) & 0x1FFFFFu;
+    if (!s_ss_ready || !dc_room_shot_ready()) return 1;
+    if (!s_ss_vis[k]) return 2;
+    if (s_ss_mixed[k]) return 3;
+    if ((s_ss_gp[k] & 0x1FFFFFu) != G) return 4;
+    if (!md_group_ok(ram, G)) { const BkGroup *g = bk_group(G); return !g ? 50 : !g->ok ? 51 : g->never ? 52 : !g->always ? 53 : 54; }
+    if (md_has_ident(G)) return 6;
+    const int16_t pl[3] = { rrm_s16(ram, e + 32u), rrm_s16(ram, e + 34u), rrm_s16(ram, e + 36u) };
+    if (ram[e + 46u] != 0) return 7;
+    if (md_bp_at(G, k, pl[0], pl[1], pl[2])) return 8;
+    if (rf_lift(ram, S, k, e, rrm_u32(ram, e + 60u) & 0x1FFFFFFFu) != 0) return 9;
+    if (rv_full(k)) return 10;
+    if (md_whole_bp_near(G, pl, k)) return 11;
+    return 0;
+}
+#endif
 /* места таблицы целой комнатой - один раз на сборку комнаты (вход, загрузка сейва, новые флаги); добавляет, не снимает */
 static void md_whole_load(const uint8_t *ram, uint32_t S) {
     if (!md_whole_env() || !s_ss_ready || !dc_room_shot_ready()) return;
@@ -35509,6 +38891,24 @@ static void dyn_add(const uint8_t *ram, uint32_t gp, int why) {
     if (s_dyn_n >= DYN_MAX) return;
     s_dyn_gp[s_dyn_n] = gp; s_dyn_why[s_dyn_n] = (uint8_t)why; s_dyn_n++;
 }
+/* ⭐ 20.12.2026 (игрок: «Продолжай с Ambient Occlusion. И удешевление, и статика в bake Ambient Occlusion»; раньше, 19.12: «есть на
+ * уровнях динамические объекты... стол, и этот стол ломает раптор. Там две варианта модельки этого стола. Один целый, другой
+ * разбитый... эти объекты, они тоже динамические. Динамически обрабатываются, а не статически»). СПИСОК КУСКОВ ДЛЯ AO: всё, что
+ * трогает сюжет, в запечённый AO не идёт ни получателем, ни заслоняющим (им остаётся экранный AO). Шире md_dyn: туда входят
+ * только куски, которые событие прячет или показывает насовсем, а чистая замена куска в слоте (стол целый -> разбитый одной
+ * командой 0x23) - нет. Здесь: все группы всех слотов, которые хоть одно событие создаёт (0x23), удаляет (0x2F) или переключает
+ * (0x48 не из рутин ракурсов), во всех стартовых состояниях, плюс группы, которые события в эти слоты ставят, плюс весь md_dyn.
+ * Рутины входа в комнату (init) - не события, как и у md_dyn. Список не влез (AOD_MAX) - комната остаётся на экранном AO. */
+#define AOD_MAX 192
+static uint32_t s_aod_gp[AOD_MAX]; static int s_aod_n = 0, s_aod_over = 0; static uint32_t s_aod_sig = 0u;
+static uint8_t s_mv_slot[64];                                    /* 26.12.2026: the slots of the table a routine of the script moves or turns, or the lift of the stage does (rlobj_still) */
+static void aod_add(const uint8_t *ram, uint32_t gp) {
+    gp &= 0x1FFFFFu;
+    if (!gp || !dyn_grp_ok(ram, gp)) return;
+    for (int i = 0; i < s_aod_n; i++) if (s_aod_gp[i] == gp) return;
+    if (s_aod_n >= AOD_MAX) { s_aod_over = 1; return; }
+    s_aod_gp[s_aod_n++] = gp;
+}
 /* (a): проигрыш инициализации по пути mask - k-я проверка флага на пути берёт бит k маски */
 static void dyn_play(const uint8_t *ram, int idx, int depth, unsigned mask, int *nf, uint32_t *gp, uint8_t *vis, int *steps) {
     if (depth > 6 || idx < 0 || idx >= s_ss_nsub) return;
@@ -35536,8 +38936,64 @@ static void dyn_play(const uint8_t *ram, int idx, int depth, unsigned mask, int 
         pc += n;
     }
 }
+/* 29.12.2026 (his words of ST900: "we switch the light there on and off ... with the light off it is too bright there"): A PIECE NO COMMAND NAMES IS THE OTHER LOOK OF ONE THE STORY SWITCHES. ST900, the twin of ST600: the lit walls, the lamps and the lit floor of the
+ * hall (119E10) are named by no command of its script (in ST600 - its slot 12), so the studio's room body, which draws what he has set up, kept them with the power off too, over the dark floor 122DA8 (slot 13) the shots show then, and the four big lamps at them
+ * burned. Now: a piece of the studio's body on which all of a script piece lies, one the shots leave shown at some flags of the story and hidden at others, is the other look of that place: while the script shows that one, this one is away, and its lamps with it
+ * (gpu_vk_lampride.inl lr_switch_make). Found once for the room, by its script. ST900 alone has it (tools verscan.py over the rooms with such pieces; the shots of ST111 ask no flags). DC_ROOM_BODY_LOOK=0 - the body stands always, as before */
+static struct { uint32_t body, by; } s_bl[16]; static int s_bl_n = 0; static uint32_t s_bl_sig = 0u;
+static int bl_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ROOM_BODY_LOOK"); v = (e && *e == '0') ? 0 : 1; } return v; }
+static int bl_switched(const uint8_t *ram, int k) {
+    for (int i = 1; i < s_ss_nsub; i++) {
+        if (!s_ss_camtbl[i]) continue;
+        int seen = 0, nmax = 0; unsigned lim = 1u;
+        for (unsigned mask = 0; mask < lim && mask < 64u; mask++) {
+            uint32_t g[64]; uint8_t v[64]; int nf = 0, steps = 0; memset(g, 0, sizeof g); memset(v, 2, sizeof v);
+            dyn_play(ram, i, 0, mask, &nf, g, v, &steps);
+            if (nf > nmax) { nmax = nf; lim = 1u << (nmax < 6 ? nmax : 6); }
+            if (v[k] < 2) seen |= 1 << v[k];
+        }
+        if (seen == 3) return 1;
+    }
+    return 0;
+}
+static uint32_t bl_by(const uint8_t *ram, uint32_t gp) {          /* the piece of the script this piece of the body is the other look of; 0 - none */
+    gp &= 0x1FFFFFu; if (!bl_on() || !ram || !s_ss_sig || s_ss_nsub <= 0) return 0u;
+    if (s_bl_sig != s_ss_sig) { s_bl_sig = s_ss_sig; s_bl_n = 0; }
+    for (int i = 0; i < s_bl_n; i++) if (s_bl[i].body == gp) return s_bl[i].by;
+    if (s_bl_n >= 16) return 0u;
+    static DcRoomMade M[512]; uint8_t moved[64]; const int nm = dc_room_script_made(ram, s_bk_st, M, 512, moved); uint32_t by = 0u;
+    for (int i = 0; i < nm && !by; i++) {
+        int pc = 0; if (M[i].slot >= 64 || M[i].at[0] || M[i].at[1] || M[i].at[2] || M[i].gp == gp || !bl_switched(ram, M[i].slot)) continue;
+        if (md_swap_version(ram, M[i].gp, gp, &pc) && pc == 100) by = M[i].gp;
+    }
+    s_bl[s_bl_n].body = gp; s_bl[s_bl_n++].by = by;
+    if (by) fprintf(stderr, "room model: ST%03X grp %06X, of the Studio's room body, is the other look of %06X, which the shots show or hide by the story: away while that one is shown, its lamps with it (DC_ROOM_BODY_LOOK=0 - it stands always)%c", (unsigned)s_bk_st, gp, by, 10);
+    return by;
+}
+static uint32_t bl_known(uint32_t gp) { gp &= 0x1FFFFFu; if (s_bl_sig == s_ss_sig) for (int i = 0; i < s_bl_n; i++) if (s_bl[i].body == gp) return s_bl[i].by; return 0u; }
+int dc_room_body_looks(uint32_t *gp, int cap) { int n = 0; if (s_bl_sig == s_ss_sig) for (int i = 0; i < s_bl_n && n < cap; i++) if (s_bl[i].by) gp[n++] = s_bl[i].body; return n; }
+int dc_room_piece_now(uint32_t gp);
 static uint32_t dyn_end(int i) {                                   /* конец подпрограммы i: начало следующей по адресу */
     return ss_sub_end(i);                                           /* 02.12: у последней - до её достижимого конца */
+}
+/* 26.12.2026: WHAT GOES WITH THE WHOLE ROOM STANDS IN IT - a value added (2B, the command at `at` of the routine i) to every slot the script ever fills: all the pieces go together, she with them, and none of them moves
+ * among the others (ST405, the scene of the lift; no other room has it). dyn_made - the slots any command of the script fills (CREATE, 23) */
+static uint64_t dyn_made(const uint8_t *ram) {
+    uint64_t m = 0;
+    for (int i = 0; i < s_ss_nsub; i++) {
+        uint32_t pc = s_ss_subpc[i]; const uint32_t end = dyn_end(i);
+        for (int st = 0; pc + 4u <= end && pc + 36u < 0x200000u && st < 8000; st++) { if (ram[pc] == 0x23 && ram[pc + 1] < 64) m |= 1ull << ram[pc + 1]; const uint32_t n = ss_cmd_len(ram, pc); if (!n) break; pc += n; }
+    }
+    return m;
+}
+static int dyn_all_go(const uint8_t *ram, int i, uint32_t at, uint64_t made) {
+    uint64_t m = 0; uint32_t pc = s_ss_subpc[i]; const uint32_t end = dyn_end(i); int sel = -1;
+    for (int st = 0; pc + 4u <= end && pc + 36u < 0x200000u && st < 8000; st++) {
+        if (ram[pc] == 0x22) sel = (ram[pc + 1] == 3 && ram[pc + 2] < 64) ? ram[pc + 2] : -1;
+        else if (sel >= 0 && ram[pc] == 0x2B && !memcmp(ram + pc, ram + at, 8)) m |= 1ull << sel;
+        const uint32_t n = ss_cmd_len(ram, pc); if (!n) break; pc += n;
+    }
+    return made && (m & made) == made;
 }
 static void dyn_build(const uint8_t *ram) {
     if (!dyn_env() || !ram || !s_ss_sig || s_ss_nsub <= 0 || s_dyn_sig == s_ss_sig) return;
@@ -35616,6 +39072,59 @@ static void dyn_build(const uint8_t *ram) {
                 }
             }
         }
+    }
+    {   /* 20.12.2026: список кусков для запечённого AO (см. aod_add) */
+        uint8_t ts[64]; memset(ts, 0, sizeof ts);
+        s_aod_n = 0; s_aod_over = 0; memset(s_mv_slot, 0, sizeof s_mv_slot);
+        for (int i = 1; i < s_ss_nsub; i++) {
+            if (init[i] || s_ss_camsub[i]) continue;
+            uint32_t pc = s_ss_subpc[i]; const uint32_t end = dyn_end(i);
+            for (int st = 0; pc + 4u <= end && pc + 36u < 0x200000u && st < 8000; st++) {
+                const uint8_t op = ram[pc];
+                if (op == 0x23 && pc + 32u <= end) { if (ram[pc + 1] < 64) ts[ram[pc + 1]] = 1; aod_add(ram, rrm_u32(ram, pc + 8u)); }
+                else if (op == 0x2F && ram[pc + 1] == 3) { if (ram[pc + 2] < 64) ts[ram[pc + 2]] = 1; }
+                else if (op == 0x48 && ram[pc + 1] == 3 && !camtog[ram[pc + 2]]) { if (ram[pc + 2] < 64) ts[ram[pc + 2]] = 1; }
+                const uint32_t n = ss_cmd_len(ram, pc); if (!n) break; pc += n;
+            }
+        }
+        for (int sl = 0; sl < 64; sl++) {
+            if (!ts[sl]) continue;
+            for (int s = 0; s < nst; s++) aod_add(ram, sg[s][sl]);
+            for (int q = 0; q < evn[sl]; q++) aod_add(ram, evc[sl][q]);
+        }
+        for (int i = 0; i < s_dyn_n; i++) aod_add(ram, s_dyn_gp[i]);
+        /* 25.12.2026 (gpu_vk_aomap.inl; the player: "by dynamic I mean the pieces that change in the course of a script ... some crates, a lift that goes"): and what a routine of the script moves
+         * or turns (SELECT 3 k, then 36 37 2A 2B 31 33), what the game animates (CREATE of the kinds 3 and 6), and every group the entry can put into the slots an event touches or a routine
+         * moves - by its commands one after another, whatever flags it asks (the start states above are those of six questions) */
+        {   uint8_t tm[64]; memset(tm, 0, sizeof tm); const uint64_t made = dyn_made(ram);      /* 26.12.2026: the slots the script ever fills */
+            static int mvon = -1; if (mvon < 0) { const char *e = getenv("DC_AO_MOVED"); mvon = (e && *e == '0') ? 0 : 1; }      /* a check: 0 - they stay in the map till they go, as before (its maps are to be baked) */
+            for (int i = 0; i < s_ss_nsub && mvon; i++) {
+                uint32_t pc = s_ss_subpc[i]; const uint32_t end = dyn_end(i); int sel = -1;
+                for (int st = 0; pc + 4u <= end && pc + 36u < 0x200000u && st < 8000; st++) {
+                    const uint8_t op = ram[pc];
+                    if (op == 0x22) sel = (ram[pc + 1] == 3 && ram[pc + 2] < 64) ? ram[pc + 2] : -1;
+                    else if (sel >= 0 && (op == 0x36 || op == 0x37 || op == 0x31 || op == 0x33 || ((op == 0x2A || op == 0x2B) && ram[pc + 2] >= 3 && ram[pc + 2] <= 8))) { tm[sel] = 1; if ((!init[i] || op == 0x31 || op == 0x2B) && !(op == 0x2B && dyn_all_go(ram, i, pc, made))) s_mv_slot[sel] = 1; }      /* 26.12.2026: what the entry itself puts in its place stands there (rlobj_still); a value ADDED (2B) is a move wherever it is: ST200, a routine the entry starts turns slot 24 without end */
+                    else if (op == 0x23 && pc + 32u <= end && (ram[pc + 2] == 3 || ram[pc + 2] == 6)) aod_add(ram, rrm_u32(ram, pc + 8u));
+                    else if (op == 0x58 && ram[pc + 2] == 0x16) {   /* 26.12.2026: the lift of the stages 4, 6 and 9 - a mechanism of the stage runs its walls, as dc_room_script_made has it */
+                        const int stg = dc_room_stcode() >> 8; if (stg == 4 || stg == 6 || stg == 9) for (int k = 0; k < (stg == 4 ? 3 : 5); k++) tm[k] = s_mv_slot[k] = 1; }
+                    const uint32_t n = ss_cmd_len(ram, pc); if (!n) break; pc += n;
+                }
+            }
+            for (int i = 0; i < s_ss_nsub; i++) {
+                if (!init[i]) continue;
+                uint32_t pc = s_ss_subpc[i]; const uint32_t end = dyn_end(i);
+                for (int st = 0; pc + 4u <= end && pc + 36u < 0x200000u && st < 8000; st++) {
+                    if (ram[pc] == 0x23 && pc + 32u <= end && ram[pc + 1] < 64 && (ts[ram[pc + 1]] || tm[ram[pc + 1]])) aod_add(ram, rrm_u32(ram, pc + 8u));
+                    const uint32_t n = ss_cmd_len(ram, pc); if (!n) break; pc += n;
+                }
+            } }
+        s_aod_sig = s_dyn_sig;
+#ifndef DCME_RELEASE
+        {   static int lg = -1; if (lg < 0) { const char *e = getenv("DC_LM_LOST"); lg = (e && *e == '1') ? 1 : 0; }      /* the check: what the script moves or changes */
+            if (lg) { char b[2200]; int l = 0; b[0] = 0; for (int i = 0; i < s_aod_n && l < 2100; i++) l += snprintf(b + l, sizeof b - (size_t)l, " %06X", s_aod_gp[i]);
+                      l += snprintf(b + l, sizeof b - (size_t)l, "; slots that move:"); for (int k = 0; k < 64 && l < 2180; k++) if (s_mv_slot[k]) l += snprintf(b + l, sizeof b - (size_t)l, " %d", k);
+                      fprintf(stderr, "moves: ST%03X - %d groups the script or a mechanism of the stage touches after the entry%s:%s%c", (unsigned)dc_room_stcode(), s_aod_n, s_aod_over ? " (THE LIST IS FULL)" : "", b, 10); } }
+#endif
     }
     s_dyn_nst = nst; s_dyn_ntest = nmax; s_dyn_nev = nev;
     char l[640]; int ln = 0; l[0] = 0;
@@ -35726,7 +39235,7 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
     s_md_frame = 0; s_md_have = 0; s_md_skip_gp = 0u; s_md_have_ref = 0;
     s_rsw_frame = 0; rsw_src_tick(ram);                            /* 25.11 днём: DC_ROOM_SUBST_WHOLE, DC_ROOM_SUBST_TWIN_PLACE */
     dc_rsub_tex_frame();                                           /* 25.11 вечер: текстуры источника в приёмнике (DC_ROOM_SUBST_TEX) */
-    for (int k = 0; k < 36; k++) { s_md_kok[k] = 0; s_md_pk[k] = -1; s_md_wst[k] = -1; s_md_wdim[k] = 1.f; }
+    for (int k = 0; k < 36; k++) { s_md_kok[k] = 0; s_md_pk[k] = -1; s_md_wst[k] = -1; s_md_wdim[k] = 1.f; s_shk_ok[k] = 0; }
     for (int i = 0; i < s_md_n; i++) {
         MdPlace *P = &s_md_p[i];
         P->drawn = 0; P->on = 0; P->bound = -1; P->held = 0; P->blocked = 0; P->seen_else = 0; P->d_cls = 0;
@@ -35741,7 +39250,7 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
     if (g_dc_roomfill < 0) { const char *ef = getenv("DC_ROOM_FILL"); if (ef && *ef == '0') return; }
     else if (!g_dc_roomfill) return;
     if (rsw_prewalk(ram, S)) return;                               /* 25.11 днём: статика приёмника - модель источника */
-    if (s_build_sig != s_rrm_sig || s_build_n <= 0) return;
+    if (s_build_sig != s_rrm_sig || s_build_n <= 0) { s_md_none = s_build_sig == s_rrm_sig; return; }      /* 26.12.2026: s_md_none */
     if (pt_piece_warp_on() && pw_room_on()) {
         static int said_st = -1000;
         if (said_st != s_bk_st) { said_st = s_bk_st;
@@ -35828,6 +39337,7 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
           s_md_have_ref = 1;
       } }
     md_whole_load(ram, S);                                         /* 08.11 (M4d): целая комната при входе */
+    if (s_rl_target == 1) for (int i = 0; i < s_md_n; i++) if (blt_group(s_md_p[i].gp)) s_md_p[i].held = 1;      /* 26.12.2026: the scenery that runs past (pt_belt.inl) */
     /* записи таблицы: какое место модели показывает каждая; новые места из таблицы */
     const int bpw = bp_walk_on() && !dc_scene_our_room();
     for (int k = 0; k < 36; k++) {
@@ -35835,7 +39345,7 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
         if ((rrm_u32(ram, e + 48u) & 3u) != 3u) continue;
         const uint32_t gpf = rrm_u32(ram, e + 60u) & 0x1FFFFFFFu;
         const uint32_t G = gpf & 0x1FFFFFu;
-        if (!md_group_ok(ram, G)) continue;
+        if (blt_is(k) || !md_group_ok(ram, G)) continue;
         const int16_t pl[3] = { rrm_s16(ram, e + 32u), rrm_s16(ram, e + 34u), rrm_s16(ram, e + 36u) };
         const int16_t rt[3] = { rrm_s16(ram, e + 40u), rrm_s16(ram, e + 42u), rrm_s16(ram, e + 44u) };
         float M[9]; bp_rot(rt[0], rt[1], rt[2], M);
@@ -35866,7 +39376,8 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
             if (P) { P->held = 1; md_say(P, 64u, "its own matrix (moves on its own): left to the game"); }
             continue;
         }
-        if (P && pw_arrive_hold(k, G, P, rt)) {                     /* ⭐ 21.11 вечер: дверь приехала на место модели этим тактом */
+        const int shk = shk_hot(k, G) || blt_ever(k);               /* ⭐ 24.12.2026 (26.12: and what never stops): the script shakes it at its place */
+        if (P && !shk && pw_arrive_hold(k, G, P, rt)) {             /* ⭐ 21.11 вечер: дверь приехала на место модели этим тактом */
             P->held = 1;
             static int said_ah = 0;
             if (said_ah < 12) { said_ah++;
@@ -35881,6 +39392,13 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
                 : (rv_full(k) || dc_room_version_off(k, gpf) || ss_gone_fwd(gpf, k) || sg_hidden(ram, gpf, pl[0], pl[1], pl[2]) ||
                    ss_sect_blocked(ram, S, gpf, pl[0], pl[1], pl[2]) || sf_is_dead_fwd(gpf))) {
             if (P) P->blocked = 1;
+            continue;
+        }
+        const int nb = shk ? md_near(G, pl, M) : -1;                /* 24.12.2026: at its place, or less than a step of the light's map off it */
+        s_shk_ok[k] = (uint8_t)(shk && (nb < 0 || (!s_md_p[nb].ver && (!s_md_p[nb].dead || s_md_p[nb].dead == 2))));
+        if (shk) {
+            if (nb >= 0) { s_md_p[nb].held = 1; md_say(&s_md_p[nb], 8388608u, "the script shakes it at its place: a thing of its own till it has stood (DC_ROOM_SHAKE=0 off)"); }
+            if (t1) { s_md_cg[k] = G; s_md_cw[k] = s_md_walk; memcpy(s_md_cpl[k], pl, sizeof pl); memcpy(s_md_crt[k], rt, sizeof rt); }
             continue;
         }
         if (P) {
@@ -36166,6 +39684,9 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
         s_md_cam_last = cam;
     }
     int n_id = 0, n_tab = 0;
+    static int md_rows = 0, md_left = -1;                       /* 29.12.2026: a row of the scenery runs past (pt_belt.inl) */
+    if (md_left < 0) { const char *e = getenv("DC_BELT_LEFT_BEHIND"); md_left = (e && *e == '0') ? 0 : 1; }
+    if (t1) md_rows = md_left && blt_rows();
     for (int i = 0; i < s_md_n; i++) {
         MdPlace *P = &s_md_p[i];
         const BkGroup *g = bk_group(P->gp);
@@ -36194,6 +39715,19 @@ static void md_prewalk(const uint8_t *ram, uint32_t S) {
             md_say(P, 2097152u, "the room's init puts this version in its slot at the current flags, but that slot of the table holds "
                                 "another version the init puts there at other flags (the flag changed in the room): not drawn until the "
                                 "game puts this one in (DC_INIT_VERSION_LIVE=0 off)");
+            on = 0;
+        }
+        if (on && P->body && bl_by(ram, P->gp) && !dc_room_piece_now(P->gp)) on = 0;      /* 29.12.2026: the other look of the place is shown now */
+        /* 29.12.2026 (his slot 51, ST611: "at the upper left there are some polygons that run during this scene, and in the chase too"): the scene puts out the whole hall and starts the corridor that runs past; the wall with the lift's
+         * doorway the Studio keeps Always on (111040) stayed in the model, and its duct looked out over the wall of the corridor. Always is against the cut-aways of the shots of a stage; the hall is left behind here. What the table showed
+         * last while the room stood and keeps hidden while its scenery runs past is not drawn; a piece shown since the scenery runs, or never shown by the table, stays as it was. DC_BELT_LEFT_BEHIND=0 - as before */
+        if (P->bound >= 0) { if (t1) P->stage = (signed char)(md_rows ? 2 : 1); }
+        else if (on && md_rows && P->stage == 1) {
+            md_say(P, 33554432u, "the event put it out with the stage it stood on and the scenery runs past now: left behind, not drawn (DC_BELT_LEFT_BEHIND=0 - the model keeps it)");
+            on = 0;
+        }
+        if (on && dc_lamp_piece_out(s_bk_st, P->gp)) {              /* 29.12.2026: the lamps at it are out by the story */
+            md_say(P, 16777216u, "the lamps that stand at it are put out by the story now: it goes out with them (DC_LAMP_SWITCH_PIECE=0 - the model keeps it)");
             on = 0;
         }
         if (on && P->body)                                         /* 21.11: тело студии - пока её группу не держит слот таблицы */
@@ -36404,6 +39938,631 @@ int dc_lm_model(float *v12, unsigned char *meta, int cap, unsigned *sig, unsigne
 }
 /* 25.11.2026 ночь (DC_ROOM_SUBST_LIGHT): 1 - dc_lm_model этого кадра отдаёт модель света источника подмены (растр карту только читает) */
 int dc_lm_model_borrowed(void) { return (s_sl_live && sl_env() && md_lm_env()) ? 1 : 0; }
+/* ===== ⭐ 16.12.2026 вечер: НОМЕРА ГОТОВОЙ КАРТЫ СТУДИИ (свет Full; gpu_vk_raster.cpp dc_lmst_pick, формат DCSTLM01) =================
+ * Игрок (через студию): «Игра не должна печь при входе в комнату... просто взять уже готовые лайт-мэпы... И при запуске же все это...
+ * применить, и все, и больше не обрабатывать»; на предложение, что карты пишет студия: «Так и надо, так и сделай». Повод - ST106: игра
+ * пекла карту при входе по своей модели и по тому, что уже рисовалось (614 полигонов), а студия печёт всю статику своего вида (1072).
+ * Карту комнаты пишет студия (то, что она печёт в My light); полигон модели берёт номер полигона этой карты - по своей записи (адрес в
+ * блоке комнаты) и углам 0 и 2 в комнате (допуск 8 мм), а таблица и свет карты на видеокарте - студии, как есть. Номера считаются раз
+ * на обход, если сменилась модель, места её мест или карта; не нашёлся - номер 0 (живой свет, как полигон вне карты). Карты студии
+ * для комнаты нет - номера игры, как было (её прежние карты с диска). DC_ROOM_RELIGHT_STUDIO_MAP=0 - карты студии не читаются */
+/* 26.12.2026 (his slot 10, ST60F, ST405 -> ST60F: "when they come down in the lift the light changes sharply ... it must be the same in this room of the lift, in its shaft"): the room is drawn, but every piece of it is on its
+ * way or stands on a place of its own, so its model is empty: the light of the studio went out for the ride and came back with the first piece that stopped. The pieces have their numbers of the map whether there is a model or not:
+ * the room whose map it is; 0 - the walk did not draw a room, or its model is there. gpu_vk_raster.cpp lm_relight_frame */
+int dc_lm_room_alone(int *room) { if (!s_md_alone) return 0; if (room) *room = s_bk_st; return 1; }
+extern const void *dc_lmst_pick(int room);
+extern int dc_lmst_find(const void *h, uint32_t rec, int nv, const float *c0, const float *c2);
+extern int dc_lmst_at(const void *h, int nv, const float *v12);
+extern int dc_lmst_near(const void *h, int nv, const float *v12);
+extern int dc_lmst_known(const void *h, uint32_t rec, int nv, const float *c0, const float *c2, int go);      /* 26.12.2026: the number (1..4094) of the polygon of this record that has a light at home, the nearest of its places to c0; 0 - none */
+extern int dc_lmst_stands(const void *h, int id);
+extern int dc_lmst_info(const void *h, char *path, int cap);
+static const void *s_sid_map = NULL;               /* карта студии, чьи номера у полигонов модели в этом обходе (NULL - номера игры) */
+static int         s_sid_room = -1;
+static uint16_t   *s_sid = NULL;                   /* полигон модели (с нуля, порядок md_lm_sort) -> номер полигона карты студии */
+static int         s_sid_cap = 0, s_sid_n = 0, s_sid_said = 0;
+static uint32_t    s_sid_key = 0u;
+static long        s_sid_walk = -1;
+static float      *s_sid_c = NULL;                  /* 22.12.2026 (p19): the corners of the model's polygons in the room (12 numbers) - only with "smooth" records */
+static int         s_sid_c_cap = 0, s_sid_c_n = 0;
+static unsigned    s_sid_gen = 0u;                  /* grows when the numbers are given again */
+/* углы полигона j места P в комнате, как у dc_lm_model (4 угла, у треугольника 4-й = 3-й; сдвиг бейка BK_MOVE, место-двойник) */
+static void md_poly_corners(const uint8_t *ram, const MdPlace *P, uint32_t tri, uint32_t quad, int nt, int j, const float *twd, int bkon,
+                            uint32_t *rec_out, int *nv_out, float c[4][3]) {
+    const int isq = j >= nt, nv = isq ? 4 : 3;
+    const uint32_t rec = isq ? quad + (uint32_t)(j - nt) * 52u : tri + (uint32_t)j * 40u;
+    uint8_t bkb = 0; const float *mv = NULL;
+    const int bk = bkon && bk_poly(rec, nv, &bkb, &mv);
+    if (bk && !(bkb & BK_MOVE)) mv = NULL;
+    for (int q = 0; q < 4; q++) {
+        const uint32_t vo = rec + (uint32_t)(q < nv ? q : nv - 1) * 8u;
+        float mx = (float)rrm_s16(ram, vo), my = (float)rrm_s16(ram, vo + 2u), mz = (float)rrm_s16(ram, vo + 4u);
+        if (bk && mv) { mx += mv[0]; my += mv[1]; mz += mv[2]; }
+        if (P->ident) { c[q][0] = mx; c[q][1] = my; c[q][2] = mz; }
+        else for (int r = 0; r < 3; r++)
+            c[q][r] = P->M[r * 3] * mx + P->M[r * 3 + 1] * my + P->M[r * 3 + 2] * mz + (float)P->pl[r] + twd[r];
+    }
+    *rec_out = rec; *nv_out = nv;
+}
+/* DC_LMST_KEYS=<папка> (сверка карты студии с игрой): ключи полигонов модели комнаты в номерах игры - keys_STxxx_<подпись>.bin:
+ * "DCLMKEY1", u32 комната, число полигонов, подпись модели; на полигон u32 запись, u32 углов, f32 углы 0..3 [12] (раз на модель) */
+static void md_keys_dump(const uint8_t *ram, uint32_t key) {
+    static const char *dir = (const char *)1;
+    static uint32_t last = 0u;
+    if (dir == (const char *)1) { const char *e = getenv("DC_LMST_KEYS"); dir = (e && *e) ? e : NULL; }
+    if (!dir || key == last || s_md_lm_tot <= 0) return;
+    last = key;
+    char path[700];
+    snprintf(path, sizeof path, "%s\\keys_ST%03X_%08X.bin", dir, (unsigned)s_bk_st, (unsigned)s_md_lm_sig);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    const uint32_t hd[5] = { 0x4D4C4344u, 0x3159454Bu, (uint32_t)s_bk_st, (uint32_t)s_md_lm_tot, s_md_lm_sig };   /* "DCLMKEY1" */
+    fwrite(hd, 4, 5, f);
+    const uint32_t sv_gp = s_bk_hit_gp; const int sv_g = s_bk_hit_g, sv_i = s_bk_hit_i;
+    const int bkon = s_bk_live && (s_bk_orig || !g_dc_orig_mode);
+    int k = 0;
+    for (int oi = 0; oi < s_md_n && k < s_md_lm_tot; oi++) {
+        const MdPlace *P = &s_md_p[s_md_lmord[oi]];
+        uint32_t tri, quad; int nt, nq;
+        md_lm_counts(ram, P->gp, &tri, &quad, &nt, &nq);
+        float twd[3] = { 0.f, 0.f, 0.f };
+        if (!P->ident) rsw_tw_at(P->gp, P->pl, P->rot, twd);
+        for (int j = 0; j < nt + nq && k < s_md_lm_tot; j++, k++) {
+            uint32_t rec; int nv; float c[4][3];
+            md_poly_corners(ram, P, tri, quad, nt, j, twd, bkon, &rec, &nv, c);
+            const uint32_t r2[2] = { rec & 0x1FFFFFu, (uint32_t)nv };
+            fwrite(r2, 4, 2, f); fwrite(c, 4, 12, f);
+        }
+    }
+    s_bk_hit_gp = sv_gp; s_bk_hit_g = sv_g; s_bk_hit_i = sv_i;
+    fclose(f);
+    fprintf(stderr, "relight: ST%03X - the room model's polygon keys written to %s (%d polygons, model %08X; DC_LMST_KEYS)%c",
+            (unsigned)s_bk_st, path, k, (unsigned)s_md_lm_sig, 10);
+}
+static void md_sid_build(const uint8_t *ram, const void *h) {
+    const int tot = s_md_lm_tot;
+    if (tot > s_sid_cap) {
+        uint16_t *nv = (uint16_t *)realloc(s_sid, (size_t)tot * sizeof *nv);
+        if (!nv) { s_sid_n = 0; return; }
+        s_sid = nv; s_sid_cap = tot;
+    }
+    memset(s_sid, 0, (size_t)tot * sizeof *s_sid);
+    s_sid_n = tot;
+    s_sid_gen++; s_sid_c_n = 0;                                    /* 22.12.2026 (p19) */
+    if (s_bk_smn > 0 && bk_smooth_on()) {
+        if (s_sid_c_cap < tot) {
+            float *nc = (float *)realloc(s_sid_c, (size_t)tot * 12u * sizeof *nc);
+            if (nc) { s_sid_c = nc; s_sid_c_cap = tot; }
+        }
+        if (s_sid_c_cap >= tot) s_sid_c_n = tot;
+    }
+    const uint32_t sv_gp = s_bk_hit_gp; const int sv_g = s_bk_hit_g, sv_i = s_bk_hit_i;
+    const int bkon = s_bk_live && (s_bk_orig || !g_dc_orig_mode);
+    int k = 0, hit = 0, hat = 0;
+    for (int oi = 0; oi < s_md_n && k < tot; oi++) {               /* как dc_lm_model: места в постоянном порядке, углы в комнате */
+        const int i = s_md_lmord[oi];
+        const MdPlace *P = &s_md_p[i];
+        uint32_t tri, quad; int nt, nq;
+        md_lm_counts(ram, P->gp, &tri, &quad, &nt, &nq);
+        float twd[3] = { 0.f, 0.f, 0.f };
+        if (!P->ident) rsw_tw_at(P->gp, P->pl, P->rot, twd);
+        for (int j = 0; j < nt + nq && k < tot; j++, k++) {
+            uint32_t rec; int nv; float c[4][3];
+            md_poly_corners(ram, P, tri, quad, nt, j, twd, bkon, &rec, &nv, c);
+            int id = dc_lmst_find(h, rec & 0x1FFFFFu, nv, c[0], c[2]);
+            if (id <= 0) { id = dc_lmst_at(h, nv, &c[0][0]); if (id > 0) hat++; }      /* 26.12.2026: by its place */
+            if (id > 0 && id < 65535) { s_sid[k] = (uint16_t)id; hit++; }
+            if (k < s_sid_c_n) memcpy(s_sid_c + (size_t)k * 12u, c, 12u * sizeof(float));   /* 22.12.2026 (p19) */
+        }
+    }
+    s_bk_hit_gp = sv_gp; s_bk_hit_g = sv_g; s_bk_hit_i = sv_i;
+    if (s_sid_said < 60) {
+        s_sid_said++;
+        char p[600] = "";
+        const int st = dc_lmst_info(h, p, (int)sizeof p);
+        fprintf(stderr, "relight: ST%03X - the room model takes the numbers of the studio's ready map (%s, %d polygons): %d of its %d polygons "
+                        "found in it by the polygon's record and its corners 0 and 2 (%d of them by all their corners: their records are others now), %d not (live light, as a polygon outside the map); nothing "
+                        "is baked (DC_ROOM_RELIGHT_STUDIO_MAP=0 - the game's own numbers and maps)%c", (unsigned)s_bk_st, p, st, hit, tot, hat, tot - hit, 10);
+    }
+}
+static void md_sid_sync(const uint8_t *ram) {
+    if (s_sid_walk == s_md_walk) return;                           /* раз на обход */
+    s_sid_walk = s_md_walk;
+    uint32_t key = 2166136261u ^ s_md_lm_sig ^ ((uint32_t)s_bk_st << 20);   /* модель и места её мест (у той же подписи место могло быть другим) */
+    for (int oi = 0; oi < s_md_n; oi++) {
+        const MdPlace *P = &s_md_p[s_md_lmord[oi]];
+        for (int q = 0; q < 3; q++) { key = (key ^ (uint32_t)(uint16_t)P->pl[q]) * 16777619u; key = (key ^ (uint32_t)(uint16_t)P->rot[q]) * 16777619u; }
+    }
+    md_keys_dump(ram, key);
+    const void *h = dc_lmst_pick(s_bk_st);
+    if (!h) { s_sid_map = NULL; s_sid_room = -1; return; }
+    if (h == s_sid_map && s_sid_room == s_bk_st && key == s_sid_key && s_sid_n == s_md_lm_tot) return;
+    md_sid_build(ram, h);
+    s_sid_map = s_sid_n > 0 ? h : NULL; s_sid_room = s_bk_st; s_sid_key = key;
+}
+/* номер карты для полигона модели k (с нуля): карта студии - её номер (0 - не нашёлся), иначе номер игры k + 1 */
+/* ⭐ 21.12.2026 (5) (his ST409, the lift: "I put 4 capsule lamps there, but in Test in Game I do not see the light working at all"):
+ * THE ROOM'S OBJECTS TAKE HIS LIGHT. A room's object drawn on its own path (the obj path: pieces held back to go after the walls -
+ * the shaft of ST409 that scrolls past the platform in the ride with Gail, 140 polygons a frame, nearly all the frame) carried no
+ * number of the light map: in Full it kept the game's painted light while the platform, the characters and the rest took his lamps
+ * (measured with the light on grey, DC_ROOM_RELIGHT_CHARS_SHMAP_DBG=6: the walls stayed in their paint). Now its polygon takes the
+ * number of the studio's map where the map has it at this very place (its record and corners 0 and 2, as the room model, md_sid_build);
+ * off it (it moved, or it is not in the map) - the room's lamps live, as a place of the room that moves (65535, dc_raster.frag
+ * rlObjLit); a lamp plate off the map keeps its own look. The rooms where the room itself runs past the camera (DC_PIECE_WARP_ROOMS) -
+ * as before. DC_ROOM_RELIGHT_OBJ=0 - the game's light on them, as before */
+static int rlobj_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_ROOM_RELIGHT_OBJ"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "relight: the room's objects drawn on their own path (a lift's shaft, held-back pieces) take the studio's map where "
+                        "it has them at their place, else the room's lamps live (DC_ROOM_RELIGHT_OBJ=0 - the game's light, as before): %s%c",
+                v ? "on" : "off", 10);
+    }
+    return v;
+}
+/* 23.12.2026 (dc_lmst_ride_find, gpu_vk_raster.cpp): the piece that carries its baked light along: the number of its move and its polygons' numbers in the map.
+ * zero - the room's zero (zc_world of the camera of the world) */
+/* 26.12.2026 (his slot 1, ST10F, the engine: "you walk left and right, and the whole mesh, the whole shadow on it, blinks"): WHERE A PIECE ON ITS OWN PATH STANDS - BY ITS OWN RECORD. The engine shakes by 8 units, and its place was taken back out of the
+ * matrix of the picture through the camera; the camera of that matrix and the one it was taken back with are a tick apart while she walks, so the piece "stood" 50 units off, lost its place in the map and took the lamps live for a frame. The table says it
+ * exactly: ob->pl - the place its matrix was taken with - and its turn, +40. Only a piece that hangs on the room itself, not on another piece. DC_ROOM_OBJ_PLACE=0 - through the camera, as before */
+static int rlobj_place_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_ROOM_OBJ_PLACE"); on = (e && *e == '0') ? 0 : 1; fprintf(stderr, "relight: a piece of the room on its own path takes the light of the map by the place of its own record, not through the camera (DC_ROOM_OBJ_PLACE=0 - as before): %s%c", on ? "on" : "off", 10); }
+    return on;
+}
+static void rlobj_place(const uint8_t *ram, uint32_t S, const RLObj *ob) {
+    s_rlobj_at = 0;
+    if (!rlobj_place_on() || ob->live_k < 0 || ob->live_k >= 36) return;
+    const uint32_t e = S + 0x7CDCu + 136u * (uint32_t)ob->live_k, up = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu, gp = rrm_u32(ram, e + 60u) & 0x1FFFFFu; const int ty = ram[e + 46u];
+    if ((up && up != ((S + 180u) & 0x1FFFFFFFu)) || ty == 3 || ty == 6 || gp < 0x100000u || gp + 12u >= 0x200000u) return;
+    if ((ob->n_tri && (rrm_u32(ram, gp) & 0x1FFFFFu) != (ob->tri & 0x1FFFFFu)) || (ob->n_quad && (rrm_u32(ram, gp + 4u) & 0x1FFFFFu) != (ob->quad & 0x1FFFFFu))) return;      /* the slot holds another piece by now */
+    const int16_t pl[3] = { (int16_t)lroundf(ob->pl[0]), (int16_t)lroundf(ob->pl[1]), (int16_t)lroundf(ob->pl[2]) }, rt[3] = { rrm_s16(ram, e + 40u), rrm_s16(ram, e + 42u), rrm_s16(ram, e + 44u) };
+    float d[3]; rsw_tw_at(gp, pl, rt, d);                          /* a piece the Studio put at the place of its twin */
+    bp_rot(rt[0], rt[1], rt[2], s_rlobj_M);
+    for (int q = 0; q < 3; q++) s_rlobj_o[q] = ob->pl[q] + d[q];
+    s_rlobj_at = 1;
+}
+static int rlobj_ride(const uint8_t *ram, const void *h, const RLObj *ob, const float *zero, int body, const uint32_t **ids) {
+    extern int dc_lmst_ride_find(const void *h, uint32_t tri, uint32_t quad, int nt, int nq, int near_);
+    extern int dc_lmst_ride_make(const void *h, uint32_t tri, uint32_t quad, int nt, int nq, const uint32_t *rec, const uint8_t *nv, const float *c0, const float *c2, const float *box);
+    extern int dc_lmst_ride_now(int k, int lk, const float *at, const uint32_t **ids);
+    if (!dc_relight_moving_on() || pw_room_on()) return 0;
+    const int near_ = body || (ob->live_k >= 0 && ob->live_k < PW_SLOTS && s_shk_ok[ob->live_k]);      /* 24.12.2026: at rest it has the light of the map - a piece of any size, near its place */
+    int k = dc_lmst_ride_find(h, ob->tri, ob->quad, ob->n_tri, ob->n_quad, near_);
+    if (k < -1) return 0;
+    /* the piece's own turn in the room: only a piece that is not turned (a shaft, a cabin) */
+    float o[3], ax[3][3], v[3];
+    if (s_rlobj_at) { for (int r = 0; r < 9; r++) if (fabsf(s_rlobj_M[r] - (r % 4 ? 0.f : 1.f)) > 0.004f) return 0; for (int r = 0; r < 3; r++) o[r] = s_rlobj_o[r] + zero[r]; }      /* 26.12.2026: by its record */
+    else {
+    zc_world(ob->TR, o);
+    for (int a = 0; a < 3; a++) {
+        for (int r = 0; r < 3; r++) v[r] = ob->TR[r] + ob->R[r * 3 + a] * 1000.f;
+        zc_world(v, ax[a]);
+        for (int r = 0; r < 3; r++) if (fabsf(ax[a][r] - o[r] - (r == a ? 1000.f : 0.f)) > 4.f) return 0;
+    }
+    }
+    if (k == -1) {
+        enum { NM = 1024 };
+        static uint32_t rec[NM]; static uint8_t nvs[NM]; static float c0[NM * 3], c2[NM * 3];
+        const int n = ob->n_tri + ob->n_quad;
+        float box[6] = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
+        if (n > NM) return 0;
+        for (int i = 0; i < n; i++) {
+            const int nv = i < ob->n_tri ? 3 : 4;
+            const uint32_t a = i < ob->n_tri ? ob->tri + (uint32_t)i * 40u : ob->quad + (uint32_t)(i - ob->n_tri) * 52u;
+            rec[i] = a & 0x1FFFFFu; nvs[i] = (uint8_t)nv;
+            for (int q = 0; q < nv; q++) for (int r = 0; r < 3; r++) {
+                const float m = (float)rrm_s16(ram, a + (uint32_t)q * 8u + (uint32_t)r * 2u);
+                if (q == 0) c0[i * 3 + r] = m; else if (q == 2) c2[i * 3 + r] = m;
+                if (m < box[r]) box[r] = m; if (m > box[3 + r]) box[3 + r] = m;
+            }
+        }
+        k = dc_lmst_ride_make(h, ob->tri, ob->quad, ob->n_tri, ob->n_quad, rec, nvs, c0, c2, box);
+        if (k < 0 && (!near_ || (k = dc_lmst_ride_find(h, ob->tri, ob->quad, ob->n_tri, ob->n_quad, near_)) < 0)) return 0;
+    }
+    for (int r = 0; r < 3; r++) o[r] -= zero[r];
+    const int w = dc_lmst_ride_now(k, ob->live_k, o, ids);
+    return w == 1 ? 1 : w == 2 ? 3 : w == 0 ? 2 : 0;                        /* 1 - on the way: the numbers of ids; 2 - at its place: the map's by the place; 3 (24.12.2026) - shaken at its place: ids, 0 - as the model has it */
+}
+/* the light number of the object's polygon rec (nv corners, model -> room by R, TR): the map's, 65535 (the lamps live) or 0 (as before).
+ * ⭐ 23.12.2026: R, TR lead to the GAME'S VIEW, not to the room - the corners never met the map's and every such piece took the lamps live. Now through the
+ * pair of the room (zc_world), from the room's zero. zero = NULL - as before: DC_ROOM_RELIGHT_OBJ_ROOM=0, and every piece that does not carry its light (a lift's
+ * door, a thing): the map holds no tone of the light the game itself puts on it, ST113's lift doors went from green to white while the ones beside stayed green */
+static uint32_t rlobj_lmid(const uint8_t *ram, const void *h, uint32_t rec, int nv, const float *R, const float *TR, int plate, const float *zero) {
+    if (!h) return 0u;
+    if (s_rl_ever) return plate || !dc_relight_moving_on() ? 0u : 65535u;      /* 26.12.2026: in motion for ever - no place of the map, no tone of one */
+    float c[2][3];
+    for (int q = 0; q < 2; q++) {
+        const uint32_t vo = rec + (uint32_t)(q == 0 ? 0 : 2) * 8u;
+        const float mx = (float)rrm_s16(ram, vo), my = (float)rrm_s16(ram, vo + 2u), mz = (float)rrm_s16(ram, vo + 4u);
+        if (zero && s_rlobj_at) { for (int r = 0; r < 3; r++) c[q][r] = s_rlobj_M[r * 3] * mx + s_rlobj_M[r * 3 + 1] * my + s_rlobj_M[r * 3 + 2] * mz + s_rlobj_o[r]; continue; }      /* 26.12.2026: by its record */
+        for (int r = 0; r < 3; r++) c[q][r] = R[r * 3] * mx + R[r * 3 + 1] * my + R[r * 3 + 2] * mz + TR[r];
+        if (zero) { float w[3]; zc_world(c[q], w); for (int r = 0; r < 3; r++) c[q][r] = w[r] - zero[r]; }
+    }
+    int id = dc_lmst_find(h, rec & 0x1FFFFFu, nv, c[0], c[1]);
+    if (id <= 0 && s_rlobj_stl && zero) {                          /* 26.12.2026: its record is another one now, its place is not (once for the place, rm_ids_obj) */
+        float a[4][3];
+        for (int q = 0; q < nv; q++) {
+            const uint32_t vo = rec + (uint32_t)q * 8u; float g[3], w[3];
+            const float mx = (float)rrm_s16(ram, vo), my = (float)rrm_s16(ram, vo + 2u), mz = (float)rrm_s16(ram, vo + 4u);
+            if (s_rlobj_at) { for (int r = 0; r < 3; r++) a[q][r] = s_rlobj_M[r * 3] * mx + s_rlobj_M[r * 3 + 1] * my + s_rlobj_M[r * 3 + 2] * mz + s_rlobj_o[r]; continue; }
+            for (int r = 0; r < 3; r++) g[r] = R[r * 3] * mx + R[r * 3 + 1] * my + R[r * 3 + 2] * mz + TR[r];
+            zc_world(g, w); for (int r = 0; r < 3; r++) a[q][r] = w[r] - zero[r];
+        }
+        id = dc_lmst_near(h, nv, &a[0][0]);
+    }
+    if (id > 0 && s_rlobj_stl && !dc_lmst_stands(h, id)) id = 0;   /* the studio baked it as what moves, comes or goes: live, as before */
+    {   static int st = -1, nf = 0, nl = 0, done = 0; static uint32_t r0 = 0u; static int laps = 0;      /* the log: once a room, its first 40 passes */
+        if (st != s_bk_st) { st = s_bk_st; nf = nl = done = laps = 0; r0 = rec; }
+        if (!done) {
+            if (id > 0) nf++; else nl++;
+            if (rec == r0 && ++laps > 40) { done = 1;
+                fprintf(stderr, "relight: ST%03X - the pieces on their own path: %d polygons a pass take the studio's map at their place, %d are not in it there "
+                                "(the lamps live)%c", (unsigned)st, nf / 40, nl / 40, 10); } } }
+    if (id > 0 && id < 65535) return (uint32_t)id;
+    if (plate) return 0u;
+    if (s_rl_law) {                                                /* 26.12.2026: it is not at home, but the map knows it: its tone goes along */
+        float w0[2][3]; if (s_rlobj_at) rl_rec_at(ram, rec, s_rlobj_M, s_rlobj_o, w0);
+        const int kn = dc_lmst_known(h, rec & 0x1FFFFFu, nv, s_rlobj_at ? w0[0] : NULL, s_rlobj_at ? w0[1] : NULL, s_rl_rest);
+        if (kn > 0) return 0xF000u | (uint32_t)kn;
+    }
+    return (dc_relight_moving_on() && (!pw_room_on() || dc_lampride_on())) ? 65535u : 0u;      /* 25.12.2026: the rooms that run past the camera too */
+}
+/* 24.12.2026: ... of a polygon of the room's body the walk draws beside the model: its corners are in the axes of the room as they are */
+int dc_rl_law_piece(void) { return !s_rl_law ? 0 : s_rl_rest ? 2 : 1; }      /* 26.12.2026: the law of light for the piece in hand (gpu_vk_lampride.inl lr_tones) */
+static uint32_t rlbody_lmid(const uint8_t *ram, const void *h, uint32_t rec, int nv) {
+    float c[2][3];
+    for (int q = 0; q < 2; q++) for (int r = 0; r < 3; r++) c[q][r] = (float)rrm_s16(ram, rec + (uint32_t)q * 16u + 2u * (uint32_t)r);
+    const int id = dc_lmst_find(h, rec & 0x1FFFFFu, nv, c[0], c[1]);
+    return id > 0 && id < 65535 ? (uint32_t)id : 65535u;
+}
+static uint32_t md_lmid(int k) {
+    if (s_sid_map) return (k >= 0 && k < s_sid_n) ? (uint32_t)s_sid[k] : 0u;
+    return (k >= 0 && k + 1 < 65535) ? (uint32_t)(k + 1) : 0u;
+}
+/* ⭐ 20.12.2026 вечер - ПРИЁМНИК ПОДМЕНЫ НА ГОТОВОЙ КАРТЕ СТУДИИ ИСТОЧНИКА (DC_ROOM_SUBST_STUDIO_MAP). Игрок (через студию, ST107 и
+ * ST206): «Я скопировал из st107 в st206 весь свет, но в игре сейчас они почему-то разные по освещению»; «Я же в студии запек. Карту
+ * ST107... Естественно, там одно и то же должно быть». Статику ST206 рисует модель ST107 (DC_ROOM_SUBST_WHOLE), dc_lm_model отдаёт
+ * модель света источника (DC_ROOM_SUBST_LIGHT), а растр у такой модели свой свет комнаты (Full) не включал (lm_relight_frame, why 5):
+ * приёмник шёл по карте светильников игры, источник - по карте студии. Теперь, пока статику приёмника рисует модель источника,
+ * полигоны её мест берут номера готовой карты студии источника (рядом с файлом ламп источника и испечённой от него: sha1 файла и
+ * базы, как у самого источника) - как в источнике (md_sid_build): по записи полигона в блоке источника и углам 0 и 2 в комнате
+ * (допуск 8 мм). Растр включает свой свет комнаты с этой картой как есть (T, E, заслоняющие); лампы, look, ambient, emissive - из
+ * файла ламп комнаты, как у любой карты студии. Модель и карта те же, что в источнике: на переходе (лестница ST107 <-> ST206) карта
+ * не перезагружается. У источника карты студии нет (или ни один полигон не нашёлся) - как было. Общее правило для любой пары
+ * DC_ROOM_SUBST, не список комнат. DC_ROOM_SUBST_STUDIO_MAP=0 - как было. */
+extern const void *dc_lmst_pick_src(int room);
+static int sl_sm_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_ROOM_SUBST_STUDIO_MAP"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "room subst studio map: while the model of the source draws the static of a subst receiver, its polygons take "
+                        "the numbers of the source's ready studio map and the room's own light (Full) goes on with that map - %s "
+                        "(DC_ROOM_SUBST_STUDIO_MAP)%c", v ? "on" : "off, as before", 10);
+    }
+    return v;
+}
+/* gpu_vk_raster.cpp lmst_prefetch_tick (игра начала читать комнату st с диска): у приёмника подмены (пары DC_ROOM_SUBST) - код
+ * комнаты-источника, чью готовую карту студии он возьмёт, - её карта читается заранее вместо его своей; -1 - st не приёмник или
+ * правило выключено */
+int dc_room_subst_map_src(int st) {
+    if (st <= 0 || !sl_sm_env() || !sl_env() || !md_lm_env() || !rsw_env() || !rsub_bake_env()) return -1;
+    rsub_env();
+    char nm[16];
+    snprintf(nm, sizeof nm, "ST%03X", (unsigned)st);
+    for (int i = 0; i < s_rsub_np; i++) {
+        if (strcmp(s_rsub_pd[i], nm)) continue;
+        const char *p = s_rsub_ps[i];
+        if (p[0] != 'S' || p[1] != 'T') return -1;
+        char *e = NULL;
+        const long v = strtol(p + 2, &e, 16);
+        return (e && e != p + 2 && v > 0) ? (int)v : -1;
+    }
+    return -1;
+}
+static const void *s_slsid_map = NULL;            /* карта студии источника, чьи номера у полигонов модели света источника (NULL - нет) */
+static int         s_slsid_room = -1;              /* комната источника (dc_lm_model этих кадров отдаёт её) */
+static uint16_t   *s_slsid = NULL;                 /* полигон модели света источника (с нуля, порядок sl_build) -> номер полигона карты */
+static int         s_slsid_cap = 0, s_slsid_n = 0, s_slsid_said = 0;
+static uint32_t    s_slsid_key = 0u;
+static long        s_slsid_pass = -1;
+/* раз на обход приёмника (md_emit_rsw): номера готовой карты студии источника у полигонов мест модели подмены */
+static void sl_sid_sync(const uint8_t *ram) {
+    if (s_slsid_pass == s_rl_passno) return;
+    s_slsid_pass = s_rl_passno;
+    if (!ram || !sl_sm_env() || !sl_env() || !md_lm_env() || s_sl_n <= 0 || s_sl_tot <= 0 || s_sl_tot >= 65535 || !s_bk_xl_src || !s_rsub_mem) {
+        s_slsid_map = NULL; s_slsid_room = -1; return;
+    }
+    const void *h = dc_lmst_pick_src(s_bk_xl_src);
+    if (!h) { s_slsid_map = NULL; s_slsid_room = -1; return; }
+    uint32_t key = 2166136261u ^ s_sl_msig ^ ((uint32_t)s_bk_xl_src << 20);   /* модель света и места модели подмены */
+    for (int i = 0; i < s_md_n; i++) {
+        const MdPlace *P = &s_md_p[i];
+        if (!P->rsw) continue;
+        key = (key ^ P->gp) * 16777619u; key = (key ^ (uint32_t)P->rsw_j) * 16777619u;
+        for (int q = 0; q < 3; q++) { key = (key ^ (uint32_t)(uint16_t)P->pl[q]) * 16777619u; key = (key ^ (uint32_t)(uint16_t)P->rot[q]) * 16777619u; }
+    }
+    if (h == s_slsid_map && s_slsid_room == s_bk_xl_src && key == s_slsid_key && s_slsid_n == s_sl_tot) return;
+    const int tot = s_sl_tot;
+    if (tot > s_slsid_cap) {
+        uint16_t *nv = (uint16_t *)realloc(s_slsid, (size_t)tot * sizeof *nv);
+        if (!nv) { s_slsid_map = NULL; s_slsid_room = -1; s_slsid_n = 0; return; }
+        s_slsid = nv; s_slsid_cap = tot;
+    }
+    memset(s_slsid, 0, (size_t)tot * sizeof *s_slsid);
+    const uint32_t sv_gp = s_bk_hit_gp; const int sv_g = s_bk_hit_g, sv_i = s_bk_hit_i;
+    const int bkon = s_bk_live && (s_bk_orig || !g_dc_orig_mode);
+    int hit = 0, all = 0, npl = 0;
+    for (int i = 0; i < s_md_n; i++) {                             /* места модели подмены (как md_emit_rsw): группы блока источника */
+        const MdPlace *P = &s_md_p[i];
+        if (!P->rsw || P->rsw_j < 0 || P->rsw_j >= RSW_MAXC) continue;
+        const int k = s_sl_jp[P->rsw_j];
+        if (k < 0 || k >= s_sl_n) continue;
+        const SlPl *E = &s_sl_p[k];
+        uint32_t tri, quad; int nt, nq;
+        if (!bk_grp_read(ram, P->gp, &tri, &quad, &nt, &nq) || nt != E->nt || nq != E->nq || E->b + nt + nq > tot) continue;
+        npl++;
+        const int zero = !P->pl[0] && !P->pl[1] && !P->pl[2] && !P->rot[0] && !P->rot[1] && !P->rot[2];
+        for (int x = 0; x < nt + nq; x++) {
+            const int isq = x >= nt, nv = isq ? 4 : 3;
+            const uint32_t rec = isq ? quad + (uint32_t)(x - nt) * 52u : tri + (uint32_t)x * 40u;   /* в блоке подмены (RSUB_BASE..) */
+            uint8_t bkb = 0; const float *mv = NULL;
+            const int bk = bkon && bk_poly(rec, nv, &bkb, &mv);    /* сдвиг запекания источника, как у его вывода */
+            if (bk && !(bkb & BK_MOVE)) mv = NULL;
+            float c[4][3];
+            for (int s = 0; s < 4; s++) {                          /* углы в комнате (как md_poly_corners) */
+                const uint32_t vo = rec + (uint32_t)(s < nv ? s : nv - 1) * 8u;
+                float mx = (float)rrm_s16(s_rsub_mem, vo), my = (float)rrm_s16(s_rsub_mem, vo + 2u), mz = (float)rrm_s16(s_rsub_mem, vo + 4u);
+                if (bk && mv) { mx += mv[0]; my += mv[1]; mz += mv[2]; }
+                if (zero) { c[s][0] = mx; c[s][1] = my; c[s][2] = mz; }
+                else for (int r = 0; r < 3; r++)
+                    c[s][r] = P->M[r * 3] * mx + P->M[r * 3 + 1] * my + P->M[r * 3 + 2] * mz + (float)P->pl[r];
+            }
+            all++;
+            int id = dc_lmst_find(h, (rec - 0x100000u) & 0x1FFFFFu, nv, c[0], c[2]);   /* запись в блоке источника, как в RAM у него */
+            if (id <= 0) id = dc_lmst_at(h, nv, &c[0][0]);         /* 26.12.2026: by its place */
+            if (id > 0 && id < 65535) { s_slsid[E->b + x] = (uint16_t)id; hit++; }
+        }
+    }
+    s_bk_hit_gp = sv_gp; s_bk_hit_g = sv_g; s_bk_hit_i = sv_i;
+    s_slsid_map = hit > 0 ? h : NULL; s_slsid_room = s_bk_xl_src; s_slsid_key = key; s_slsid_n = tot;
+    if (s_slsid_said < 60) {
+        s_slsid_said++;
+        char p[600] = "";
+        const int st = dc_lmst_info(h, p, (int)sizeof p);
+        fprintf(stderr, "relight: ST%03X - the subst receiver: the light model of ST%03X (%d polygons, model %08X) takes the numbers of the "
+                        "source's ready studio map (%s, %d polygons): %d of the %d polygons of its %d places found in it by the polygon's record "
+                        "and its corners 0 and 2, %d not (live light)%s (DC_ROOM_SUBST_STUDIO_MAP=0 - the game's light of the source, as before)%c",
+                (unsigned)s_bk_st, (unsigned)s_bk_xl_src, tot, (unsigned)s_sl_msig, p, st, hit, all, npl, all - hit,
+                hit > 0 ? "; the room's own light (Full) goes on with this map" : " - none found: the map is not taken", 10);
+    }
+}
+/* растру (lm_relight_frame): карта студии, по чьим номерам модель этой комнаты в последнем обходе; NULL - номера игры.
+ * 20.12.2026 вечер: в кадре приёмника подмены (модель - света источника) - карта источника из sl_sid_sync (DC_ROOM_SUBST_STUDIO_MAP) */
+const void *dc_lmst_tagged(int room) {
+    if (dc_lm_model_borrowed()) return (s_slsid_map && s_slsid_room == room) ? s_slsid_map : NULL;
+    return (s_sid_map && s_sid_room == room) ? s_sid_map : NULL;
+}
+/* 16.12.2026 ночь: карта студии, по чьим номерам модель (любой комнаты) - растр не удаляет ушедшую из памяти карту, пока она здесь */
+const void *dc_lmst_model_map(void) { return (dc_lm_model_borrowed() && s_slsid_map) ? s_slsid_map : s_sid_map; }
+/* 20.12.2026 вечер (DC_ROOM_SUBST_STUDIO_MAP): комната приёмника, чью статику рисует модель света источника (свет кадра - её файл
+ * ламп); -1 - модель этого кадра своя */
+int dc_lm_model_borrowed_room(void) { return dc_lm_model_borrowed() ? s_bk_st : -1; }
+/* 20.12.2026: the records of the room model's polygons in the game's own numbers (polygon k of the model - number k + 1, the order
+ * of dc_lm_model) - for the masks of the emissive areas' picked polygons on the game's own map (gpu_vk_raster.cpp rl_em_off_build;
+ * the studio's map keeps its own records). Returns the count (rec filled only when cap fits it); 0 - no model in this frame or the
+ * light model of a subst source */
+int dc_lm_model_recs(uint32_t *rec, int cap) {
+    const uint8_t *ram = memory_get_ram_ptr();
+    if (!ram || (s_sl_live && sl_env()) || !md_lm_env() || !s_md_lm_live || s_md_lm_n != s_md_n || s_md_lm_n <= 0 || s_md_lm_tot <= 0) return 0;
+    if (!rec || cap < s_md_lm_tot) return s_md_lm_tot;
+    int k = 0;
+    for (int oi = 0; oi < s_md_n && k < s_md_lm_tot; oi++) {
+        const MdPlace *P = &s_md_p[s_md_lmord[oi]];
+        uint32_t tri, quad; int nt, nq;
+        md_lm_counts(ram, P->gp, &tri, &quad, &nt, &nq);
+        for (int j = 0; j < nt + nq && k < s_md_lm_tot; j++, k++)
+            rec[k] = (j >= nt ? quad + (uint32_t)(j - nt) * 52u : tri + (uint32_t)j * 40u) & 0x1FFFFFu;
+    }
+    for (; k < s_md_lm_tot; k++) rec[k] = 0u;
+    return s_md_lm_tot;
+}
+
+/* 20.12.2026: AO статики в бейк - что из модели комнаты (dc_lm_model, тот же порядок полигонов) трогает сюжет. dyn[k] = 1 -
+ * полигон куска из списка aod (ни получатель, ни заслоняющий). asig - подпись состояния для карты AO: какие места стоят (видны,
+ * не едут, не сюжетные) и где (замороженные место и поворот). 0 - модели или списка нет (комната на экранном AO): модель
+ * источника подмены, номера карты студии (s_sid_map: Full), скрипт комнаты ещё не разобран. */
+static int md_aodyn(uint32_t gp) {
+    gp &= 0x1FFFFFu;
+    for (int i = 0; i < s_aod_n; i++) if (s_aod_gp[i] == gp) return 1;
+    return 0;
+}
+/* 26.12.2026: A THING ON ITS OWN PATH THAT NOTHING MOVES - its slot of the table is moved and turned by no routine of the room's script and by no mechanism of the stage, it is not animated and hangs on no other piece: the
+ * copies of pieces he puts into a room by its script, some static of the game itself. What of it the studio baked as standing has the light and the shade of the studio's maps (rlobj_lmid, dc_lmst_stands); what it marked
+ * as moving, coming or going - the lamps live, as before (ST113: the doors of the lift, white by the map among the green ones). DC_ROOM_RELIGHT_STILL=0 - all of them live, as before */
+static int rlobj_still(const uint8_t *ram, uint32_t S, const RLObj *ob) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_ROOM_RELIGHT_STILL"); on = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "relight: a piece on its own path that nothing moves (his copies of pieces, some static of the game) takes the light and the shade the studio baked for it as for what stands: %s "
+                                  "(DC_ROOM_RELIGHT_STILL=0 - the lamps live, as before)%c", on ? "on" : "off", 10); }
+    if (!on || ob->plate || ob->live_k < 0 || ob->live_k >= 36 || s_mv_slot[ob->live_k]) return 0;
+    if (!dyn_env() || !s_dyn_sig || s_dyn_sig != s_ss_sig || s_aod_sig != s_dyn_sig) return 0;      /* the script is not read yet */
+    const uint32_t e = S + 0x7CDCu + 136u * (uint32_t)ob->live_k, par = rrm_u32(ram, e + 64u) & 0x1FFFFFFFu;
+    return ram[e + 46u] != 3 && ram[e + 46u] != 6 && (!par || par == ((S + 180u) & 0x1FFFFFFFu));
+}
+/* ⭐ 22.12.2026 (fork, speed list item 5; the player: "the ambient occlusion ... we have been baking it for long. Is it not so? If not, bake it as the
+ * light map. The very same thing. For the dynamic objects you leave it dynamic"): IN FULL TOO. With the studio's light map the polygons of
+ * the room go by the studio's numbers and the AO map, made by the numbers of the game's model, stayed off: in Full the screen pass shaded
+ * the whole picture. The map is the same, only its table is laid out by the numbers in the vertices (gpu_vk_raster.cpp ao_frame_prepare):
+ * polygon k of the model (from 0, the order of dc_lm_model) - number ids[k] (0 - the studio's map does not have it: the screen pass, as a
+ * thing that moves). Returns the count; 0 - the game's own numbers (k + 1); -1 - the studio's numbers are in use, but not of this model.
+ * DC_AO_BAKE_STUDIO=0 - as before: no AO map in the rooms with the studio's light map */
+int dc_ao_studio_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DC_AO_BAKE_STUDIO"); v = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "aobake: a room with the studio's light map (Full) %s (DC_AO_BAKE_STUDIO)%c", v ? "takes the baked map too, by the studio's numbers of its polygons"
+                                                                                                    : "stays with the screen pass", 10);
+    }
+    return v;
+}
+/* 26.12.2026: A ROOM DRAWN BY THE MODEL OF ANOTHER ONE (DC_ROOM_SUBST: the stairs, ST206 by ST107) TAKES THE READY MAPS OF THAT MODEL. The player: "the settings of the rooms are all in the data ... they are all to be
+ * applied". Its walls are those of the source polygon for polygon and the source has its maps; till now it was the only room left with the screen pass alone, so on the stairs the shade in the corners changed with the
+ * number of the room. What stands: the places md_emit_rsw has drawn (a twin of a piece of this room is drawn by this room itself - live), their numbers - as it lays them in the vertices, their corners - as the
+ * source's own model has them (the same block, the same bake). DC_ROOM_SUBST_AO=0 - as before */
+int dc_ao_subst_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_ROOM_SUBST_AO"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int sl_ao_still(int *idx, int cap, unsigned *geo, unsigned *num) {
+    uint32_t g = 2166136261u ^ 0x414F5332u, h = 2166136261u;
+    const uint32_t w[5] = { (uint32_t)s_bk_st, (uint32_t)s_bk_xl_src, s_bk_live ? s_bk_gen : 0u, s_sl_msig, (uint32_t)s_sl_tot };
+    for (int q = 0; q < 5; q++) { g ^= w[q]; g *= 16777619u; }
+    int n = 0;
+    for (int oi = 0; oi < s_sl_n; oi++) {
+        const int i = s_sl_ord[oi]; const SlPl *E = &s_sl_p[i]; const int m = E->nt + E->nq;
+        if (m <= 0 || E->tw || !s_sl_seen[i]) continue;
+        g ^= (uint32_t)i | ((uint32_t)m << 8); g *= 16777619u;
+        h ^= (uint32_t)E->b; h *= 16777619u; h ^= (uint32_t)m; h *= 16777619u;
+        for (int j = 0; j < m; j++, n++) if (idx && n < cap) idx[n] = E->b + j;
+    }
+    if (geo) *geo = g;
+    if (num) *num = h;
+    return n;
+}
+/* the corners in the room and the marks of all the polygons of that model, as dc_lm_model gives those of a room's own (1 - drawn, 4 - of four corners, 8 - seen through, 32 - two-sided, 64 - hidden by the bake;
+ * nought - this room draws it itself). Returns how many; 0 - the model of this frame is the room's own */
+int dc_ao_subst_geo(float *v12, unsigned char *meta, uint32_t *recs, int cap) {      /* recs - or NULL: the records of its polygons in the source's block */
+    const uint8_t *ram = memory_get_ram_ptr(); const int tot = s_sl_tot;
+    if (!ram || !s_rsub_mem || !dc_lm_model_borrowed() || !v12 || !meta || tot <= 0 || tot > cap) return 0;
+    memset(v12, 0, sizeof(float) * 12u * (size_t)tot); memset(meta, 0, (size_t)tot); if (recs) memset(recs, 0, sizeof *recs * (size_t)tot);
+    const uint32_t sv_gp = s_bk_hit_gp; const int sv_g = s_bk_hit_g, sv_i = s_bk_hit_i;
+    for (int i = 0; i < s_md_n; i++) {
+        const MdPlace *P = &s_md_p[i];
+        if (!P->rsw || P->rsw_j < 0 || P->rsw_j >= RSW_MAXC) continue;
+        const int k = s_sl_jp[P->rsw_j];
+        if (k < 0 || k >= s_sl_n || !s_sl_seen[k]) continue;
+        const SlPl *E = &s_sl_p[k];
+        uint32_t tri, quad; int nt, nq;
+        if (!bk_grp_read(ram, P->gp, &tri, &quad, &nt, &nq) || nt != E->nt || nq != E->nq || E->b + nt + nq > tot) continue;
+        const int zero = !P->pl[0] && !P->pl[1] && !P->pl[2] && !P->rot[0] && !P->rot[1] && !P->rot[2];
+        for (int x = 0; x < nt + nq; x++) {
+            const int isq = x >= nt, nv = isq ? 4 : 3;
+            const uint32_t rec = isq ? quad + (uint32_t)(x - nt) * 52u : tri + (uint32_t)x * 40u;   /* in the block of the source (RSUB_BASE..) */
+            uint8_t bkb = 0; const float *mv = NULL;
+            const int bk = s_bk_live && bk_poly(rec, nv, &bkb, &mv);
+            unsigned m = 1u | (isq ? 4u : 0u);
+            const uint8_t code = s_rsub_mem[rec + (isq ? 39u : 31u)];
+            if (code & 2u) m |= 8u;
+            if ((code & 4u) && bk_tex_two(rrm_u16(s_rsub_mem, rec + (isq ? 32u : 24u)), rrm_u16(s_rsub_mem, rec + (isq ? 34u : 26u)), code)) m |= 32u;
+            if (bk && (bkb & BK_TWO_M)) m |= 32u;
+            if (bk && (bkb & BK_HIDE_M)) m |= 64u;
+            if (bk && !(bkb & BK_MOVE)) mv = NULL;
+            float *o = v12 + (size_t)(E->b + x) * 12u;
+            for (int q = 0; q < 4; q++) {
+                const uint32_t vo = rec + (uint32_t)(q < nv ? q : nv - 1) * 8u;
+                float mx = (float)rrm_s16(s_rsub_mem, vo), my = (float)rrm_s16(s_rsub_mem, vo + 2u), mz = (float)rrm_s16(s_rsub_mem, vo + 4u);
+                if (bk && mv) { mx += mv[0]; my += mv[1]; mz += mv[2]; }
+                if (zero) { o[q * 3] = mx; o[q * 3 + 1] = my; o[q * 3 + 2] = mz; }
+                else for (int r = 0; r < 3; r++) o[q * 3 + r] = P->M[r * 3] * mx + P->M[r * 3 + 1] * my + P->M[r * 3 + 2] * mz + (float)P->pl[r];
+            }
+            meta[E->b + x] = (unsigned char)m; if (recs) recs[E->b + x] = (rec - 0x100000u) & 0x1FFFFFu;
+        }
+    }
+    s_bk_hit_gp = sv_gp; s_bk_hit_g = sv_g; s_bk_hit_i = sv_i;
+    return tot;
+}
+int dc_ao_sid(const uint16_t **ids, unsigned *key) {
+    if (key) *key = 0u;
+    if (dc_lm_model_borrowed()) {                                  /* 26.12.2026: as md_emit_rsw numbers them */
+        if (!s_slsid_map || s_slsid_n != s_sl_tot) return 0;
+        if (!dc_ao_studio_on() || !s_slsid) return -1;
+        if (ids) *ids = s_slsid;
+        if (key) *key = (s_slsid_key ^ (unsigned)((uintptr_t)s_slsid_map >> 4) * 2654435761u) | 1u;
+        return s_slsid_n;
+    }
+    if (!s_sid_map) return 0;
+    if (!dc_ao_studio_on() || !s_sid || s_sid_n <= 0 || s_sid_n != s_md_lm_tot) return -1;
+    if (ids) *ids = s_sid;
+    if (key) *key = (s_sid_key ^ (unsigned)((uintptr_t)s_sid_map >> 4) * 2654435761u) | 1u;
+    return s_sid_n;
+}
+/* 25.12.2026 (gpu_vk_aomap.inl): WHAT STANDS IN THE ROOM FOR GOOD - the polygons of the model (idx: their numbers from 0, the order of dc_lm_model) of the places that are drawn, do not go and are not
+ * touched by any command of the room's script after the entry (s_aod_gp). geo - their signature by the places and the room's bake (another - the corners are to be looked at anew), num - of their numbers
+ * alone (a piece of the story came or went). Returns how many; 0 - no model in this tick, the script is not read yet */
+int dc_ao_still(int *idx, int cap, unsigned *geo, unsigned *num, int *ndyn) {
+    const uint8_t *ram = memory_get_ram_ptr();
+    if (!ram || !md_lm_env()) return 0;
+    if (s_sl_live && sl_env()) {                                   /* 26.12.2026: drawn by the model of another room - by its maps */
+        if (ndyn) *ndyn = 0;
+        return dc_ao_subst_on() && (!s_slsid_map || dc_ao_studio_on()) ? sl_ao_still(idx, cap, geo, num) : 0;
+    }
+    if (!s_md_lm_live || s_md_lm_n != s_md_n || s_md_lm_n <= 0 || s_md_lm_tot <= 0) return 0;
+    if (!dyn_env() || !s_dyn_sig || s_dyn_sig != s_ss_sig || s_aod_sig != s_dyn_sig || s_aod_over) return 0;
+    if (s_sid_map && !dc_ao_studio_on()) return 0;                 /* 22.12.2026: the studio's numbers are no obstacle any more (dc_ao_sid) */
+    const int bkon = s_bk_live && (s_bk_orig || !g_dc_orig_mode);
+    uint32_t g = 2166136261u ^ 0x414F4D32u, h = 2166136261u;
+    const uint32_t w[3] = { (uint32_t)s_bk_st, bkon ? s_bk_gen : 0u, bkon ? (g_dc_orig_mode ? 2u : 1u) : 0u };
+    for (int q = 0; q < 3; q++) { g ^= w[q]; g *= 16777619u; }
+    int k = 0, n = 0;
+    for (int oi = 0; oi < s_md_n; oi++) {
+        const int i = s_md_lmord[oi];
+        const MdPlace *P = &s_md_p[i];
+        uint32_t tri, quad; int nt, nq;
+        md_lm_counts(ram, P->gp, &tri, &quad, &nt, &nq);
+        const int m = nt + nq;
+        if (m > 0 && s_md_lmseen[i] && !s_md_lmdyn[i] && !md_aodyn(P->gp)) {
+            g ^= P->gp ^ (P->ident ? 0x80000000u : 0u); g *= 16777619u; g ^= (uint32_t)nt | ((uint32_t)nq << 16); g *= 16777619u;
+            for (int q = 0; q < 6; q++) { g ^= (uint32_t)(uint16_t)s_md_lmfz[i][q]; g *= 16777619u; }
+            h ^= (uint32_t)k; h *= 16777619u; h ^= (uint32_t)m; h *= 16777619u;
+            for (int j = 0; j < m; j++, n++) if (idx && n < cap) idx[n] = k + j;
+        }
+        k += m;
+    }
+    if (geo) *geo = g;
+    if (num) *num = h;
+    if (ndyn) *ndyn = s_aod_n;
+    return n;
+}
+/* 26.12.2026: for the studio's map (gpu_vk_aomap.inl) - all the polygons of the model that are drawn and stand where they stood. What of them has the baked shade and what moves, comes or goes says the map itself: the player:
+ * "all by the same rules that act on Bake lights now ... on the dynamic objects and pieces of the rooms it works in real time, as the light does" */
+int dc_ao_all(int *idx, int cap, unsigned *geo, unsigned *num) {
+    const uint8_t *ram = memory_get_ram_ptr();
+    if (!ram || !md_lm_env()) return 0;
+    if (s_sl_live && sl_env()) return dc_ao_subst_on() && (!s_slsid_map || dc_ao_studio_on()) ? sl_ao_still(idx, cap, geo, num) : 0;
+    if (!s_md_lm_live || s_md_lm_n != s_md_n || s_md_lm_n <= 0 || s_md_lm_tot <= 0 || (s_sid_map && !dc_ao_studio_on())) return 0;
+    const int bkon = s_bk_live && (s_bk_orig || !g_dc_orig_mode);
+    uint32_t g = 2166136261u ^ 0x414F414Cu, h = 2166136261u;
+    const uint32_t w[3] = { (uint32_t)s_bk_st, bkon ? s_bk_gen : 0u, bkon ? (g_dc_orig_mode ? 2u : 1u) : 0u };
+    for (int q = 0; q < 3; q++) { g ^= w[q]; g *= 16777619u; }
+    int k = 0, n = 0;
+    for (int oi = 0; oi < s_md_n; oi++) {
+        const int i = s_md_lmord[oi]; const MdPlace *P = &s_md_p[i];
+        uint32_t tri, quad; int nt, nq;
+        md_lm_counts(ram, P->gp, &tri, &quad, &nt, &nq);
+        const int m = nt + nq;
+        if (m > 0 && s_md_lmseen[i] && !s_md_lmdyn[i]) {
+            g ^= P->gp ^ (P->ident ? 0x80000000u : 0u); g *= 16777619u; g ^= (uint32_t)nt | ((uint32_t)nq << 16); g *= 16777619u;
+            for (int q = 0; q < 6; q++) { g ^= (uint32_t)(uint16_t)s_md_lmfz[i][q]; g *= 16777619u; }
+            h ^= (uint32_t)k; h *= 16777619u; h ^= (uint32_t)m; h *= 16777619u;
+            for (int j = 0; j < m; j++, n++) if (idx && n < cap) idx[n] = k + j;
+        }
+        k += m;
+    }
+    if (geo) *geo = g;
+    if (num) *num = h;
+    return n;
+}
+#ifndef DCME_RELEASE
+void dc_ao_places(char *o, int cap) {                          /* DC_AO_LOG=1: the places of the model - what stands for good, s - the script touches it, d - it goes, u - not drawn yet */
+    const uint8_t *ram = memory_get_ram_ptr(); int l = 0; o[0] = 0;
+    for (int oi = 0; ram && oi < s_md_n && l < cap - 60; oi++) {
+        const int i = s_md_lmord[oi]; const MdPlace *P = &s_md_p[i]; uint32_t tri, quad; int nt, nq; md_lm_counts(ram, P->gp, &tri, &quad, &nt, &nq);
+        l += snprintf(o + l, (size_t)(cap - l), " %06X%s(%d)%s%s%s", P->gp & 0x1FFFFFu, P->ident ? "*" : "", nt + nq, md_aodyn(P->gp) ? "s" : "", s_md_lmdyn[i] ? "d" : "", s_md_lmseen[i] ? "" : "u");
+    }
+}
+#endif
 /* 10.11.2026 вечер (игрок: «В слоте 22 кровь из красной почему-то стала серой. И так вот со многими текстурами на локации
  * происходит. Почему?»): у DC цвет вершины - не только нарисованный свет, но и тон материала (кляксы ST50C - серая текстура под
  * красными вершинами). Relight брал текстуру × свет карты и тон терял. Для запекания - материал полигона (tpage | clut << 16;
@@ -36441,6 +40600,137 @@ int dc_lm_model_mat(unsigned *mat, unsigned char *col12, int cap) {
         }
     }
     return tot;
+}
+/* ⭐ 16.12.2026 (студия S154, ST103, игрок: «Труп должен быть сглаженным, то есть свет на труп должен ложиться сглаженно»; перенос
+ * в игру - его «Да, передай»): нормали углов вещей, что правило "smooth" бейка сглаживает (записи s_bk_sm: полигон группы, нормали
+ * углов в её осях x4096 по обходу вершин), для карты relight (gpu_vk_raster.cpp LmMap::sn, rl_sn_on): по 12 чисел на полигон модели
+ * в порядке dc_lm_model (место без поворота - как есть, иначе его поворотом), у треугольника угол 3 = угол 2, нули - полигон без
+ * записи. Цвета "org" в памяти не сверяются: карта - из данных бейка, как у студии, а не из того, что сейчас в RAM. Собирается раз на
+ * модель и бейк (кэш по их подписи); hash - подпись собранного (соль подписи карты, rl_param_sig), 0 - таких вещей нет. Возврат -
+ * число полигонов с нормалями (sn12 заполняется, если cap не меньше числа полигонов модели); 0 - модели или вещей нет.
+ * Откат - DC_ROOM_RELIGHT_SMOOTH_NRM=0 (растр не зовёт) */
+static float *s_lmsn = NULL;
+static int s_lmsn_cap = 0, s_lmsn_n = 0, s_lmsn_tot = -1;
+static unsigned s_lmsn_key = 0u, s_lmsn_hash = 0u;
+int dc_lm_model_sn(float *sn12, int cap, unsigned *hash) {
+    const uint8_t *ram = memory_get_ram_ptr();
+    if (hash) *hash = 0u;
+    if (s_sl_live && sl_env()) return 0;                           /* модель света источника подмены - не для relight */
+    if (!ram || !md_lm_env() || !s_md_lm_live || s_md_lm_n != s_md_n || s_md_lm_n <= 0 || s_md_lm_tot <= 0) return 0;
+    if (!bk_smooth_on() || s_bk_smn <= 0 || !s_bk_sm) return 0;
+    const int tot = s_md_lm_tot;
+    unsigned key = 2166136261u;                                    /* модель, комната, записи бейка, повороты мест */
+    key = (key ^ s_md_lm_sig) * 16777619u; key = (key ^ (unsigned)s_bk_st) * 16777619u; key = (key ^ (unsigned)tot) * 16777619u;
+    for (int m = 0; m < s_bk_smn; m++) {
+        const BkSmooth *s = &s_bk_sm[m];
+        key = (key ^ s->gp) * 16777619u; key = (key ^ ((unsigned)(unsigned char)s->t << 24 | (unsigned)s->i)) * 16777619u;
+        for (int q = 0; q < 4; q++) for (int c = 0; c < 3; c++) key = (key ^ (unsigned)(uint16_t)s->n[q][c]) * 16777619u;
+    }
+    for (int oi = 0; oi < s_md_n; oi++) {                          /* места без живого поворота: крутящееся место - не перестройка на кадр */
+        const MdPlace *P = &s_md_p[s_md_lmord[oi]];
+        key = (key ^ (P->ident ? 0x80000000u : 0u) ^ P->gp) * 16777619u;
+    }
+    if (key != s_lmsn_key || tot != s_lmsn_tot) {
+        s_lmsn_key = key; s_lmsn_tot = tot; s_lmsn_n = 0; s_lmsn_hash = 0u;
+        if (s_lmsn_cap < tot) {
+            float *nb = (float *)realloc(s_lmsn, (size_t)tot * 12u * sizeof *nb);
+            if (!nb) { s_lmsn_tot = -1; return 0; }
+            s_lmsn = nb; s_lmsn_cap = tot;
+        }
+        memset(s_lmsn, 0, (size_t)tot * 12u * sizeof *s_lmsn);
+        unsigned h = 2166136261u;
+        for (int oi = 0; oi < s_md_n; oi++) {
+            const int i = s_md_lmord[oi];
+            const MdPlace *P = &s_md_p[i];
+            uint32_t tri, quad; int nt, nq;
+            md_lm_counts(ram, P->gp, &tri, &quad, &nt, &nq);
+            const uint32_t g = P->gp & 0x1FFFFFu;
+            for (int m = 0; m < s_bk_smn; m++) {
+                const BkSmooth *s = &s_bk_sm[m];
+                if (s->gp != g) continue;
+                const int nv = s->t == 't' ? 3 : 4;
+                const int j = s->t == 't' ? (s->i < nt ? s->i : -1) : (s->i < nq ? nt + s->i : -1);
+                if (j < 0 || s->nv != nv || s_md_lmb[i] + j >= tot) continue;
+                float *o = s_lmsn + (size_t)(s_md_lmb[i] + j) * 12u;
+                for (int q = 0; q < 4; q++) {
+                    const int c = q < nv ? q : nv - 1;
+                    const float x = (float)s->n[c][0] / 4096.f, y = (float)s->n[c][1] / 4096.f, z = (float)s->n[c][2] / 4096.f;
+                    if (P->ident) { o[q * 3] = x; o[q * 3 + 1] = y; o[q * 3 + 2] = z; }
+                    else for (int r = 0; r < 3; r++) o[q * 3 + r] = P->M[r * 3] * x + P->M[r * 3 + 1] * y + P->M[r * 3 + 2] * z;
+                }
+                s_lmsn_n++;
+                h = (h ^ (unsigned)(s_md_lmb[i] + j)) * 16777619u;
+                for (int q = 0; q < 12; q++) { unsigned u; memcpy(&u, &o[q], 4); h = (h ^ u) * 16777619u; }
+            }
+        }
+        s_lmsn_hash = s_lmsn_n ? (h ? h : 1u) : 0u;
+        static int saidRoom = -1, saidN = -1;
+        if (saidRoom != s_bk_st || saidN != s_lmsn_n) {
+            saidRoom = s_bk_st; saidN = s_lmsn_n;
+            fprintf(stderr, "relight: ST%03X - smoothed things of the bake: %d polygons of the room model get their corner normals "
+                            "(the bake's \"smooth\" records %d)%c", (unsigned)s_bk_st, s_lmsn_n, s_bk_smn, 10);
+        }
+    }
+    if (hash) *hash = s_lmsn_hash;
+    if (sn12 && cap >= tot && s_lmsn_n > 0) memcpy(sn12, s_lmsn, (size_t)tot * 12u * sizeof *sn12);
+    return s_lmsn_n;
+}
+/* 22.12.2026 (p19, gpu_vk_raster.cpp rl_snv_make): the smoothed polygons by the numbers of the studio's map: per number 12 numbers of corners and 12 of
+ * normals, in the room (out - tot * 24, zeros where nothing is smoothed). map - the map whose numbers the model has now. Returns how many */
+unsigned dc_lm_sid_gen(void) { return s_sid_gen; }
+int dc_lm_smooth_records(void) { return (bk_smooth_on() && s_bk_sm) ? s_bk_smn : 0; }   /* the room's bake smooths something (its piece may be put up later) */
+int dc_lm_sid_smooth(const void *map, int tot, float *out) {
+    extern int dc_lmst_ids(const void *h, uint32_t rec, int nv, int *ids, float *c02, int cap);
+    if (!map || map != s_sid_map || s_sid_c_n <= 0 || s_sid_n <= 0 || s_sid_n != s_md_lm_tot || s_sid_c_n < s_sid_n) return 0;
+    int n = 0;
+    const int model = dc_lm_model_sn(NULL, 0, NULL) > 0 && s_lmsn_tot == s_sid_n;
+    for (int k = 0; k < s_sid_n && model; k++) {
+        const int id = s_sid[k];
+        const float *s = s_lmsn + (size_t)k * 12u;
+        if (id < 1 || id > tot || (s[0] == 0.f && s[1] == 0.f && s[2] == 0.f)) continue;
+        if (out) {
+            memcpy(out + (size_t)(id - 1) * 24u, s_sid_c + (size_t)k * 12u, 12u * sizeof(float));
+            memcpy(out + (size_t)(id - 1) * 24u + 12, s, 12u * sizeof(float));
+        }
+        n++;
+    }
+    /* 24.12.2026: ... and the pieces the map has and the model does not draw (the bake has them by the script: the engine of ST30B): the record says the corners, the map - where they stood when it was baked */
+    const uint8_t *ram = memory_get_ram_ptr(); int left = 0;
+    if (out && ram && bk_smooth_on() && s_bk_sm) for (int m = 0; m < s_bk_smn; m++) {
+        const BkSmooth *s = &s_bk_sm[m]; uint32_t tri, quad; int nt, nq, ids[8]; float at[48];
+        md_lm_counts(ram, s->gp, &tri, &quad, &nt, &nq);
+        const int isq = s->t != 't', nv = isq ? 4 : 3;
+        if (s->nv != nv || s->i < 0 || s->i >= (isq ? nq : nt)) continue;
+        const uint32_t rec = isq ? quad + (uint32_t)s->i * 52u : tri + (uint32_t)s->i * 40u;
+        const int c = dc_lmst_ids(map, rec & 0x1FFFFFu, nv, ids, at, 8);
+        for (int j = 0; j < c; j++) {
+            float *o = ids[j] >= 1 && ids[j] <= tot ? out + (size_t)(ids[j] - 1) * 24u : NULL, d[3]; int turned = 0;
+            if (!o || o[12] != 0.f || o[13] != 0.f || o[14] != 0.f) continue;
+            for (int r = 0; r < 3; r++) { d[r] = at[j * 6 + r] - (float)rrm_s16(ram, rec + 2u * (uint32_t)r); if (fabsf(at[j * 6 + 3 + r] - (float)rrm_s16(ram, rec + 16u + 2u * (uint32_t)r) - d[r]) > 6.f) turned = 1; }
+            if (turned) continue;
+            for (int q = 0; q < 4; q++) for (int r = 0; r < 3; r++) { const int a = q < nv ? q : nv - 1; o[q * 3 + r] = (float)rrm_s16(ram, rec + (uint32_t)a * 8u + 2u * (uint32_t)r) + d[r]; o[12 + q * 3 + r] = (float)s->n[a][r] / 4096.f; }
+            left++;
+        }
+    }
+    return n + left;
+}
+/* 24.12.2026 (r103, gpu_vk_rt_full.inl): the polygons of the studio's map whose piece the room model never draws (the bake has its group by the script, not always): out - tot bytes, 1 - such. The game paints them
+ * itself or they take the lamps live with the colour of their paint; Full gives them that colour too. Returns how many */
+int dc_lm_sid_left(const void *map, int tot, uint8_t *out) {
+    extern int dc_lmst_ids(const void *h, uint32_t rec, int nv, int *ids, float *c02, int cap);
+    int n = 0;
+    if (!map || !out) return 0;
+    for (int g = 0; g < s_bk_gn; g++) {
+        const BkGroup *b = &s_bk_g[g];
+        if (!b->ok || (b->always && !b->never) || b->nt < 0 || b->nq < 0 || b->nt > 8000 || b->nq > 8000) continue;
+        for (int i = 0; i < b->nt + b->nq; i++) {
+            const int isq = i >= b->nt; int ids[8]; float at[48];
+            const uint32_t rec = isq ? b->quad + (uint32_t)(i - b->nt) * 52u : b->tri + (uint32_t)i * 40u;
+            const int c = dc_lmst_ids(map, rec & 0x1FFFFFu, isq ? 4 : 3, ids, at, 8);
+            for (int j = 0; j < c; j++) if (ids[j] >= 1 && ids[j] <= tot && !out[ids[j] - 1]) { out[ids[j] - 1] = 1; n++; }
+        }
+    }
+    return n;
 }
 /* 10.11.2026 вечер: откуда свет комнаты - 1 auto-light (RoomBake, подбор под нарисованный - он же эталон тона материалов),
  * 2 Bake lights студии (RoomBake), 3 lights.json мода (страница Lights студии); 0 - своего света нет */
@@ -36485,6 +40775,8 @@ static int md_semi_twin(const uint8_t *ram, uint32_t rec, int nv) {
     }
     return 0;
 }
+#include "pt_room_mesh.inl"            /* 25.12.2026 */
+#include "pt_belt.inl"                 /* 26.12.2026: the scenery that runs past */
 static void md_emit(const uint8_t *ram, const MdPlace *P, const float *fR, const float *fT, const float *fP, const float *fD, const float *fDT,
                     float h, float ofx, float ofy, float wsx, int cls) {
     const uint32_t gp = P->gp;
@@ -36543,6 +40835,7 @@ static void md_emit(const uint8_t *ram, const MdPlace *P, const float *fR, const
     int lmb = -1;                                                  /* 09.11 (пункт 3): номера полигонов для запечённого света */
     if (md_lm_env()) {
         if (s_md_lm_dirty) { md_lm_prepare(ram); s_md_lm_dirty = 0; }
+        md_sid_sync(ram);                                          /* 16.12.2026 вечер: номера готовой карты студии (раз на обход) */
         const int pi = (int)(P - s_md_p);
         if (pi >= 0 && pi < s_md_n && pi < s_md_lm_n) {
             s_md_lmseen[pi] = 1;
@@ -36559,16 +40852,27 @@ static void md_emit(const uint8_t *ram, const MdPlace *P, const float *fR, const
             }
         }
     }
+    if (lmb != -1 && sky_rec(ram, nt ? tri : quad) && !dc_sky_lit()) lmb = -1;       /* 24.12.2026: the sky takes nothing of the map */
+    /* 25.12.2026 (gpu_vk_lampride.inl): what the model draws stands in the room; a piece that rides, standing at its place while others go, keeps its light apart from what the lamps give the rest */
+    const uint32_t *lrid = NULL;
+    if (s_rl_target == 1 && !g_dc_calc_on) {
+        const float lp[3] = { (float)P->pl[0], (float)P->pl[1], (float)P->pl[2] };
+        dc_lampride_drawn(P->bound, gp, lp);
+        if (lmb >= 0 && dc_lampride_active() && !dc_lampride_piece(dc_lmst_pick(s_bk_st), P->bound, gp, lp, P->M, &lrid)) lrid = NULL;
+    }
+    const int semi1 = P->ident && !turned && !ol;
+    { const RmCall rc = { ram, tri, quad, nt, nq, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, cls, lmb, lrid, 0u, semi1 ? ram : NULL, 0u }; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the place */
     for (int q = 0; q < nt; q++) {
-        s_rl_lmid = lmb == -2 ? 65535u : (lmb >= 0 && lmb + q + 1 < 65535) ? (uint32_t)(lmb + q + 1) : 0u;
-        if (P->ident && !turned && !ol && md_semi_twin(ram, tri + (uint32_t)q * 40u, 3)) continue;   /* 14.11: ST204 */
+        s_rl_lmid = lrid ? lrid[q] : lmb == -2 ? 65535u : lmb >= 0 ? md_lmid(lmb + q) : 0u;
+        if (semi1 && md_semi_twin(ram, tri + (uint32_t)q * 40u, 3)) continue;
         rl_emit_poly(ram, tri + (uint32_t)q * 40u, 3, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, cls);
     }
     for (int q = 0; q < nq; q++) {
-        s_rl_lmid = lmb == -2 ? 65535u : (lmb >= 0 && lmb + nt + q + 1 < 65535) ? (uint32_t)(lmb + nt + q + 1) : 0u;
-        if (P->ident && !turned && !ol && md_semi_twin(ram, quad + (uint32_t)q * 52u, 4)) continue;  /* 14.11: ST204 */
+        s_rl_lmid = lrid ? lrid[nt + q] : lmb == -2 ? 65535u : lmb >= 0 ? md_lmid(lmb + nt + q) : 0u;
+        if (semi1 && md_semi_twin(ram, quad + (uint32_t)q * 52u, 4)) continue;
         rl_emit_poly(ram, quad + (uint32_t)q * 52u, 4, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, cls);
     }
+    } }
     s_rl_lmid = 0u;
     if (mvo_m) s_mvo_set = 0;                                      /* 27.11: граница - только для этого куска */
 }
@@ -36601,17 +40905,29 @@ static void md_emit_rsw(const uint8_t *ram, const MdPlace *P, const float *fR, c
         const int k = s_sl_jp[P->rsw_j];
         if (k >= 0 && k < s_sl_n) { s_sl_seen[k] = 1; if (!rlmov_dbg()) lmb = s_sl_p[k].b; }
     }
+    sl_sid_sync(ram);                                              /* 20.12.2026 вечер: номера карты студии источника (раз на обход) */
+    const int slsm = s_slsid_map && s_slsid_n == s_sl_tot;         /* DC_ROOM_SUBST_STUDIO_MAP: номер полигона - номер карты студии источника */
     const uint8_t *B = s_rsub_mem + 0x100000u;                     /* B[адрес в игре] - байт блока источника */
+    static uint32_t *rid = NULL; static int ridn = 0;              /* 25.12.2026: the ready mesh of the place */
+    if (lmb >= 0 && ridn < nt + nq) { free(rid); rid = (uint32_t *)malloc((size_t)(nt + nq) * 4u + 1024u); ridn = rid ? nt + nq : 0; }
+    if (lmb >= 0 && rid) for (int x = 0; x < nt + nq; x++) rid[x] = (lmb + x + 1 < 65535) ? (slsm ? (lmb + x < s_slsid_n ? (uint32_t)s_slsid[lmb + x] : 0u) : (uint32_t)(lmb + x + 1)) : 0u;
+    { const RmCall rc = { s_rsub_mem, tri, quad, nt, nq, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, cls, -1, lmb >= 0 ? rid : NULL, 0u, zero ? B : NULL, 0x100000u }; if (rm_piece(&rc)) { s_rl_lmid = 0u; return; } }
     for (int x = 0; x < nt + nq; x++) {
         const int isq = x >= nt, nv = isq ? 4 : 3;
         const uint32_t rec = isq ? quad + (uint32_t)(x - nt) * 52u : tri + (uint32_t)x * 40u;
-        s_rl_lmid = (lmb >= 0 && lmb + x + 1 < 65535) ? (uint32_t)(lmb + x + 1) : 0u;
+        s_rl_lmid = (lmb >= 0 && lmb + x + 1 < 65535) ? (slsm ? (lmb + x < s_slsid_n ? (uint32_t)s_slsid[lmb + x] : 0u) : (uint32_t)(lmb + x + 1)) : 0u;
         if (zero && md_semi_twin(B, rec - 0x100000u, nv)) continue;
         rl_emit_poly(s_rsub_mem, rec, nv, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, cls);
     }
     s_rl_lmid = 0u;
 }
-static void md_put(const uint8_t *ram, MdPlace *P, int cls, float h, float ofx, float ofy, float wsx) {
+static long s_md_rt_w = -1; static uint64_t s_md_rt_f = 0;        /* 23.12.2026: the last walk that drew the model for the raster, its frame */
+static void md_rt_note(MdPlace *P) {
+    extern uint64_t s_frame_count;
+    if (s_rl_target != 1) return;                                 /* a walk of another picture (a reflection) - not the room as it stands on the screen */
+    P->rt_w = s_md_rt_w = (long)s_frame_count; s_md_rt_f = s_frame_count;      /* the frame, not s_md_walk: that one does not go on in a room drawn as another one (ST206 as ST107, rsw_prewalk) - the rays kept the triangles of the room before */
+}
+static void md_put_(const uint8_t *ram, MdPlace *P, int cls, float h, float ofx, float ofy, float wsx) {
     s_rl_ot_mode = P->d_om; s_rl_ot_slot = P->d_os; s_rl_ot_order = P->d_oo;
     s_rl_live_k = P->d_lk; s_oc_k = P->d_ok; s_md_live = P->d_live;
     s_rl_ptag = s_md_tag; s_rl_prow = -1; s_rl_dim = P->d_dim; s_rl_glint = 0;
@@ -36619,21 +40935,22 @@ static void md_put(const uint8_t *ram, MdPlace *P, int cls, float h, float ofx, 
     if (P->rsw) {                                                  /* 25.11 днём: место статики источника (RSUB) */
         uint32_t t, q; int nt, nq;
         if (cls == 2 && s_rsub_mem && bk_grp_read(ram, P->gp, &t, &q, &nt, &nq))
-            s_cur_plate_pull_units = (float)plov_get(rl_piece_hash(s_rsub_mem + 0x100000u, t - 0x100000u, nt, q - 0x100000u, nq));
+            s_cur_plate_pull_units = (float)plov_get(rl_name_of(s_rsub_mem + 0x100000u, t - 0x100000u, nt, q - 0x100000u, nq));
         s_emit_dbg_on = 0;
         md_emit_rsw(ram, P, s_md_fR, s_md_fT, s_md_fP, s_md_fD, s_md_fDT, h, ofx, ofy, wsx, cls);
-        P->drawn = 1;
+        P->drawn = 1; md_rt_note(P);
         return;
     }
     if (cls == 2) {
         const uint32_t gp = P->gp;
         const uint32_t tri = rrm_u32(ram, gp) & 0x1FFFFFFFu, quad = rrm_u32(ram, gp + 4u) & 0x1FFFFFFFu;
-        s_cur_plate_pull_units = (float)plov_get(rl_piece_hash(ram, tri, rrm_u16(ram, gp + 8u), quad, rrm_u16(ram, gp + 10u)));
+        s_cur_plate_pull_units = (float)plov_get(rl_name_of(ram, tri, rrm_u16(ram, gp + 8u), quad, rrm_u16(ram, gp + 10u)));
     }
     s_emit_dbg_on = emit_dbg_match(P->gp);
     md_emit(ram, P, s_md_fR, s_md_fT, s_md_fP, s_md_fD, s_md_fDT, h, ofx, ofy, wsx, cls);
-    P->drawn = 1;
+    P->drawn = 1; md_rt_note(P);
 }
+static void md_put(const uint8_t *ram, MdPlace *P, int cls, float h, float ofx, float ofy, float wsx) { const int was = s_rtx_model; s_rtx_model = 1; md_put_(ram, P, cls, h, ofx, ofy, wsx); s_rtx_model = was; }      /* 23.12.2026: the rays take the model by its places (pt_rt_room.inl) */
 /* 08.11 (M4f): порядок вывода мест - как в студии (адрес группы, затем номер места); иначе - номер места, как было */
 static void md_order(int *ord, int fixed) {
     for (int i = 0; i < s_md_n; i++) ord[i] = i;
@@ -36681,9 +40998,9 @@ static void md_draw(const uint8_t *ram, uint32_t S, const float *fR, const float
             const uint32_t tn = tri - 0x100000u, qn = quad - 0x100000u;
             const int zero = !P->pl[0] && !P->pl[1] && !P->pl[2] && !P->rot[0] && !P->rot[1] && !P->rot[2];
             int rcls = (P->pl[0] || P->pl[1] || P->pl[2]) ? 1 : 0;   /* своё место - объект, как в обходе источника */
-            if (rl_piece_is_plate(B, tn, nt, qn, nq)) {
+            if (rl_plate_of(B, tn, nt, qn, nq)) {
                 plov_load();
-                const uint32_t ph = rl_piece_hash(B, tn, nt, qn, nq);
+                const uint32_t ph = rl_name_of(B, tn, nt, qn, nq);
                 const int pull = plov_get(ph);
                 int have = 0;
                 for (int q = 0; q < s_plview_n; q++) if (s_plview[q].hash == ph) { have = 1; break; }
@@ -36722,9 +41039,9 @@ static void md_draw(const uint8_t *ram, uint32_t S, const float *fR, const float
         const uint32_t tri = rrm_u32(ram, gp) & 0x1FFFFFFFu, quad = rrm_u32(ram, gp + 4u) & 0x1FFFFFFFu;
         const int nt = rrm_u16(ram, gp + 8u), nq = rrm_u16(ram, gp + 10u);
         int cls = 0;
-        if (rl_piece_is_plate(ram, tri, nt, quad, nq)) {            /* плашки: список F8, мигание по ping, сдвиг игрока */
+        if (rl_plate_of(ram, tri, nt, quad, nq)) {            /* плашки: список F8, мигание по ping, сдвиг игрока */
             plov_load();
-            const uint32_t ph = rl_piece_hash(ram, tri, nt, quad, nq);
+            const uint32_t ph = rl_name_of(ram, tri, nt, quad, nq);
             const int pull = plov_get(ph);
             int have = 0;
             for (int q = 0; q < s_plview_n; q++) if (s_plview[q].hash == ph) { have = 1; break; }
@@ -38659,12 +42976,14 @@ int dc_room_slot_story_hidden(int k, uint32_t gp) {
     return s_ss_vis[k] ? 0 : 1;
 }
 static int rsv_env(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_ROOM_STATE"); v = (e && *e == '0') ? 0 : 1; } return v; }
+void dc_piece_axes(int rx, int ry, int rz, float *M) { bp_rot(rx, ry, rz, M); }      /* 26.12.2026: gpu_vk_lampride.inl */
 int dc_room_state_shows(uint32_t gp) {   /* DC_ROOM_STATE=0 — как было; 14.11: группа с Force студии целиком - показана */
     return (rsv_env() && s_rsv_ready) ? (bk_forced(gp, -1) ? 1 : rsv_lookup(gp)) : -1;
 }
 /* 26.11 (слот 44): слот k показывает (0x48 кат 3 k 1) хотя бы одна подпрограмма ракурса этой фазы при текущих флагах -
  * разбор комнаты готов. Для правила предметов объединения (memory.c, DC_UNION_ITEMS) */
 int dc_room_slot_camshow(int k) { return (s_ss_ready && k >= 0 && k < 64) ? s_ss_camvis_any[k] : 0; }
+int dc_room_model_has(uint32_t gp) { gp &= 0x1FFFFFu; for (int i = 0; i < s_md_n; i++) if ((s_md_p[i].gp & 0x1FFFFFu) == gp && !s_md_p[i].dead) return s_md_p[i].ident ? 1 : 2; return 0; }      /* 25.12.2026: a place of this group in the room's model */
 static void rsv_note(uint32_t gp, int vis) {
     gp &= 0x1FFFFFu; if (gp < 0x100000u) return;
     for (int i = 0; i < s_rsv_n; i++) if (s_rsv_gp[i] == gp) { if (vis) s_rsv_vis[i] = 1; return; }
@@ -38844,10 +43163,12 @@ static int ig_draw(const uint8_t *ram, uint32_t S, const float *fR, const float 
         s_rl_ot_mode = 1; s_rl_ot_slot = 0; s_rl_ot_order = g->slot; s_rl_emit_src = "ghost"; s_rl_dim = 1.f;
         s_rl_piece_npoly = nt + nq;
         s_rl_glint = rl_glint_frame_on() ? rl_glint_setup(ram, tri, nt, quad, nq, R2, T2, fD, fDT) : 0;
-        s_rl_no_camfb = 1;
+        s_rl_no_camfb = 1; s_rl_item = (s_rl_target & 1) && rl_item_noao();
+        { const RmCall rc = { ram, tri, quad, nt, nq, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 1, -1, NULL, s_rl_lmid, NULL, 0u }; if (!rm_piece(&rc)) {      /* 25.12.2026: the ready mesh of the piece */
         for (int q = 0; q < nt; q++) rl_emit_poly(ram, tri + (uint32_t)q * 40u, 3, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 1);
         for (int q = 0; q < nq; q++) rl_emit_poly(ram, quad + (uint32_t)q * 52u, 4, R2, T2, fD, fDT, h, ofx, ofy, wsx, 1, 1);
-        s_rl_no_camfb = 0; s_rl_glint = 0;
+        } }
+        s_rl_no_camfb = 0; s_rl_glint = 0; s_rl_item = 0;
         if (s_rl_target == 1) g->drawn_pass = s_rl_passno;
         drew++;
         if (!g->said) { g->said = 1;
@@ -40452,6 +44773,167 @@ static void bk_force_apply(void) {
             nnone, nnone ? nl + 1 : "none", 10);
 }
 
+/* 26.12.2026 - WHAT A SCENE TURNS ON ITSELF (DC_SCENE_OWN_SHOW). His words (slot 24, ST600, the generator): "the light must come on ... when it is shown: you put the battery in, it is moved, the generator starts, and then the shot of the lamps. At these
+ * moments ... all the lamps at the generator and all the other lamps that were off. At that moment, and not at once when the script says that the generator is on - that is the very beginning of the scene".
+ * The routine of that scene sets the flag of the story in its first tick and shows what has changed by its own commands 13 and 16 seconds later (the glows blink and then stay). The state of the room (what any shot shows at the flags) took the flag at once:
+ * the bulbs, the light of the lamps and the battery itself were there from the first frame.
+ * RULE. A piece that the flag of a running event turns on and that this very event shows (SHOW, CREATE) later on is not there yet: the state before the flag holds for it, the table of the game decides (it blinks when the scene blinks it) until the event
+ * has shown it for the last time. The piece whose place it takes stays till then. A lamp the same flag turns on out of the shots of the scene comes on with the last lamp the scene shows. No list of rooms: which event, which flag, what is still to be shown
+ * are read from the running tasks of the script. DC_SCENE_OWN_SHOW=0 - by the flag at once, as before */
+typedef struct { uint32_t gp; uint64_t sl; int own, glow; } SchHold;      /* a piece, its slots; own - the event shows it itself; glow - a lamp plate */
+static SchHold s_sch[32]; static int s_sch_n = 0, s_sch_ld = -1; static uint8_t s_sch_ev[256];      /* the routines of the event: the one that has set the flag, what it has started */
+static struct { int n, nf; uint32_t gp[RSV_MAX]; uint8_t vis[RSV_MAX]; uint16_t fl[64]; uint8_t fv[64]; } s_sch0;      /* the state before this build, the flags that have changed since */
+static int sch_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DC_SCENE_OWN_SHOW"); on = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "room state: a piece the flag of a running event turns on and the event itself shows later - a lamp, a battery - is there when the scene shows it: %s (DC_SCENE_OWN_SHOW=0 - at once with the flag, as before)%c", on ? "on" : "off", 10); }
+    return on;
+}
+static int sch_scene(const uint8_t *ram) { return ram[0xB92C8u] == 4u || dc_scene_flag_on(); }
+static int sch_sub(uint32_t pc) { int s = -1; for (int i = 0; i < s_ss_nsub; i++) if (s_ss_subpc[i] <= pc && (s < 0 || s_ss_subpc[i] > s_ss_subpc[s])) s = i; return s >= 0 && pc < ss_sub_end(s) ? s : -1; }
+/* where a running task of the script stands: its command and what lies on its stack - the commands it goes back to, the starts of its loops */
+static int sch_frames(const uint8_t *ram, int t, uint32_t *pc, int cap) {
+    const uint32_t tk = 0xC5010u + 176u * (uint32_t)t, sp = rrm_u32(ram, tk + 0xACu) & 0x1FFFFFu; int n = 0;
+    if (ram[tk + 5u] != 1 && ram[tk + 5u] != 2) return 0;
+    pc[n++] = rrm_u32(ram, tk + 0x58u) & 0x1FFFFFu;
+    for (uint32_t a = tk + 0x5Cu; a + 4u <= sp && a < tk + 0xACu && n < cap; a += 4u) { const uint32_t v = rrm_u32(ram, a); if ((v >> 21) == 0x400u && !(v & 3u) && sch_sub(v & 0x1FFFFFu) >= 0) pc[n++] = v & 0x1FFFFFu; }
+    return n;
+}
+static uint64_t sch_shows(const uint8_t *ram, uint32_t pc, uint32_t end, int depth, uint8_t *seen) {      /* the slots shown or created from here to the end, with what is called and started on the way (not the routines of the shots) */
+    uint64_t m = 0;
+    for (int st = 0; pc + 4u <= end && st < 8000; st++) {
+        const uint8_t op = ram[pc]; const int a = (int)(int16_t)(uint16_t)(ram[pc + 2] | (ram[pc + 3] << 8));
+        if (op == 0x48 && ram[pc + 1] == 3 && ram[pc + 2] < 64 && ram[pc + 3]) m |= 1ull << ram[pc + 2];
+        else if (op == 0x23 && ram[pc + 1] < 64) m |= 1ull << ram[pc + 1];
+        else if ((op == 0x0F || op == 0x01 || op == 0x05) && depth < 5 && a > 0 && a < s_ss_nsub && !seen[a] && !s_ss_camsub[a]) { seen[a] = 1; m |= sch_shows(ram, s_ss_subpc[a], ss_sub_end(a), depth + 1, seen); }
+        const uint32_t n = ss_cmd_len(ram, pc); if (!n) break; pc += n;
+    }
+    return m;
+}
+static void sch_find(const uint8_t *ram) {                         /* the running routine that has just set one of the flags that changed */
+    for (int t = 0; t < 10; t++) {
+        uint32_t f[16]; const int n = sch_frames(ram, t, f, 16);
+        for (int i = 0; i < n; i++) {
+            const int s = sch_sub(f[i]); if (s <= 0 || s_ss_camsub[s] || s_sch_ev[s]) continue;
+            uint32_t pc = s_ss_subpc[s];
+            for (int st = 0; pc < f[i] && st < 8000; st++) {
+                if (ram[pc] == 0x25) for (int q = 0; q < s_sch0.nf; q++) if (s_sch0.fl[q] == (uint16_t)((ram[pc + 1] << 8) | ram[pc + 2]) && s_sch0.fv[q] == (ram[pc + 3] != 0)) s_sch_ev[s] = 1;
+                const uint32_t k = ss_cmd_len(ram, pc); if (!k) break; pc += k;
+            }
+        }
+    }
+}
+static int sch_event(const uint8_t *ram, uint64_t *ahead) {        /* the event still runs; ahead - what it has yet to show */
+    int hit = 0; *ahead = 0;
+    for (int again = 1; again; ) {
+        again = 0; hit = 0; *ahead = 0;
+        for (int t = 0; t < 10; t++) {
+            uint32_t f[16]; const int n = sch_frames(ram, t, f, 16); int mine = 0;
+            for (int i = 0; i < n; i++) { const int s = sch_sub(f[i]); mine |= s > 0 && s_sch_ev[s]; }
+            if (!mine) continue;
+            hit = 1; uint8_t seen[256]; memset(seen, 0, sizeof seen);
+            for (int i = 0; i < n; i++) {
+                const int s = sch_sub(f[i]); if (s <= 0 || s_ss_camsub[s]) continue;
+                *ahead |= sch_shows(ram, f[i], ss_sub_end(s), 0, seen);
+                uint32_t pc = s_ss_subpc[s];                       /* what it has started runs beside it */
+                for (int st = 0; pc < f[i] && st < 8000; st++) {
+                    const int a = (int)(int16_t)(uint16_t)(ram[pc + 2] | (ram[pc + 3] << 8)); if (ram[pc] == 0x01 && a > 0 && a < s_ss_nsub && !s_ss_camsub[a] && !s_sch_ev[a]) { s_sch_ev[a] = 1; again = 1; }
+                    const uint32_t k = ss_cmd_len(ram, pc); if (!k) break; pc += k;
+                }
+            }
+        }
+    }
+    return hit;
+}
+/* the pieces that are held now, as a part of the key of the build: when the event has shown one for the last time, the state is worked out anew */
+static uint32_t sch_key(const uint8_t *ram) {
+    extern int g_savestate_loads; if (!s_sch_n) return 0u;
+    uint64_t ahead = 0; if (s_sch_ld != g_savestate_loads || ss_room_sig(ram) != s_ss_sig || !sch_scene(ram) || !sch_event(ram, &ahead)) return 0u;
+    uint32_t h = 2166136261u; int lamp = 0, n = 0;
+    for (int i = 0; i < s_sch_n; i++) if (s_sch[i].own && (s_sch[i].sl & ahead)) { h = (h ^ s_sch[i].gp) * 16777619u; lamp |= s_sch[i].glow; n++; }
+    for (int i = 0; i < s_sch_n; i++) if (!s_sch[i].own && lamp) h = (h ^ s_sch[i].gp) * 16777619u;
+    return n ? h | 1u : 0u;
+}
+static void sch_before(const uint8_t *ram) {                       /* a build begins: what was shown till now */
+    extern int g_savestate_loads; const int same = s_build_sig == s_rrm_sig && s_rsv_ready && s_sch_ld == g_savestate_loads && sch_env();
+    s_sch_ld = g_savestate_loads; s_sch0.n = s_sch0.nf = 0; if (!same) { s_sch_n = 0; return; }
+    s_sch0.n = s_rsv_n; memcpy(s_sch0.gp, s_rsv_gp, sizeof s_sch0.gp); memcpy(s_sch0.vis, s_rsv_vis, sizeof s_sch0.vis);
+    for (int i = 0; i < s_flagq_n && s_sch0.nf < 64; i++) { const int v = rb_flag(ram, (s_flagq[i] >> 8) & 0xFF, s_flagq[i] & 0xFF); if (v != s_flagq_val[i]) { s_sch0.fl[s_sch0.nf] = s_flagq[i]; s_sch0.fv[s_sch0.nf++] = (uint8_t)(v != 0); } }
+}
+/* the box of a group at the place its slot has now; glow - a polygon of it is drawn over the picture (a lamp plate) */
+static int sch_box(const uint8_t *ram, uint32_t gp, uint64_t sl, float *b, int *glow) {
+    if (glow) *glow = 0;
+    if (gp < 0x100000u || gp + 12u >= 0x200000u) return 0;
+    const uint32_t tri = rrm_u32(ram, gp) & 0x1FFFFFu, quad = rrm_u32(ram, gp + 4u) & 0x1FFFFFu; const int nt = rrm_u16(ram, gp + 8u), nq = rrm_u16(ram, gp + 10u);
+    if (nt + nq <= 0 || nt + nq > 8000 || (nt && (tri < 0x100000u || tri + 40u * (uint32_t)nt > 0x200000u)) || (nq && (quad < 0x100000u || quad + 52u * (uint32_t)nq > 0x200000u))) return 0;
+    const uint8_t *sp = memory_get_scratchpad_ptr(); const uint32_t S = sp ? rrm_u32(sp, 0) & 0x1FFFFFu : 0u; float M[9] = { 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f }, P[3] = { 0.f, 0.f, 0.f };
+    if (S && S + 0x9000u < 0x200000u) for (int k = 0; k < 36; k++) if ((sl >> k) & 1u) {
+        const uint32_t e = S + 0x7CDCu + 136u * (uint32_t)k; if ((rrm_u32(ram, e + 60u) & 0x1FFFFFu) != gp) continue;
+        for (int q = 0; q < 3; q++) P[q] = (float)rrm_s16(ram, e + 32u + 2u * (uint32_t)q);
+        bp_rot(rrm_s16(ram, e + 40u), rrm_s16(ram, e + 42u), rrm_s16(ram, e + 44u), M); break;
+    }
+    for (int q = 0; q < 3; q++) { b[q] = 1e9f; b[3 + q] = -1e9f; }
+    for (int i = 0; i < nt + nq; i++) {
+        const int q4 = i >= nt; const uint32_t a = q4 ? quad + 52u * (uint32_t)(i - nt) : tri + 40u * (uint32_t)i; const int abr = (rrm_u16(ram, a + (q4 ? 32u : 24u)) >> 5) & 3;
+        if (glow && (ram[a + (q4 ? 39u : 31u)] & 2) && (abr == 1 || abr == 3)) *glow = 1;
+        for (int c = 0; c < 3 + q4; c++) { const float v[3] = { (float)rrm_s16(ram, a + 8u * (uint32_t)c), (float)rrm_s16(ram, a + 8u * (uint32_t)c + 2u), (float)rrm_s16(ram, a + 8u * (uint32_t)c + 4u) };
+            for (int q = 0; q < 3; q++) { const float w = M[q * 3] * v[0] + M[q * 3 + 1] * v[1] + M[q * 3 + 2] * v[2] + P[q]; if (w < b[q]) b[q] = w; if (w > b[3 + q]) b[3 + q] = w; } }
+    }
+    return 1;
+}
+static int sch_twin(const float *a, const float *b) {              /* one stands where the other does and is about as big: a version of it */
+    int big = 0;
+    for (int q = 0; q < 3; q++) {
+        if (a[q] > b[3 + q] + 10.f || b[q] > a[3 + q] + 10.f) return 0;
+        const float x = a[3 + q] - a[q], y = b[3 + q] - b[q]; big += fminf(x, y) >= 0.5f * fmaxf(x, y);
+    }
+    return big >= 2;
+}
+static uint64_t sch_slots(uint32_t gp) { uint64_t m = 0; for (int k = 0; k < 64; k++) if ((s_ss_gp[k] & 0x1FFFFFu) == gp && gp) m |= 1ull << k; return m; }
+static void sch_apply(const uint8_t *ram) {                        /* the tables of the state are ready: what the running event has yet to show is as before the flag */
+    static SchHold was[32]; const int nw = s_sch_n; memcpy(was, s_sch, sizeof was); s_sch_n = 0;
+    if (!sch_env() || !s_sch0.n || !sch_scene(ram)) return;
+    uint64_t ahead = 0; if (!nw) memset(s_sch_ev, 0, sizeof s_sch_ev); if (s_sch0.nf) sch_find(ram); if (!sch_event(ram, &ahead)) return;
+    int lamp = 0;
+    for (int i = 0; i < s_rsv_n && s_sch_n < 32; i++) {
+        const uint32_t gp = s_rsv_gp[i]; int o = -1, w = -1; if (!s_rsv_vis[i]) continue;
+        for (int j = 0; j < s_sch0.n; j++) if (s_sch0.gp[j] == gp) o = s_sch0.vis[j];
+        if (o) continue;                                           /* it was there, or nothing is known of it */
+        for (int j = 0; j < nw; j++) if (was[j].gp == gp) w = j;
+        SchHold *H = &s_sch[s_sch_n]; float b[6]; H->gp = gp; H->sl = sch_slots(gp); H->own = w >= 0 ? was[w].own : (H->sl & ahead) != 0;
+        if (H->own && !(H->sl & ahead)) continue;                  /* the event has shown it for the last time */
+        if (!sch_box(ram, gp, H->sl, b, &H->glow)) continue;
+        { extern int dc_lamp_glow_of(int room, unsigned gp); const int g = dc_lamp_glow_of(s_bk_st, gp); if (g >= 0) H->glow = g; }      /* a lamp of the room stands at it (the studio's lamps, gpu_vk_lampride.inl); without them - by its polygons */
+        lamp |= H->own && H->glow; s_sch_n++;
+    }
+    int n = 0; for (int i = 0; i < s_sch_n; i++) if (s_sch[i].own || (s_sch[i].glow && lamp)) s_sch[n++] = s_sch[i];
+    s_sch_n = n; char l[300]; int ln = 0; l[0] = 0;
+    for (int i = 0; i < n; i++) {
+        const SchHold *H = &s_sch[i]; for (int j = 0; j < s_rsv_n; j++) if (s_rsv_gp[j] == H->gp) s_rsv_vis[j] = 0;
+        for (int k = 0; k < 64; k++) if ((H->sl >> k) & 1u) s_ss_vis[k] = s_ss_camvis[k] = s_ss_camvis_any[k] = 0;
+        if (ln < 270) ln += snprintf(l + ln, sizeof l - (size_t)ln, " %06X%s", H->gp, H->own ? "" : " (with the last lamp)");
+    }
+    int kept = 0;
+    if (n) for (int j = 0; j < s_rsv_n; j++) {                     /* what one of them takes the place of */
+        int o = 0; if (s_rsv_vis[j]) continue;
+        for (int q = 0; q < s_sch0.n; q++) if (s_sch0.gp[q] == s_rsv_gp[j]) o = s_sch0.vis[q];
+        float a[6], b[6]; if (!o || !sch_box(ram, s_rsv_gp[j], sch_slots(s_rsv_gp[j]), a, NULL)) continue;
+        for (int i = 0; i < n; i++) if (s_sch[i].own && s_sch[i].gp != s_rsv_gp[j] && sch_box(ram, s_sch[i].gp, s_sch[i].sl, b, NULL) && sch_twin(a, b)) {
+            const uint64_t sl = sch_slots(s_rsv_gp[j]); s_rsv_vis[j] = 1; for (int k = 0; k < 64; k++) if ((sl >> k) & 1u) s_ss_vis[k] = 1;
+            if (ln < 270) ln += snprintf(l + ln, sizeof l - (size_t)ln, "%s %06X", kept++ ? "" : "; stays till then:", s_rsv_gp[j]); break;
+        }
+    }
+    static int said = 0; if ((n || nw) && said < 60) { said++; fprintf(stderr, "room state: ST%03X - the running event shows itself, not there yet:%s (DC_SCENE_OWN_SHOW=0 - at once with the flag)%c", (unsigned)s_bk_st, n ? l : " nothing more", 10); }
+}
+/* a shot of the room shows the piece at these flags of the story, or the table of the game does at this moment (a scene shows it: the far half of ST609) */
+int dc_room_piece_now(uint32_t gp) {
+    { const uint32_t by = bl_known(gp); if (by) return rsv_lookup(by) != 1; }      /* 29.12.2026: a piece of the studio's body - while the script shows the other look of its place in no shot (the script alone is asked: a Force of the studio keeps that one always) */
+    if (dc_room_state_shows(gp)) return 1;
+    const uint8_t *ram = memory_get_ram_ptr(), *sp = memory_get_scratchpad_ptr(); const uint32_t S = sp ? rrm_u32(sp, 0) & 0x1FFFFFu : 0u; if (!ram || !S || S + 0x9000u >= 0x200000u) return 0;
+    for (int k = 0; k < 36; k++) { const uint32_t e = S + 0x7CDCu + 136u * (uint32_t)k; if ((rrm_u32(ram, e + 60u) & 0x1FFFFFu) == (gp & 0x1FFFFFu) && (rrm_u32(ram, e + 48u) & 3u) == 3u) return 1; }
+    return 0;
+}
+
 /* Assemble the room the script would have built for the state we are in. */
 void dc_room_script_build(void)
 {
@@ -40462,9 +44944,9 @@ void dc_room_script_build(void)
     if (!ram) return;
     if (rrm_u32(ram, RRM_BASE + 7 * 4) != RRM_VADDR + 0x28) { s_build_n = 0; s_bp_n = 0; s_rsv_ready = 0; return; }
     if (rrm_refresh() <= 0) { s_build_n = 0; s_bp_n = 0; s_rsv_ready = 0; return; }
-    { uint32_t fs = rp_statesig(ram);           /* 17.09 день: флаги + фаза зон (rp_*) */
-      if (!g_dc_room_rebuild_req && s_build_sig == s_rrm_sig && s_build_flagsig == fs && s_build_n > 0 &&
-          s_rsv_hold_key == rsv_hold_key()) { if (s_ss_ready) shot_stamp(); return; }   /* 13.11: и запекание удержаний то же (rsv_hold) */
+    { uint32_t fs = rp_statesig(ram) ^ sch_key(ram);           /* 17.09 день: флаги + фаза зон (rp_*); 26.12.2026: what a scene has yet to show (sch_*) */
+      if (!g_dc_room_rebuild_req && s_build_sig == s_rrm_sig && s_build_flagsig == fs && (s_build_n > 0 || s_build_all) &&
+          s_rsv_hold_key == rsv_hold_key()) { extern int g_savestate_loads; s_sch_ld = g_savestate_loads; if (s_ss_ready) shot_stamp(); return; }   /* 13.11: и запекание удержаний то же (rsv_hold) */
       if (g_rlprof_on) {                         /* 21.09: замер - что сменилось с прошлой сборки */
           char wl[300]; int wn = 0; wl[0] = 0;
           for (int i = 0; i < s_flagq_n && wn < 270; i++) {
@@ -40476,7 +44958,8 @@ void dc_room_script_build(void)
       } }
     g_dc_room_rebuild_req = 0;
     double bp_t[8]; bp_t[0] = g_rlprof_on ? rlp_ms() : 0.0;        /* 21.09: замер этапов пересборки (buildprof:) */
-    s_build_sig = s_rrm_sig; s_build_n = 0; s_build_cams = 0; s_seen_n = 0;
+    sch_before(ram);                               /* 26.12.2026 */
+    s_build_sig = s_rrm_sig; s_build_n = 0; s_build_all = 0; s_build_cams = 0; s_seen_n = 0;
     s_rsv_n = 0; s_rsv_ready = 0; s_ss_ready = 0;  /* 20.09: таблицы состояния строятся заново ниже */
     s_rsv_hold_slots = 0;                          /* 13.11: удержания срезов камеры (rsv_hold) - тоже */
     bp_reset();                                    /* 24.09: поставленные куски ракурсов (bp_*) — тоже */
@@ -40608,6 +45091,7 @@ void dc_room_script_build(void)
           fprintf(stderr, "slot story: room %d - %d slots no shot shows at the current flags (hidden by the story):%s (DC_SLOT_STORY=0 off)%c",
                   dc_room_current(), nh, nh ? sl_l : " none", 10); }
         rsv_hold(ram, cams, scr, ncam);                               /* 13.11: Always студии держит срезанное камерой фазы (ST202) */
+        sch_apply(ram); s_build_flagsig = rp_statesig(ram) ^ sch_key(ram);      /* 26.12.2026: what the running event has yet to show itself */
         bk_force_apply();                                             /* 14.11: Force студии - и спрятанное скриптом (ST204) */
         int hidden = 0, created = s_rsv_n; char hl[320]; int hn = 0; hl[0] = 0;
         for (int i = 0; i < s_rsv_n; i++)
@@ -40630,6 +45114,7 @@ void dc_room_script_build(void)
     va_build(ram, cams, scr, ncam);               /* 16.09 ночь: вид граней на всю комнату */
     bp_t[5] = g_rlprof_on ? rlp_ms() : 0.0;
     vz_build(ram, cams, scr, ncam);               /* 17.09: место — версией ракурса своей зоны */
+    s_build_all = 1;
     if (g_rlprof_on) { bp_t[6] = rlp_ms();
         fprintf(stderr, "buildprof: assemble %.2f | phase log %.2f | forks+episodes %.2f | state %.2f | va %.2f | vz %.2f | total %.2f ms%c",
                 bp_t[1] - bp_t[0], bp_t[2] - bp_t[1], bp_t[3] - bp_t[2], bp_t[4] - bp_t[3], bp_t[5] - bp_t[4], bp_t[6] - bp_t[5],
@@ -41000,3 +45485,4 @@ void dc_room_showall_tick(void) {
                   on, forced, 10); } }
     s_showall_forced = forced;
 }
+#include "pt_rt_room.inl"                          /* 23.12.2026: the room for the rays (gpu_vk_rt.inl) */

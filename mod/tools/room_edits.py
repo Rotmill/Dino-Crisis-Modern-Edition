@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import struct
+import subprocess
 import sys
 
 SECT = 2048
@@ -380,7 +381,28 @@ def disc_files(disc, files_tsv):
     return out
 
 
-def apply_all(edits_path, disc_path, out_dir, files_tsv=None):
+def run_parts(args, n):
+    """28.12.2026: 114 rooms of the mod instead of 28, and most of the time is the packing of a room in Python - n copies of this
+    script take the rooms in turn (--part=i/n); each says what it has done in its last line"""
+    me = [sys.executable] + (['-I'] if sys.flags.isolated else []) + [os.path.abspath(__file__)]
+    kw = {'creationflags': 0x08000000} if os.name == 'nt' else {}             # no windows of their own
+    run = [subprocess.Popen(me + args + ['--part=%d/%d' % (i, n)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, **kw) for i in range(n)]
+    done, left, bad = [], [], []
+    for p in run:
+        out = p.communicate()[0].decode('utf-8', 'replace').strip().splitlines()
+        if p.returncode != 0 or not out:
+            bad.append('\n'.join(out[-8:]) or 'no output, exit code %d' % p.returncode)
+            continue
+        r = json.loads(out[-1])
+        done += [tuple(x) for x in r['done']]
+        left += [tuple(x) for x in r['left']]
+    if bad:
+        raise SystemExit('room_edits: ' + bad[0])
+    return sorted(done), sorted(left)
+
+
+def apply_all(edits_path, disc_path, out_dir, files_tsv=None, part=None, jobs=1):
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, os.path.join(here, 'dc_extract'))
     from iso import Disc
@@ -391,7 +413,13 @@ def apply_all(edits_path, disc_path, out_dir, files_tsv=None):
     files = disc_files(disc, files_tsv)
     done = []
     left = []
-    for st in sorted(edits.get('rooms', {})):
+    rooms = sorted(edits.get('rooms', {}))
+    if jobs > 1 and part is None and len(rooms) > 8:
+        done, left = run_parts(['apply', edits_path, disc_path, out_dir] + (['--files=' + files_tsv] if files_tsv else []), jobs)
+        rooms = []
+    if part is not None:
+        rooms = rooms[part[0]::part[1]]
+    for st in rooms:
         spec = edits['rooms'][st]
         hit = files.get(st + '.DAT')
         if not hit:
@@ -411,6 +439,9 @@ def apply_all(edits_path, disc_path, out_dir, files_tsv=None):
                 f.write('; Dino Crisis ME: the pieces the mod puts into this room (its own lines of the room script)\n')
                 f.write('\n'.join(keep) + '\n')
         done.append((st, how))
+    if part is not None:
+        print(json.dumps({'done': done, 'left': left}))
+        return done, left
     # the polygons whose black is a colour: their corners from the player's disc, checked by the hash of the package
     lines = []
     marks_left = 0
@@ -469,7 +500,9 @@ def main(argv):
         return 0
     if len(argv) >= 5 and argv[1] == 'apply':
         files = next((a.split('=', 1)[1] for a in argv[5:] if a.startswith('--files=')), None)
-        apply_all(argv[2], argv[3], argv[4], files)
+        part = next((a.split('=', 1)[1] for a in argv[5:] if a.startswith('--part=')), None)
+        apply_all(argv[2], argv[3], argv[4], files, tuple(int(x) for x in part.split('/')) if part else None,
+                  max(1, min(8, os.cpu_count() or 1)))
         return 0
     sys.stderr.write(__doc__)
     return 2

@@ -1,0 +1,139 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    95,
+    105,
+    111
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    98,
+    112,
+    112
+   ],
+   "length": 430,
+   "on": true,
+   "pos": [
+    -5868,
+    -2063,
+    0
+   ],
+   "radius": 5600,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    98,
+    112,
+    112
+   ],
+   "length": 430,
+   "on": true,
+   "pos": [
+    -1132,
+    -2063,
+    2000
+   ],
+   "radius": 5600,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    76.0,
+    73.0
+   ],
+   "area": [
+    5400,
+    1300
+   ],
+   "beam": "rect",
+   "color": [
+    55,
+    59,
+    60
+   ],
+   "on": true,
+   "pos": [
+    2650,
+    -3088,
+    0
+   ],
+   "radius": 20000,
+   "rot": [
+    90.0,
+    90.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 2048,
+   "turn": [
+    0.0,
+    -90.0,
+    90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    64.0,
+    27.0
+   ],
+   "area": [
+    428,
+    3000
+   ],
+   "beam": "rect",
+   "color": [
+    84,
+    112,
+    114
+   ],
+   "on": true,
+   "pos": [
+    -332,
+    -983,
+    -1000
+   ],
+   "radius": 6510,
+   "rot": [
+    -90.0,
+    0.0,
+    35.70000076293945
+   ],
+   "soft": 7.0,
+   "strength": 785,
+   "turn": [
+    -90.0,
+    54.29999923706055,
+    -90.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "room": "ST703"
+}

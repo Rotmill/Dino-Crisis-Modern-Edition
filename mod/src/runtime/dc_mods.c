@@ -41,6 +41,8 @@
  * The game reads a room, a door scene or a sound bank when it gets there, so a change shows at the next entry.
  * DC_MODS_LIVE=0 - off (the mods are read once, at the start). */
 #include "dc_mods.h"
+#include "dc_modes.h"
+#include "dc_store.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -59,6 +61,14 @@
 #  include <fcntl.h>
 #  include <io.h>
 #endif
+/* 17.11.2026: Linux - the same Win32 calls over POSIX ('\' is a separator, names are found case-insensitively); dc_fopen
+ * is fopen with those path rules (plain fopen on Windows) */
+#include "dc_platform.h"
+#ifndef _WIN32
+#  include <dirent.h>
+#  include <pthread.h>
+#  include <sys/stat.h>
+#endif
 
 #ifndef MAX_PATH
 #  define MAX_PATH 260
@@ -66,11 +76,13 @@
 
 extern int iso_read_sector(void *handle, uint32_t lba, uint8_t *buffer, int size);
 extern uint8_t *memory_get_ram_ptr(void);
+extern uint8_t *memory_get_scratchpad_ptr(void);   /* 14.12.2026: dc_light_table_tick (ctx+348) */
 
 enum { M_NONE = 0, M_DATA = 1, M_RAW2352 = 2, M_RAW2336 = 3 };
 
 typedef struct {
     char        name[32];          /* имя на диске без ";1" */
+    char        dir[24];           /* 16.12.2026: its folder on the disc ("/PSX/DATA/") - the game's list for the texture packs */
     const char *cat;               /* подпапка mods / data */
     const char *old_cat;           /* подпапка V3 (запасная), NULL — та же */
     uint32_t    lba, nsec, size;
@@ -117,46 +129,37 @@ static FILE *open_shared(const char *p)
     if (!fp) _close(fd);
     return fp;
 #else
-    return fopen(p, "rb");
+    return dc_fopen(p, "rb");   /* POSIX: an open file never blocks writers or a rename over it */
 #endif
 }
 
 /* 06.10.2026: size and time of a file as its folder lists it (0 - no such file): what "changed" means on the fly */
-#ifdef _WIN32
 static uint64_t fd_stamp(const WIN32_FIND_DATAA *fd)
 {
     const uint64_t t = (uint64_t)fd->ftLastWriteTime.dwHighDateTime << 32 | fd->ftLastWriteTime.dwLowDateTime;
     const uint64_t s = (uint64_t)fd->nFileSizeHigh << 32 | fd->nFileSizeLow;
     return (t ^ (s * 0x9E3779B97F4A7C15ull)) | 1u;
 }
-#endif
 static uint64_t file_stamp(const char *p)
 {
-#ifdef _WIN32
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(p, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
     FindClose(h);
     return (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 0 : fd_stamp(&fd);
-#else
-    FILE *f = fopen(p, "rb");
-    if (!f) return 0;
-    fclose(f);
-    return 1;
-#endif
 }
 
 static void root_dir(void)
 {
     if (s_root[0]) return;
-#ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, s_root, (DWORD)sizeof s_root);
     if (n == 0 || n >= sizeof s_root) { strcpy(s_root, ".\\"); return; }
+#ifdef _WIN32
     char *sl = strrchr(s_root, '\\');
-    if (sl) sl[1] = 0; else strcpy(s_root, ".\\");
 #else
-    strcpy(s_root, "./");
+    char *sl = dc_last_sep(s_root);   /* "/home/.../DinoCrisisME" - the rest of the code appends "mods\\..." */
 #endif
+    if (sl) sl[1] = 0; else strcpy(s_root, ".\\");
 }
 
 /* 05.10.2026 (игрок: «посмотри для примера на структуру папок в PC-версии… может поменяешь где-то нейминг, иерархию»,
@@ -209,6 +212,7 @@ static void add_file(const char *dir, const char *name, uint32_t lba, uint32_t s
     DiscFile *f = &s_f[s_n++];
     memset(f, 0, sizeof *f);
     snprintf(f->name, sizeof f->name, "%s", name);
+    snprintf(f->dir, sizeof f->dir, "%s", dir);
     f->cat = cat; f->cat0 = cat; f->lba = lba; f->size = size; f->nsec = (size + 2047u) / 2048u; f->stream = stream;
     f->old_cat = old_cat_of(dir, name);
 }
@@ -266,24 +270,48 @@ static void mods_src(char *out, size_t cap)
  * имя папки пакета, «-» в начале - выключен; пакеты, которых в списке нет, включены и идут после перечисленных, по алфавиту.
  * Слои: свои файлы mods (вне пакетов) - первый, дальше включённые пакеты по порядку; файл с тем же путём берётся из последнего
  * слоя. Списки сливаются по строкам: textures\index.txt (ключ - 8 полей до пути), screens\index.txt (3), names.txt (3),
- * прочие index.txt моделей (2); строка с тем же ключом - из последнего слоя. other\SLUS_009.22 - байты, которыми каждый слой
+ * прочие index.txt моделей (2), "face <id> <costume>" of textures\index.txt (3, 25.12.2026); строка с тем же ключом - из последнего слоя. other\SLUS_009.22 - байты, которыми каждый слой
  * отличается от программы игры, по порядку (slus_apply). Игра читает собранный вид <папка игры>\data\mods_view\ (жёсткие
  * ссылки на файлы, копия - если ссылка не вышла): загрузчики (комнаты, звуки, ролики, текстуры, модели) читают его как mods и о
  * пакетах не знают. Вид пересобирается при старте и на ходу (сторож mods), если что-то поменялось (отпечаток .stamp). Нет ни
  * одного включённого пакета - вида нет, всё как было. Отчёт - data\mods_view\view.txt (слои, чей файл взят). DC_MODS_PACKS=0 -
  * пакеты не читаются.
  * ====================================================================================================================== */
-#ifdef _WIN32
 #define VP 1024                                   /* WCHAR в пути вида и пакетов */
 typedef struct { WCHAR *rel, *abs; int layer, kind; uint64_t size, mt; } VFile;
 enum { VK_PLAIN = 0, VK_LIST = 1, VK_EXE = 2 };
 static VFile  *s_vf;
 static int     s_nvf, s_cvf;
-static WCHAR   s_vlay[65][96];                    /* имена слоёв: [0] - «mods», дальше папки пакетов (до 64) */
-static int     s_nvlay;
-static WCHAR   s_vexe[65][VP];                    /* other\SLUS_009.22 каждого слоя, по порядку (slus_apply) */
-static int     s_nvexe;
+/* ⭐ 22.12.2026: no limit on the number of packages. The player (through the studio): «есть папка mods в установленной игре, и в
+ * нее человек будет кидать всякие моды. Может кидать их сколько угодно, и, соответственно, игра будет решать, сортировать это все,
+ * решать, что куда дается, да, по приоритету какому-то». Before, the 65th package folder and the next ones were left out without a
+ * word (which ones - by the order of FindFirstFile, not by load_order.txt); now every array of names and layers grows with the
+ * folder (VPacks, VLayers, s_vlay, s_vexe). The order stays: load_order.txt, then the rest alphabetically, a later one wins. */
+typedef WCHAR VName[96];                          /* a package folder's name (up to 94 characters) */
+static VName  *s_vlay;                            /* имена слоёв: [0] - «mods», дальше папки пакетов и слой режима */
+static int     s_nvlay, s_cvlay;
+static WCHAR (*s_vexe)[VP];                       /* other\SLUS_009.22 каждого слоя, по порядку (slus_apply) */
+static int     s_nvexe, s_cvexe;
 static int     s_npack_off;                       /* выключенных пакетов */
+static int     s_vpack_long;                      /* 22.12.2026: package folders not taken for a name of 95+ characters */
+
+/* 22.12.2026: room for n names of layers / n programs of layers (they grow, never shrink) */
+static int vlay_reserve(int n)
+{
+    if (n <= s_cvlay) return 1;
+    VName *nv = (VName *)realloc(s_vlay, (size_t)n * sizeof *nv);
+    if (!nv) return 0;
+    s_vlay = nv; s_cvlay = n;
+    return 1;
+}
+static int vexe_reserve(int n)
+{
+    if (n <= s_cvexe) return 1;
+    WCHAR (*nv)[VP] = (WCHAR (*)[VP])realloc(s_vexe, (size_t)n * sizeof *nv);
+    if (!nv) return 0;
+    s_vexe = nv; s_cvexe = n;
+    return 1;
+}
 
 static int vlist_fields(const WCHAR *rel)         /* сколько полей - ключ строки списка (0 - не список) */
 {
@@ -317,17 +345,238 @@ static void vf_free(void)
     s_nvf = 0;
 }
 
+/* 25.12.2026: a mod's folder made by hand has no mod.json (the studio writes it) and was passed over without a word. The player: "if he simply puts his texture into mods ... into his own mod of some
+ * kind ... the game picks it up". A folder of mods that is none of the game's own and has one of them inside (characters, rooms, textures ...) is a package as well: on, after the ones load_order.txt
+ * lists, by the alphabet; "-Name" there switches it off, and so does a name of the folder that begins with "-", "_" or ".". DC_MODS_PLAIN_FOLDER=0 - only with mod.json, as before */
+static int vcat_dir(const WCHAR *nm)
+{
+    static const WCHAR *const c[] = { L"rooms", L"doors", L"characters", L"items", L"weapons", L"screens", L"textures", L"other", L"movie", L"videos", L"sound", L"sounds", L"collision" };
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) if (!_wcsicmp(nm, c[i])) return 1;
+    return 0;
+}
+/* 28.12.2026: WHATEVER A PLAYER PUTS INTO MODS. A player on itch.io: "I hope you can make the classic rebirth HD movies pack work ... I tried installing it into your mod many times but I can't get them to work" - a handful of MP4 with the names
+ * of the PC version (E_OP, E_Maku, E_ED1 ...), and the game took a movie only as movie\OPENING\OPENING.mp4. His words on it: can what people put into the third-party folder or into mods be made universal, "these movies not by the names, say,
+ * not only by the name told and recognised ... the same with the textures, the hierarchy and so on". So the folder is looked through once (at the start and when it changes) and each thing goes where it belongs by what it is:
+ *  - a movie - by its picture (dc_movie.cpp dc_movie_tell), by its name when the picture is none of the game's (a film of the mod's own); any name, any folder, .packs of the texture packs too;
+ *  - a mod - at any depth: "Mod v1.2\Mod\rooms\..." - its root is the folder with mod.json, or the one that has the game's folders in it;
+ *  - a model under its name of names.txt - in any folder (regina.glb, or a folder regina with a model in it);
+ *  - a folder of pictures that is no mod - to the import of texture packs, which tells them by the picture (texpacks_run); from mods itself too, and pictures with no folder.
+ * A folder with mod.json at its top and what lies in the game's own folders - as before. DC_MODS_ANY=0 - all of it as before */
+static int any_on(void) { static int v = -1; if (v < 0) v = env_on("DC_MODS_ANY", 1); return v; }
+static int vext_in(const WCHAR *nm, const WCHAR *const *x)
+{
+    const WCHAR *d = wcsrchr(nm, L'.');
+    if (d) for (; *x; x++) if (!_wcsicmp(d + 1, *x)) return 1;
+    return 0;
+}
+static const WCHAR *const k_vx_movie[] = { L"mp4", L"m4v", L"mov", L"mkv", L"avi", L"wmv", L"webm", L"mpg", L"mpeg", NULL };
+static const WCHAR *const k_vx_pic[] = { L"png", L"jpg", L"jpeg", L"bmp", L"tga", L"webp", L"dds", L"jxl", L"tif", L"tiff", NULL };
+static const WCHAR *const k_vx_model[] = { L"glb", L"gltf", L"fbx", L"obj", NULL };
+static const WCHAR *const k_vx_data[] = { L"json", L"wav", L"dat", L"dcroom", L"dclm", L"dcao", L"bin", L"mtl", L"xas", L"str", L"cfg", NULL };      /* in one of the game's folders: made for this game */
+static int movies_on(void) { return any_on() && env_on("DC_MODS_MOVIE", 1); }
+/* the names of the disc's movies, and those the PC version gives them */
+static const struct { const WCHAR *stem, *as; } k_mov_name[] = {
+    { L"OPENING", L"OPENING" }, { L"DEMO", L"DEMO" }, { L"MAKU", L"MAKU" }, { L"END1", L"END1" }, { L"END2", L"END2" }, { L"END3", L"END3" }, { L"STUFF", L"STUFF" }, { L"VIRGIN", L"VIRGIN" },
+    { L"OPENING", L"E_OP" }, { L"MAKU", L"E_MAKU" }, { L"END1", L"E_ED1" }, { L"END2", L"E_ED2" }, { L"END3", L"E_ED3" }, { L"STUFF", L"STAFF" } };
+static const WCHAR *mov_name(const WCHAR *nm)                      /* a file's name -> the movie of the disc it is called by, NULL - none */
+{
+    const WCHAR *d = wcsrchr(nm, L'.');
+    const size_t n = d ? (size_t)(d - nm) : wcslen(nm);
+    for (size_t i = 0; i < sizeof k_mov_name / sizeof k_mov_name[0]; i++) if (wcslen(k_mov_name[i].as) == n && !_wcsnicmp(k_mov_name[i].as, nm, n)) return k_mov_name[i].stem;
+    return NULL;
+}
+/* names.txt: the models of the game by name - "regina" -> characters\regina */
+typedef struct { WCHAR name[48], dir[96]; } VModelName;
+static VModelName *s_vmn;
+static int s_nvmn = -1;
+static void mods_src(char *out, size_t cap);
+static char *vread_all(const WCHAR *p, size_t *n);
+static const WCHAR *vmodel_dir(const WCHAR *nm, size_t n)
+{
+    if (s_nvmn < 0) {
+        s_nvmn = 0;
+        char *t = vread_all(L"names.txt", NULL);
+        if (!t) {
+            char a[MAX_PATH]; WCHAR w[VP], p[VP];
+            mods_src(a, sizeof a);
+            if (MultiByteToWideChar(CP_ACP, 0, a, -1, w, VP)) { _snwprintf(p, VP, L"%lsnames.txt", w); p[VP - 1] = 0; t = vread_all(p, NULL); }
+        }
+        int cap = 0;
+        for (char *s = t; s && *s; ) {
+            char *e = s;
+            while (*e && *e != '\n') e++;
+            char *next = *e ? e + 1 : e, path[160] = "";
+            *e = 0;
+            if (*s != '#' && sscanf(s, "%*s %*s %*s %159[^\t\r]", path) == 1) {
+                char *a = strrchr(path, '/');
+                if (a) { *a = 0; char *b = strrchr(path, '/');
+                    if (b && b[1] && strlen(b + 1) < 48 && strlen(path) < 96) {
+                        VModelName m; memset(&m, 0, sizeof m);
+                        for (int i = 0; b[1 + i]; i++) m.name[i] = (WCHAR)(unsigned char)b[1 + i];
+                        for (int i = 0; path[i]; i++) m.dir[i] = path[i] == '/' ? L'\\' : (WCHAR)(unsigned char)path[i];
+                        int have = 0;
+                        for (int i = s_nvmn - 1; i >= 0 && !have; i--) have = !_wcsicmp(s_vmn[i].name, m.name);
+                        if (!have) {
+                            if (s_nvmn == cap) { const int nc = cap ? cap * 2 : 256; VModelName *q = (VModelName *)realloc(s_vmn, (size_t)nc * sizeof *q); if (!q) break; s_vmn = q; cap = nc; }
+                            s_vmn[s_nvmn++] = m;
+                        }
+                    } }
+            }
+            s = next;
+        }
+        free(t);
+    }
+    for (int i = 0; i < s_nvmn; i++) if (wcslen(s_vmn[i].name) == n && !_wcsnicmp(s_vmn[i].name, nm, n)) return s_vmn[i].dir;
+    return NULL;
+}
+static const WCHAR *vmodel_file(const WCHAR *nm) { const WCHAR *d = wcsrchr(nm, L'.'); return d && vext_in(nm, k_vx_model) ? vmodel_dir(nm, (size_t)(d - nm)) : NULL; }
+static int vskip_name(const WCHAR *nm) { return nm[0] == L'.' || nm[0] == L'-' || nm[0] == L'_' || !_wcsicmp(nm, L"source"); }
+
+/* what is in a folder, at any depth */
+typedef struct { int roots, data, named, pics, movies, models, known; } VLook;      /* roots - mod.json and the game's folders; data - files made for this game in them; named - pictures under the game's own names; known - models that are in names.txt */
+static void vlook_walk(const WCHAR *dir, int depth, const WCHAR *cat, VLook *k)
+{
+    WCHAR p[VP];
+    WIN32_FIND_DATAW fd;
+    _snwprintf(p, VP, L"%ls\\*", dir); p[VP - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    const WCHAR *own = wcsrchr(dir, L'\\');
+    own = own ? own + 1 : dir;
+    do {
+        const WCHAR *nm = fd.cFileName;
+        if (nm[0] == L'.') continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || depth >= 8 || (!cat && vskip_name(nm))) continue;
+            const int c = !cat && vcat_dir(nm);
+            if (c) k->roots++;
+            _snwprintf(p, VP, L"%ls\\%ls", dir, nm); p[VP - 1] = 0;
+            vlook_walk(p, depth + 1, c ? nm : cat, k);
+        } else if (vext_in(nm, k_vx_movie)) k->movies++;
+        else if (vext_in(nm, k_vx_pic)) {
+            k->pics++;
+            if (cat && ((nm[0] == L't' && nm[1] == L'p' && wcslen(nm) > 12 && !_wcsnicmp(nm + 6, L"_cx", 3)) || (!_wcsicmp(cat, L"screens") && !_wcsnicmp(nm, L"image", 5)))) k->named++;
+        } else if (vext_in(nm, k_vx_model)) { k->models++; if (cat) k->data++; else if (vmodel_file(nm) || vmodel_dir(own, wcslen(own))) k->known++; }
+        else if (!_wcsicmp(nm, L"mod.json")) { k->roots++; k->data++; }
+        else if (cat && (vext_in(nm, k_vx_data) || !_wcsicmp(nm, L"index.txt") || !_wcsicmp(nm, L"colors.txt") || !_wcsicmp(nm, L"script.txt") || !_wcsicmp(nm, L"manifest.txt"))) k->data++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static VLook vlook(const WCHAR *dir)
+{
+    VLook k;
+    memset(&k, 0, sizeof k);
+    vlook_walk(dir, 0, NULL, &k);
+    return k;
+}
+/* a mod of this game somewhere in it. packs - a folder of Third-Party Texture Packs: pictures alone are the import's there, under the game's own names too (as before) */
+static int vlook_mod(const VLook *k, int packs) { return k->roots && (k->data || (!packs && (k->named || (!k->pics && !k->movies)))); }
+static int vlook_pics(const VLook *k, int packs) { return k->pics && !k->models && !vlook_mod(k, packs); }      /* a pack of pictures */
+static int vroot_here(const WCHAR *dir)            /* 2 - mod.json right in it, 1 - one of the game's folders, 0 - neither */
+{
+    WCHAR p[VP];
+    _snwprintf(p, VP, L"%ls\\mod.json", dir); p[VP - 1] = 0;
+    const DWORD a = GetFileAttributesW(p);
+    if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return 2;
+    _snwprintf(p, VP, L"%ls\\*", dir); p[VP - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int is = 0;
+    do { if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && vcat_dir(fd.cFileName)) is = 1; } while (!is && FindNextFileW(h, &fd));
+    FindClose(h);
+    return is;
+}
+
 static int is_pack_dir(const WCHAR *dir)
 {
     WCHAR p[VP];
     _snwprintf(p, VP, L"%ls\\mod.json", dir); p[VP - 1] = 0;
     const DWORD a = GetFileAttributesW(p);
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+    if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return 1;
+    const WCHAR *nm = wcsrchr(dir, L'\\');
+    nm = nm ? nm + 1 : dir;
+    if (nm[0] == L'.' || nm[0] == L'-' || nm[0] == L'_' || vcat_dir(nm) || !_wcsicmp(nm, L"source") || !_wcsicmp(nm, L"modes") || !_wcsicmp(nm, L"Third-Party Texture Packs") || !_wcsicmp(nm, L"Texture Packs") || !env_on("DC_MODS_PLAIN_FOLDER", 1)) return 0;
+    if (any_on()) { const VLook k = vlook(dir); return vlook_mod(&k, 0) || k.known || (k.movies && movies_on()); }      /* 28.12.2026: at any depth */
+    _snwprintf(p, VP, L"%ls\\*", dir); p[VP - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int is = 0;
+    do { if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && vcat_dir(fd.cFileName)) is = 1; } while (!is && FindNextFileW(h, &fd));
+    FindClose(h);
+    return is;
 }
+
+/* 13.12.2026 (modes): the layer of the active mode - its settings and start (mode.cfg, start.json or the names of its block)
+ * are not game files */
+static int   s_vmode_layer = -1;
+static WCHAR s_vmode_skip[4][64];
+static int vmode_skip(const WCHAR *nm)
+{
+    for (int i = 0; i < 4; i++) if (s_vmode_skip[i][0] && !_wcsicmp(nm, s_vmode_skip[i])) return 1;
+    return 0;
+}
+
+/* 28.12.2026: the movies of the layers, wherever they lie; vmovies_put gives each its place in the view */
+typedef struct { WCHAR *abs; int layer, own; WIN32_FIND_DATAW fd; } VMovie;      /* own: 2 - movie\OPENING\OPENING.mp4, the game's own place, 1 - movie\OPENING.mp4, 0 - anywhere else */
+static VMovie *s_vmo;
+static int s_nvmo, s_cvmo, s_vmo_moved;            /* moved - movies the loaders would not find without the view */
+static void vmovie_add(const WCHAR *abs, const WCHAR *rel, int layer, const WIN32_FIND_DATAW *fd)
+{
+    for (int i = 0; i < s_nvmo; i++) if (!_wcsicmp(s_vmo[i].abs, abs)) return;
+    if (s_nvmo == s_cvmo) {
+        const int nc = s_cvmo ? s_cvmo * 2 : 16;
+        VMovie *q = (VMovie *)realloc(s_vmo, (size_t)nc * sizeof *q);
+        if (!q) return;
+        s_vmo = q; s_cvmo = nc;
+    }
+    VMovie *m = &s_vmo[s_nvmo++];
+    m->abs = _wcsdup(abs); m->layer = layer; m->fd = *fd; m->own = 0;
+    const WCHAR *st = mov_name(fd->cFileName);
+    if (st && !_wcsnicmp(rel, L"movie\\", 6)) {
+        WCHAR a[96];
+        const WCHAR *d = wcsrchr(fd->cFileName, L'.');
+        _snwprintf(a, 96, L"%ls\\%ls%ls", st, st, d ? d : L""); a[95] = 0;
+        if (!_wcsicmp(rel + 6, a)) m->own = 2;
+        else { _snwprintf(a, 96, L"%ls%ls", st, d ? d : L""); a[95] = 0; if (!_wcsicmp(rel + 6, a)) m->own = 1; }
+    }
+}
+static void vwalk(const WCHAR *dir, const WCHAR *rel, int layer, int top);
+/* what lies outside the mods of a folder: movies, and models under their names. cat - inside one of the game's folders: movies alone */
+static void vloose(const WCHAR *dir, int layer, int depth, int cat)
+{
+    WCHAR p[VP];
+    WIN32_FIND_DATAW fd;
+    _snwprintf(p, VP, L"%ls\\*", dir); p[VP - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const WCHAR *nm = fd.cFileName;
+        if (nm[0] == L'.') continue;
+        _snwprintf(p, VP, L"%ls\\%ls", dir, nm); p[VP - 1] = 0;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || depth >= 8 || (!cat && vskip_name(nm))) continue;
+            const WCHAR *md = cat || vcat_dir(nm) ? NULL : vmodel_dir(nm, wcslen(nm));
+            if (md) { const VLook k = vlook(p); if (k.models) { vwalk(p, md, layer, 0); continue; } }
+            vloose(p, layer, depth + 1, cat || vcat_dir(nm));
+        } else if (vext_in(nm, k_vx_movie)) vmovie_add(p, L"", layer, &fd);
+        else if (!cat) {
+            const WCHAR *md = vmodel_file(nm);
+            if (!md) continue;
+            if (!_wcsicmp(nm + wcslen(nm) - 4, L".glb")) { WCHAR r[VP]; _snwprintf(r, VP, L"%ls\\%ls", md, nm); r[VP - 1] = 0; vf_add(r, p, layer, &fd); }
+            else vwalk(dir, md, layer, 0);         /* its .bin and pictures lie beside it */
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static int vtp_dir(const WCHAR *nm) { return !_wcsicmp(nm, L"Third-Party Texture Packs") || !_wcsicmp(nm, L"Texture Packs"); }
 
 /* файлы слоя: top - сама папка слоя (там пропускаются пакеты у mods и служебные файлы) */
 static void vwalk(const WCHAR *dir, const WCHAR *rel, int layer, int top)
 {
+    const WCHAR *own = wcsrchr(dir, L'\\');
+    const int packs = any_on() && vtp_dir(own ? own + 1 : dir);      /* 28.12.2026: the folder of the texture packs: the game's folders in it are the import's work, the rest - packs, taken or not: their movies */
     WCHAR pat[VP];
     _snwprintf(pat, VP, L"%ls\\*", dir); pat[VP - 1] = 0;
     WIN32_FIND_DATAW fd;
@@ -335,13 +584,15 @@ static void vwalk(const WCHAR *dir, const WCHAR *rel, int layer, int top)
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         const WCHAR *nm = fd.cFileName;
-        if (nm[0] == L'.') continue;              /* «.», «..» и скрытое своё (.stamp) */
         WCHAR sub[VP], srel[VP];
         _snwprintf(sub, VP, L"%ls\\%ls", dir, nm); sub[VP - 1] = 0;
+        if (packs && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && (!_wcsicmp(nm, L".packs") || (nm[0] != L'.' && !vcat_dir(nm)))) { vloose(sub, layer, 0, 1); continue; }
+        if (nm[0] == L'.') continue;              /* «.», «..» и скрытое своё (.stamp) */
         if (rel[0]) { _snwprintf(srel, VP, L"%ls\\%ls", rel, nm); srel[VP - 1] = 0; }
         else { wcsncpy(srel, nm, VP - 1); srel[VP - 1] = 0; }
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (top && layer == 0 && is_pack_dir(sub)) continue;   /* пакеты - свои слои */
+            if (top && layer == 0 && any_on() && !vcat_dir(nm) && !vtp_dir(nm)) { const VLook k = vlook(sub); if (vlook_pics(&k, 0)) continue; }      /* 28.12.2026: a pack of pictures - the import's */
             vwalk(sub, srel, layer, 0);
         } else {
             if (top && !_wcsicmp(nm, L"load_order.txt")) continue;
@@ -349,10 +600,64 @@ static void vwalk(const WCHAR *dir, const WCHAR *rel, int layer, int top)
             if (top && layer > 0 && (!_wcsicmp(nm, L"mod.json") || !_wcsicmp(nm, L"preview.png") ||
                                      !_wcsicmp(nm, L"readme.txt") || !_wcsicmp(nm, L"flags.json") ||
                                      !_wcsicmp(nm, L"flags.json.tmp"))) continue;
+            if (top && layer == s_vmode_layer && vmode_skip(nm)) continue;
+            if (vext_in(nm, k_vx_movie) && movies_on()) { vmovie_add(sub, srel, layer, &fd); continue; }      /* 28.12.2026: told by its picture (vmovies_put) */
             vf_add(srel, sub, layer, &fd);
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+}
+
+/* 28.12.2026: which movie of the game each of them is - by the picture; one of the mod's own (none of the game's pictures) - by its name. A file in the game's own place is what its name says, whatever is in it. Of several for one
+ * movie - the later layer's, and in one layer the one in the game's own place */
+extern void dc_movie_tell(const wchar_t *cache, const wchar_t *const *path, int n, int *movie, double *off, float *diff);
+static const wchar_t *vmovies_kept(void) { static wchar_t w[MAX_PATH]; if (!w[0]) { char a[MAX_PATH]; root_dir(); snprintf(a, sizeof a, "%sdata\\movies.txt", s_root); MultiByteToWideChar(CP_ACP, 0, a, -1, w, MAX_PATH); } return w; }
+extern const char *dc_movie_stem(int movie);
+static void vmovies_put(void)
+{
+    static uint64_t said;
+    s_vmo_moved = 0;
+    if (!s_nvmo) return;
+    const int n = s_nvmo;
+    const wchar_t **pa = (const wchar_t **)calloc((size_t)n, sizeof *pa);
+    int *mv = (int *)calloc((size_t)n, sizeof *mv);
+    double *off = (double *)calloc((size_t)n, sizeof *off);
+    float *df = (float *)calloc((size_t)n, sizeof *df);
+    WCHAR (*stem)[16] = (WCHAR (*)[16])calloc((size_t)n, sizeof *stem);
+    if (pa && mv && off && df && stem) {
+        uint64_t sg = 0xCBF29CE484222325ull;
+        for (int i = 0; i < n; i++) { pa[i] = s_vmo[i].abs; sg = (sg ^ s_vmo[i].fd.ftLastWriteTime.dwLowDateTime ^ (uint64_t)s_vmo[i].fd.nFileSizeLow * 31u) * 0x100000001B3ull; }
+        dc_movie_tell(vmovies_kept(), pa, n, mv, off, df);
+        for (int i = 0; i < n; i++) {
+            const WCHAR *nm = mov_name(s_vmo[i].fd.cFileName);
+            const char *pic = mv[i] >= 0 ? dc_movie_stem(mv[i]) : NULL;
+            if (nm && (s_vmo[i].own || !pic)) wcscpy(stem[i], nm);
+            else if (pic) for (int k = 0; pic[k] && k < 15; k++) stem[i][k] = (WCHAR)(unsigned char)pic[k];
+            if (sg == said) continue;
+            char u[300] = "?", l[300] = "mods", st[16] = "";
+            WideCharToMultiByte(CP_UTF8, 0, s_vmo[i].fd.cFileName, -1, u, sizeof u, NULL, NULL);
+            if (s_vmo[i].layer > 0 && s_vmo[i].layer < s_nvlay) WideCharToMultiByte(CP_UTF8, 0, s_vlay[s_vmo[i].layer], -1, l, sizeof l, NULL, NULL);
+            for (int k = 0; stem[i][k]; k++) st[k] = (char)stem[i][k];
+            if (!st[0]) fprintf(stderr, "mods: the movie %s (%s) - not taken: its picture is none of the game's movies and its name is not one of theirs (OPENING, MAKU, END1, END2, END3, STUFF, DEMO)\n", u, l);
+            else if (pic) fprintf(stderr, "mods: the movie %s (%s) - the game's %s by its picture (%.0f of 128 off), it starts %.2f s in%s\n", u, l, pic, (double)df[i], off[i], strcmp(pic, st) ? "; taken for the one its name says" : "");
+            else fprintf(stderr, "mods: the movie %s (%s) - the game's %s by its name\n", u, l, st);
+        }
+        said = sg;
+        for (int i = 0; i < n; i++) {
+            if (!stem[i][0]) continue;
+            int win = 1;
+            for (int j = 0; j < n && win; j++)
+                if (j != i && !_wcsicmp(stem[j], stem[i]))
+                    win = s_vmo[j].layer != s_vmo[i].layer ? s_vmo[j].layer < s_vmo[i].layer : s_vmo[j].own != s_vmo[i].own ? s_vmo[j].own < s_vmo[i].own : j < i;
+            if (!win) continue;
+            WCHAR r[VP];
+            const WCHAR *d = wcsrchr(s_vmo[i].fd.cFileName, L'.');
+            _snwprintf(r, VP, L"movie\\%ls\\%ls%ls", stem[i], stem[i], d ? d : L".mp4"); r[VP - 1] = 0;
+            vf_add(r, s_vmo[i].abs, s_vmo[i].layer, &s_vmo[i].fd);
+            if (s_vmo[i].own != 2) s_vmo_moved++;
+        }
+    }
+    free((void *)pa); free(mv); free(off); free(df); free(stem);
 }
 
 static int vf_cmp(const void *a, const void *b)
@@ -432,21 +737,154 @@ static size_t vline_key(const char *s, int nf)
     return i;
 }
 
-/* список из всех слоёв: строки в порядке первого появления, строка с тем же ключом - из последнего слоя */
-static int vlist_write(const VFile *g, int ng, const WCHAR *dst, int nf)
+/* ⭐ 25.12.2026: A PICTURE PUT INTO A MOD BY HAND. The player, of the pictures for the faces and all the rest: "if he simply puts his texture into mods, into the folder, into his own mod of some kind ... the
+ * game picks it up, sees it and works it out by default, with the default mask". A picture is told from the others by its line of textures\\index.txt, and the studio writes that; one put there by hand was
+ * in no list and was never drawn. The game knows the names of all of them (dc_texnames.inc: characters\\gail\\tp008a_cx768_cy510_u0-127_v0-247.png - the name the studio gives it when it takes the pictures out
+ * of the game) and makes the lines itself, before the lists of the packages are merged: a later package wins as ever. A picture its own list names - as it says there; one the table does not know (a model's
+ * own) - left alone. With no package on, the pictures of the mods folder itself - the same, by a view of that one folder. DC_MODS_PNG_BY_NAME=0 - as before */
+#include "dc_texnames.inc"
+static char **s_vauto;                            /* by the layer: the lines made for it, NULL - none */
+static int    s_cvauto, s_vput, s_vputl;          /* the pictures and the lines of the last count */
+static int tn_find(const char *name)              /* the name with '/', from the folder of the layer -> its number in k_texname, -1 */
+{
+    int a = 0, b = K_TEXNAMES - 1;
+    while (a <= b) {
+        const int m = (a + b) / 2, c = _stricmp(name, k_texname[m].name);
+        if (!c) return m;
+        if (c < 0) b = m - 1; else a = m + 1;
+    }
+    return -1;
+}
+static int vtex_index(const WCHAR *rel) { return !_wcsicmp(rel, L"textures\\index.txt"); }
+static int tn_ptr_cmp(const void *a, const void *b) { return _stricmp(*(const char *const *)a, *(const char *const *)b); }
+static void vauto_free(void)
+{
+    for (int i = 0; i < s_cvauto; i++) { free(s_vauto[i]); s_vauto[i] = NULL; }
+    s_vput = s_vputl = 0;
+}
+static void vauto_build(void)                     /* after the files of the layers are listed (s_vf) */
+{
+    vauto_free();
+    if (!env_on("DC_MODS_PNG_BY_NAME", 1)) return;
+    if (s_nvlay > s_cvauto) {
+        char **n = (char **)realloc(s_vauto, (size_t)s_nvlay * sizeof *n);
+        if (!n) return;
+        for (int i = s_cvauto; i < s_nvlay; i++) n[i] = NULL;
+        s_vauto = n; s_cvauto = s_nvlay;
+    }
+    typedef struct { int f, k; } Cand;            /* a picture of the files, its number in the table */
+    Cand *c = NULL;
+    int nc = 0, cc = 0;
+    for (int i = 0; i < s_nvf; i++) {
+        const WCHAR *r = s_vf[i].rel;
+        const size_t n = wcslen(r);
+        if (s_vf[i].kind != VK_PLAIN || n < 12 || n >= 160 || _wcsicmp(r + n - 4, L".png")) continue;
+        char u[164];
+        size_t k = 0;
+        for (; k < n && r[k] < 128; k++) u[k] = r[k] == L'\\' ? '/' : (char)r[k];
+        if (k < n) continue;
+        u[n] = 0;
+        const int t = tn_find(u);
+        if (t < 0) continue;
+        if (nc == cc) {
+            const int ncc = cc ? cc * 2 : 64;
+            Cand *nn = (Cand *)realloc(c, (size_t)ncc * sizeof *nn);
+            if (!nn) break;
+            c = nn; cc = ncc;
+        }
+        c[nc].f = i; c[nc].k = t; nc++;
+    }
+    for (int L = 0; L < s_nvlay && nc; L++) {
+        int any = 0;
+        for (int i = 0; i < nc && !any; i++) any = s_vf[c[i].f].layer == L;
+        if (!any) continue;
+        /* the pictures the layer's own list names: the ninth field and on, from textures\\ */
+        char *own = NULL;
+        const char **nm = NULL;
+        int nn = 0, cn = 0;
+        for (int i = 0; i < s_nvf && !own; i++) if (s_vf[i].layer == L && s_vf[i].kind == VK_LIST && vtex_index(s_vf[i].rel)) own = vread_all(s_vf[i].abs, NULL);
+        for (char *s = own; s && *s; ) {
+            char *e = s;
+            while (*e && *e != '\n') e++;
+            char *next = *e ? e + 1 : e;
+            while (e > s && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) e--;
+            *e = 0;
+            const size_t kl = *s == '#' || !strncmp(s, "face ", 5) || !strncmp(s, "face\t", 5) ? 0 : vline_key(s, 8);
+            if (kl) {
+                char *q = s + kl;
+                while (*q == ' ' || *q == '\t') q++;
+                for (char *z = q; *z; z++) if (*z == '\\') *z = '/';
+                if (!strncmp(q, "../", 3)) q += 3;
+                else if (q - s >= 9) { q -= 9; memcpy(q, "textures/", 9); }      /* over the fields before it: they are read already */
+                if (nn == cn) {
+                    const int ncn = cn ? cn * 2 : 256;
+                    const char **nq = (const char **)realloc((void *)nm, (size_t)ncn * sizeof *nq);
+                    if (!nq) break;
+                    nm = nq; cn = ncn;
+                }
+                nm[nn++] = q;
+            }
+            s = next;
+        }
+        if (nn) qsort((void *)nm, (size_t)nn, sizeof *nm, tn_ptr_cmp);
+        char *out = NULL;
+        size_t len = 0, cap = 0;
+        for (int i = 0; i < nc; i++) {
+            if (s_vf[c[i].f].layer != L) continue;
+            const char *name = k_texname[c[i].k].name;
+            if (nn && bsearch(&name, nm, (size_t)nn, sizeof *nm, tn_ptr_cmp)) continue;
+            char path[200];                       /* as the file is called on the disk, from textures\\ */
+            {
+                const WCHAR *r = s_vf[c[i].f].rel;
+                const int in = !_wcsnicmp(r, L"textures\\", 9);
+                size_t k = 0;
+                if (!in) { memcpy(path, "../", 3); k = 3; }
+                for (r += in ? 9 : 0; *r && k < sizeof path - 1; r++) path[k++] = *r == L'\\' ? '/' : (char)*r;
+                path[k] = 0;
+            }
+            s_vput++;
+            for (const char *s = k_texname[c[i].k].lines; *s; ) {
+                const char *e = strchr(s, '\n');
+                const size_t m = e ? (size_t)(e - s) : strlen(s), need = m + strlen(path) + 3;
+                if (len + need > cap) {
+                    const size_t nq = (cap ? cap * 2 : 4096) + need;
+                    char *no = (char *)realloc(out, nq);
+                    if (!no) break;
+                    out = no; cap = nq;
+                }
+                memcpy(out + len, s, m); len += m;
+                len += (size_t)sprintf(out + len, " %s\n", path);
+                s_vputl++;
+                s += m + (e ? 1 : 0);
+            }
+        }
+        s_vauto[L] = out;
+        free((void *)nm);
+        free(own);
+    }
+    free(c);
+}
+
+/* список из всех слоёв: строки в порядке первого появления, строка с тем же ключом - из последнего слоя.
+ * 25.12.2026: put - with the lines made for the pictures of a layer (vauto_build), after its own */
+static int vlist_write(const VFile *g, int ng, const WCHAR *dst, int nf, int put)
 {
     typedef struct { char *line; size_t klen; } Ln;
     Ln *L = NULL;
     int nl = 0, cl = 0;
-    for (int k = 0; k < ng; k++) {
-        char *t = vread_all(g[k].abs, NULL);
+    for (int k = 0, a = 0; k < ng || (put && a < s_nvlay); ) {
+        char *t;
+        if (put && a < s_nvlay && (k >= ng || a < g[k].layer)) { t = s_vauto && a < s_cvauto && s_vauto[a] ? _strdup(s_vauto[a]) : NULL; a++; }
+        else t = vread_all(g[k++].abs, NULL);
         if (!t) continue;
         for (char *s = t; *s; ) {
             char *e = s;
             while (*e && *e != '\n') e++;
             const size_t len = (size_t)(e - s) + (*e == '\n' ? 1 : 0);
             if (s[0] != '#' && s[0] != '\r' && s[0] != '\n') {
-                const size_t kl = vline_key(s, nf);
+                /* 25.12.2026: textures\index.txt also has "face <id> <costume> <file>" - a mod's contours of a face */
+                const int face = nf == 8 && !strncmp(s, "face", 4) && (s[4] == ' ' || s[4] == '\t');
+                const size_t kl = vline_key(s, face ? 3 : nf);
                 if (kl) {
                     int at = -1;
                     for (int i = 0; i < nl; i++)
@@ -478,13 +916,23 @@ static int vlist_write(const VFile *g, int ng, const WCHAR *dst, int nf)
     return fp != NULL;
 }
 
-/* порядок пакетов: load_order.txt, потом не перечисленные - по алфавиту; out - имена включённых.
- * 10.12.2026: рабочий массив имён (64) и счёт выключенных (*noff) - свои у каждого вызова: порядок слоёв читает и обход комнаты
- * (dc_mods_layer_files - правки комнат модов, pt_renderer.c), а вид пересобирает сторож модов (vpack_order) */
-static int vpack_order_r(const WCHAR *src, WCHAR (*out)[96], int cap, WCHAR (*names)[96], int *noff)
+/* порядок пакетов: load_order.txt, потом не перечисленные - по алфавиту.
+ * 10.12.2026: рабочие массивы и счёт выключенных - свои у каждого вызова: порядок слоёв читает и обход комнаты
+ * (dc_mods_layer_files - правки комнат модов, pt_renderer.c), а вид пересобирает сторож модов (view_prepare).
+ * 22.12.2026: без предела числа пакетов - p->all (все папки пакетов на диске) и p->on (включённые, по порядку) растут сами,
+ * освобождает vpacks_free; p->nlong - папки с именем от 95 знаков (не берутся). Возврат - p->non. */
+typedef struct { VName *all, *on; int nall, non, noff, nlong; } VPacks;
+static void vpacks_free(VPacks *p)
 {
-    int nn = 0, no = 0;
-    *noff = 0;
+    free(p->all);
+    free(p->on);
+    memset(p, 0, sizeof *p);
+}
+static int vname_cmp(const void *a, const void *b) { return _wcsicmp(*(const VName *)a, *(const VName *)b); }
+static int vpack_order_r(const WCHAR *src, VPacks *p)
+{
+    memset(p, 0, sizeof *p);
+    int cap = 0;
     {   /* пакеты на диске */
         WCHAR pat[VP];
         _snwprintf(pat, VP, L"%ls\\*", src); pat[VP - 1] = 0;
@@ -495,18 +943,27 @@ static int vpack_order_r(const WCHAR *src, WCHAR (*out)[96], int cap, WCHAR (*na
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
                 WCHAR sub[VP];
                 _snwprintf(sub, VP, L"%ls\\%ls", src, fd.cFileName); sub[VP - 1] = 0;
-                if (!is_pack_dir(sub) || nn >= 64 || wcslen(fd.cFileName) >= 95) continue;
-                wcscpy(names[nn++], fd.cFileName);
+                if (!is_pack_dir(sub)) continue;
+                if (wcslen(fd.cFileName) >= 95) { p->nlong++; continue; }
+                if (p->nall == cap) {
+                    const int nc = cap ? cap * 2 : 64;
+                    VName *nv = (VName *)realloc(p->all, (size_t)nc * sizeof *nv);
+                    if (!nv) break;
+                    p->all = nv; cap = nc;
+                }
+                wcscpy(p->all[p->nall++], fd.cFileName);
             } while (FindNextFileW(h, &fd));
             FindClose(h);
         }
     }
-    if (!nn) return 0;
-    int used[64] = { 0 };
+    if (!p->nall) return 0;
+    unsigned char *used = (unsigned char *)calloc((size_t)p->nall, 1);
+    p->on = (VName *)malloc((size_t)p->nall * sizeof *p->on);
+    if (!used || !p->on) { free(used); vpacks_free(p); return 0; }
     {   /* load_order.txt (UTF-8): имя папки в строке, «-» - выключен, «#» - пометка */
-        WCHAR p[VP];
-        _snwprintf(p, VP, L"%ls\\load_order.txt", src); p[VP - 1] = 0;
-        char *t = vread_all(p, NULL);
+        WCHAR lp[VP];
+        _snwprintf(lp, VP, L"%ls\\load_order.txt", src); lp[VP - 1] = 0;
+        char *t = vread_all(lp, NULL);
         if (t) {
             for (char *s = t; *s; ) {
                 char *e = s;
@@ -520,11 +977,11 @@ static int vpack_order_r(const WCHAR *src, WCHAR (*out)[96], int cap, WCHAR (*na
                     const int off = b[0] == '-';
                     WCHAR w[96];
                     if (MultiByteToWideChar(CP_UTF8, 0, b + off, -1, w, 96) > 0)
-                        for (int i = 0; i < nn; i++)
-                            if (!used[i] && !_wcsicmp(names[i], w)) {
+                        for (int i = 0; i < p->nall; i++)
+                            if (!used[i] && !_wcsicmp(p->all[i], w)) {
                                 used[i] = 1;
-                                if (off) (*noff)++;
-                                else if (no < cap) wcscpy(out[no++], names[i]);
+                                if (off) p->noff++;
+                                else wcscpy(p->on[p->non++], p->all[i]);
                                 break;
                             }
                 }
@@ -534,21 +991,138 @@ static int vpack_order_r(const WCHAR *src, WCHAR (*out)[96], int cap, WCHAR (*na
             free(t);
         }
     }
-    for (;;) {   /* не перечисленные - по алфавиту */
-        int best = -1;
-        for (int i = 0; i < nn; i++)
-            if (!used[i] && (best < 0 || _wcsicmp(names[i], names[best]) < 0)) best = i;
-        if (best < 0) break;
-        used[best] = 1;
-        if (no < cap) wcscpy(out[no++], names[best]);
+    {   /* не перечисленные - по алфавиту (22.12.2026: qsort - их может быть сколько угодно) */
+        const int n0 = p->non;
+        for (int i = 0; i < p->nall; i++)
+            if (!used[i]) wcscpy(p->on[p->non++], p->all[i]);
+        qsort(p->on + n0, (size_t)(p->non - n0), sizeof *p->on, vname_cmp);
     }
-    return no;
+    free(used);
+    return p->non;
 }
 
-static int vpack_order(const WCHAR *src, WCHAR (*out)[96], int cap)
+/* 13.12.2026 (modes): a package whose mod.json has the "mode" block is a layer only with its mode on */
+static int vpack_is_mode(const WCHAR *dir)
 {
-    static WCHAR names[64][96];
-    return vpack_order_r(src, out, cap, names, &s_npack_off);
+    WCHAR p[VP];
+    _snwprintf(p, VP, L"%ls\\mod.json", dir); p[VP - 1] = 0;
+    size_t n = 0;
+    char *t = vread_all(p, &n);
+    const int is = t && dc_modes_json_is_mode(t, n);
+    free(t);
+    return is;
+}
+
+/* 13.12.2026 (modes, dc_modes.c): the layers after «mods» - the switched-on packages but mode packages; with a mode on - its
+ * "uses" (switched off too) and its own folder on top. ly->dir - the layer's folder, ly->name - its name in view.txt;
+ * ly->mode_at - the index of the mode's layer or -1; *ml - the mode's layers as they were taken. The view (view_prepare) and the
+ * room edits of each layer (dc_mods_layer_files) read the same list. Returns how many (ly->n).
+ * 22.12.2026: the arrays grow with the number of packages; vlayers_free frees them. */
+typedef struct { WCHAR (*dir)[VP]; VName *name; unsigned char *loose; int n, cap, mode_at, noff, nlong; } VLayers;      /* 28.12.2026: loose - not a mod itself: the movies and the models that lie in it outside the mods */
+static void vlayers_free(VLayers *ly)
+{
+    free(ly->dir);
+    free(ly->name);
+    free(ly->loose);
+    ly->dir = NULL;
+    ly->name = NULL;
+    ly->loose = NULL;
+    ly->n = ly->cap = 0;
+    ly->mode_at = -1;
+}
+static int vlay_put(VLayers *ly, const WCHAR *dir, const WCHAR *name, int loose)
+{
+    if (ly->n == ly->cap) {
+        const int nc = ly->cap ? ly->cap * 2 : 16;
+        WCHAR (*d)[VP] = (WCHAR (*)[VP])realloc(ly->dir, (size_t)nc * sizeof *d);
+        if (d) ly->dir = d;
+        VName *m = (VName *)realloc(ly->name, (size_t)nc * sizeof *m);
+        if (m) ly->name = m;
+        unsigned char *l = (unsigned char *)realloc(ly->loose, (size_t)nc);
+        if (l) ly->loose = l;
+        if (!d || !m || !l) return 0;
+        ly->cap = nc;
+    }
+    wcsncpy(ly->dir[ly->n], dir, VP - 1); ly->dir[ly->n][VP - 1] = 0;
+    wcsncpy(ly->name[ly->n], name, 95); ly->name[ly->n][95] = 0;
+    ly->loose[ly->n++] = (unsigned char)loose;
+    return 1;
+}
+/* 28.12.2026: the mods inside a folder, each a layer under the folder's name */
+static void vlay_roots(VLayers *ly, const WCHAR *dir, const WCHAR *name, int depth, int packs)
+{
+    WCHAR p[VP];
+    WIN32_FIND_DATAW fd;
+    _snwprintf(p, VP, L"%ls\\*", dir); p[VP - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || vskip_name(fd.cFileName) || (packs && !depth && vcat_dir(fd.cFileName))) continue;
+        _snwprintf(p, VP, L"%ls\\%ls", dir, fd.cFileName); p[VP - 1] = 0;
+        const VLook k = vlook(p);
+        if (!vlook_mod(&k, packs)) continue;
+        if (!vroot_here(p)) { if (depth < 6) vlay_roots(ly, p, name, depth + 1, packs); }
+        else if (!vpack_is_mode(p)) vlay_put(ly, p, name, 0);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static void vlay_split(VLayers *ly, const WCHAR *dir, const WCHAR *name)
+{
+    const int here = any_on() ? vroot_here(dir) : 2;
+    if (here != 2) {
+        const VLook k = vlook(dir);
+        if (!here || !vlook_mod(&k, 0)) {
+            vlay_roots(ly, dir, name, 0, 0);
+            if (k.known || k.movies) vlay_put(ly, dir, name, 1);
+            return;
+        }
+    }
+    vlay_put(ly, dir, name, 0);
+}
+static int vlayers(const WCHAR *src, VLayers *ly, DcModeLayers *ml)
+{
+    memset(ly, 0, sizeof *ly);
+    ly->mode_at = -1;
+    VPacks pk;
+    const int np = vpack_order_r(src, &pk);
+    ly->noff = pk.noff;
+    ly->nlong = pk.nlong;
+    dc_modes_layers_get(ml);
+    WCHAR d[VP];
+    int tp = 0;
+    for (int i = 0; i < np; i++) {
+        _snwprintf(d, VP, L"%ls\\%ls", src, pk.on[i]); d[VP - 1] = 0;
+        if (vpack_is_mode(d)) continue;
+        vlay_split(ly, d, pk.on[i]);
+        if (any_on() && vtp_dir(pk.on[i])) { vlay_roots(ly, d, pk.on[i], 0, 1); tp = 1; }      /* 28.12.2026: a mod put into the folder of the texture packs is a mod */
+    }
+    for (int i = 0; i < pk.nall && !tp; i++) tp = vtp_dir(pk.all[i]);      /* it is switched off */
+    if (any_on() && !tp) { _snwprintf(d, VP, L"%ls\\Third-Party Texture Packs", src); d[VP - 1] = 0; vlay_roots(ly, d, L"Third-Party Texture Packs", 0, 1); }
+    vpacks_free(&pk);
+    if (ml->on) {
+        for (int u = 0; u < ml->nuses; u++) {
+            WCHAR w[96];
+            if (MultiByteToWideChar(CP_UTF8, 0, ml->uses[u], -1, w, 96) <= 0) continue;
+            int have = 0;
+            for (int k = 0; k < ly->n && !have; k++) have = !_wcsicmp(ly->name[k], w);
+            if (have) continue;
+            _snwprintf(d, VP, L"%ls\\%ls", src, w); d[VP - 1] = 0;
+            if (is_pack_dir(d)) vlay_split(ly, d, w);
+        }
+        if (MultiByteToWideChar(CP_UTF8, 0, ml->dir, -1, d, VP) > 0) {
+            WCHAR w[96];
+            w[0] = 0;
+            if (ml->pack[0]) MultiByteToWideChar(CP_UTF8, 0, ml->pack, -1, w, 96);
+            else {                                 /* his mode: «modes\<folder>» */
+                const WCHAR *b = wcsrchr(d, L'\\'), *b2 = wcsrchr(d, L'/');
+                if (!b || (b2 && b2 > b)) b = b2;
+                _snwprintf(w, 96, L"modes\\%ls", b ? b + 1 : d);
+            }
+            w[95] = 0;
+            if (vlay_put(ly, d, w, 0)) ly->mode_at = ly->n - 1;
+        }
+    }
+    return ly->n;
 }
 
 static int  s_view_on;                            /* загрузчики читают вид */
@@ -566,9 +1140,49 @@ static int view_prepare(void)
     if (!MultiByteToWideChar(CP_ACP, 0, srcA, -1, src, VP)) { s_view_on = 0; return 0; }
     size_t sl = wcslen(src);
     if (sl && (src[sl - 1] == L'\\' || src[sl - 1] == L'/')) src[--sl] = 0;
-    static WCHAR packs[64][96];
-    const int np = vpack_order(src, packs, 64);
-    if (!np) {
+    /* 13.12.2026: the layers - switched-on packages but mode packages, the active mode's "uses" and its folder (vlayers);
+     * 22.12.2026: as many as there are (VLayers and s_vlay grow) */
+    DcModeLayers ml;
+    VLayers ly;
+    const int nl = vlayers(src, &ly, &ml);
+    s_npack_off = ly.noff;
+    if (ly.nlong != s_vpack_long) {               /* 22.12.2026: no package is left out without a word */
+        if (ly.nlong) fprintf(stderr, "mods: %d package folder(s) not taken - a folder name of 95 characters or more\n", ly.nlong);
+        s_vpack_long = ly.nlong;
+    }
+    /* слои и их файлы; a mode's layer that adds no game file (only its settings and start) is no layer: the view stays */
+    vf_free();
+    s_nvlay = 0;
+    s_vmode_layer = -1;
+    for (int i = 0; i < s_nvmo; i++) free(s_vmo[i].abs);
+    s_nvmo = 0;
+    if ((nl || env_on("DC_MODS_PNG_BY_NAME", 1)) && vlay_reserve(nl + 1)) {      /* 25.12.2026: with no package - for the pictures put into mods by hand (vauto_build) */
+        wcscpy(s_vlay[s_nvlay++], L"mods");
+        vwalk(src, L"", 0, 1);
+        for (int i = 0; i < nl; i++) {
+            if (i == ly.mode_at) {
+                s_vmode_layer = s_nvlay;
+                wcscpy(s_vmode_skip[0], L"mode.cfg");
+                wcscpy(s_vmode_skip[1], L"start.json");
+                if (MultiByteToWideChar(CP_UTF8, 0, ml.skip[0], -1, s_vmode_skip[2], 64) <= 0) s_vmode_skip[2][0] = 0;
+                if (MultiByteToWideChar(CP_UTF8, 0, ml.skip[1], -1, s_vmode_skip[3], 64) <= 0) s_vmode_skip[3][0] = 0;
+            }
+            const int before = s_nvf;
+            wcscpy(s_vlay[s_nvlay], ly.name[i]);
+            if (ly.loose[i]) vloose(ly.dir[i], s_nvlay, 0, 0);
+            else vwalk(ly.dir[i], L"", s_nvlay, 1);
+            s_vmode_layer = -1;
+            if (i == ly.mode_at && s_nvf == before) continue;
+            s_nvlay++;
+        }
+    }
+    vlayers_free(&ly);
+    const int np = s_nvlay - 1;                   /* layers past «mods» */
+    vmovies_put();                                /* 28.12.2026 */
+    vauto_build();
+    if (np <= 0 && !s_vput && !s_vmo_moved) {
+        vf_free();
+        s_nvlay = 0;
         if (s_view_on) fprintf(stderr, "mods: no packages on - the mods folder itself again\n");
         s_view_on = 0;
         return 0;
@@ -579,24 +1193,13 @@ static int view_prepare(void)
     MultiByteToWideChar(CP_ACP, 0, s_view_dir, -1, view, VP);
     size_t vl = wcslen(view);
     if (vl && view[vl - 1] == L'\\') view[--vl] = 0;
-    /* слои и их файлы */
-    vf_free();
-    s_nvlay = 0;
-    wcscpy(s_vlay[s_nvlay++], L"mods");
-    vwalk(src, L"", 0, 1);
-    for (int i = 0; i < np; i++) {
-        WCHAR d[VP];
-        _snwprintf(d, VP, L"%ls\\%ls", src, packs[i]); d[VP - 1] = 0;
-        wcscpy(s_vlay[s_nvlay], packs[i]);
-        vwalk(d, L"", s_nvlay, 1);
-        s_nvlay++;
-    }
     qsort(s_vf, (size_t)s_nvf, sizeof *s_vf, vf_cmp);
     /* программа игры: файлы слоёв по порядку - их правки накладывает slus_apply */
     for (int i = 0; i < s_nvf; i++)
-        if (s_vf[i].kind == VK_EXE && s_nvexe < 65) wcscpy(s_vexe[s_nvexe++], s_vf[i].abs);
+        if (s_vf[i].kind == VK_EXE && vexe_reserve(s_nvexe + 1)) wcscpy(s_vexe[s_nvexe++], s_vf[i].abs);
     /* отпечаток: слои, пути, размеры, время */
     uint64_t h = 0xCBF29CE484222325ull;
+    { const int put[3] = { K_TEXNAMES, K_TEXNAME_LINES, s_vputl }; h = vfnv(h, put, sizeof put); }      /* 25.12.2026: the lines the game makes itself */
     for (int i = 0; i < s_nvlay; i++) h = vfnv(h, s_vlay[i], wcslen(s_vlay[i]) * sizeof(WCHAR) + sizeof(WCHAR));
     for (int i = 0; i < s_nvf; i++) {
         h = vfnv(h, s_vf[i].rel, wcslen(s_vf[i].rel) * sizeof(WCHAR));
@@ -624,7 +1227,7 @@ static int view_prepare(void)
     if (vl < 12 || _wcsicmp(view + vl - 10, L"\\mods_view") != 0) { s_view_on = 0; return 0; }   /* защита: удаляем только вид */
     vdel_tree(view);
     vmkdirs(view);
-    int linked = 0, copied = 0, failed = 0, lists = 0, conflicts = 0;
+    int linked = 0, copied = 0, failed = 0, lists = 0, conflicts = 0, put_done = 0;
     FILE *rep = NULL;
     {
         WCHAR rp[VP];
@@ -647,8 +1250,10 @@ static int view_prepare(void)
         WCHAR dst[VP];
         _snwprintf(dst, VP, L"%ls\\%ls", view, w->rel); dst[VP - 1] = 0;
         vparent_dirs(dst);
-        if (w->kind == VK_LIST && j - i > 1) {
-            if (vlist_write(&s_vf[i], j - i, dst, vlist_fields(w->rel))) lists++; else failed++;
+        const int put = s_vput && w->kind == VK_LIST && vtex_index(w->rel);
+        if (put) put_done = 1;
+        if (w->kind == VK_LIST && (j - i > 1 || put)) {
+            if (vlist_write(&s_vf[i], j - i, dst, vlist_fields(w->rel), put)) lists++; else failed++;
         } else {
             if (CreateHardLinkW(dst, w->abs, NULL)) linked++;
             else if (CopyFileW(w->abs, dst, FALSE)) copied++;
@@ -670,6 +1275,16 @@ static int view_prepare(void)
         }
         i = j;
     }
+    if (s_vput && !put_done) {                    /* 25.12.2026: no layer has a list of its own */
+        WCHAR dst[VP];
+        _snwprintf(dst, VP, L"%ls\\textures\\index.txt", view); dst[VP - 1] = 0;
+        vparent_dirs(dst);
+        if (vlist_write(NULL, 0, dst, 8, 1)) lists++; else failed++;
+    }
+    if (s_vput) {
+        if (rep) fprintf(rep, "# %d picture(s) put into the folders by hand, in no list: taken by the name (%d line(s) of textures\\index.txt made for them)\r\n", s_vput, s_vputl);
+        fprintf(stderr, "mods: %d picture(s) put into the folders by hand, in no list of textures: taken by the names the game's own pictures have, %d line(s) made for them (DC_MODS_PNG_BY_NAME=0 - not taken)\n", s_vput, s_vputl);
+    }
     if (rep) fclose(rep);
     {
         FILE *fp = _wfopen(sp, L"wb");
@@ -682,12 +1297,6 @@ static int view_prepare(void)
             (unsigned)(GetTickCount64() - t0));
     return 2;                                      /* пересобран */
 }
-#else
-static int  s_view_on;
-static char s_view_dir[MAX_PATH];
-static int  s_nvexe;
-static int view_prepare(void) { return 0; }
-#endif
 
 /* папка, которую читают загрузчики: mods, а с включёнными пакетами (10.10) - их вид data\mods_view */
 static void mods_base(char *out, size_t cap)
@@ -711,40 +1320,271 @@ const char *dc_mods_dir(void)
  * Вид data\mods_view берёт файл одного, последнего слоя, а правки комнаты ложатся слой за слоем (pt_renderer.c, bkov_mods) -
  * поэтому файл каждого слоя читается из его папки. На каждый найденный - cb(текст, длина, имя слоя в UTF-8, ud); текст после
  * вызова освобождается. Возврат - сколько файлов найдено; моды выключены (DC_MODS=0) - 0. */
+#ifdef _WIN32
+/* 25.12.2026 (dc_store.h: the data of the rooms is read once, when the game starts): the edits of the rooms of every layer, rooms\STxxx\edit_mesh.json - read at the start and with every reload of the mods;
+ * on entering a room they are taken from here (it was: the folder of the packages listed, load_order.txt and every mod.json read, a file of each layer opened) */
+typedef struct { char rel[40]; char *text; size_t n; char lay[300]; } LayFile;
+static volatile LONG s_reload_gen;                 /* below: grows with every reload */
+static LayFile *s_lyf; static int s_lyf_n, s_lyf_cap, s_lyf_ok; static unsigned s_lyf_gen;
+static int lyf_is(const char *rel) { const size_t n = rel ? strlen(rel) : 0; return n == 26 && !_strnicmp(rel, "rooms\\", 6) && !_stricmp(rel + 11, "\\edit_mesh.json"); }
+static void lyf_dir(const WCHAR *dir, const char *lay)
+{
+    WCHAR p[VP]; WIN32_FIND_DATAW fd;
+    _snwprintf(p, VP, L"%ls\\rooms\\ST*", dir); p[VP - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd); if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || wcslen(fd.cFileName) != 5) continue;
+        _snwprintf(p, VP, L"%ls\\rooms\\%ls\\edit_mesh.json", dir, fd.cFileName); p[VP - 1] = 0;
+        size_t n = 0; char *t = vread_all(p, &n); if (!t) continue;
+        if (s_lyf_n == s_lyf_cap) {
+            const int nc = s_lyf_cap ? s_lyf_cap * 2 : 64; LayFile *q = (LayFile *)realloc(s_lyf, (size_t)nc * sizeof *q);
+            if (!q) { free(t); break; }
+            s_lyf = q; s_lyf_cap = nc;
+        }
+        LayFile *q = &s_lyf[s_lyf_n++]; char rm[8] = ""; for (int i = 0; i < 5; i++) rm[i] = (char)fd.cFileName[i];
+        snprintf(q->rel, sizeof q->rel, "rooms\\%s\\edit_mesh.json", rm); q->text = t; q->n = n; snprintf(q->lay, sizeof q->lay, "%s", lay);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static void lyf_sync(void)
+{
+    if (s_lyf_ok && s_lyf_gen == (unsigned)s_reload_gen) return;
+    for (int i = 0; i < s_lyf_n; i++) free(s_lyf[i].text);
+    s_lyf_n = 0; s_lyf_ok = 1; s_lyf_gen = (unsigned)s_reload_gen;
+    if (!env_on("DC_MODS", 1)) return;
+    char srcA[MAX_PATH]; mods_src(srcA, sizeof srcA); WCHAR src[VP]; if (!MultiByteToWideChar(CP_ACP, 0, srcA, -1, src, VP)) return;
+    size_t sl = wcslen(src); if (sl && (src[sl - 1] == L'\\' || src[sl - 1] == L'/')) src[--sl] = 0;
+    DcModeLayers ml; VLayers ly; memset(&ly, 0, sizeof ly); const int np = env_on("DC_MODS_PACKS", 1) ? vlayers(src, &ly, &ml) : 0;
+    lyf_dir(src, "mods");
+    for (int i = 0; i < np; i++) {
+        char lay[300]; if (!WideCharToMultiByte(CP_UTF8, 0, ly.name[i], -1, lay, sizeof lay, NULL, NULL)) snprintf(lay, sizeof lay, "?");
+        lyf_dir(ly.dir[i], lay);
+    }
+    vlayers_free(&ly);
+    static int said = 0; if (said++ < 8) fprintf(stderr, "mods: the edits of the rooms - %d file(s) in %d layer(s), read once at the start and when the mods change (DC_STORE=0 - on entering a room)\n", s_lyf_n, np + 1);
+}
+#endif
+void dc_mods_layers_preload(void)
+{
+#ifdef _WIN32
+    if (dc_store_on()) lyf_sync();
+#endif
+}
 int dc_mods_layer_files(const char *rel, void (*cb)(const char *text, size_t len, const char *layer, void *ud), void *ud)
 {
 #ifdef _WIN32
     if (!rel || !*rel || !cb || !env_on("DC_MODS", 1)) return 0;
+    if (dc_store_on() && lyf_is(rel)) {            /* 25.12.2026 */
+        lyf_sync(); int k = 0; for (int i = 0; i < s_lyf_n; i++) if (!_stricmp(s_lyf[i].rel, rel)) { cb(s_lyf[i].text, s_lyf[i].n, s_lyf[i].lay, ud); k++; }
+        return k;
+    }
     char srcA[MAX_PATH];
     mods_src(srcA, sizeof srcA);
     WCHAR src[VP], relw[VP];
     if (!MultiByteToWideChar(CP_ACP, 0, srcA, -1, src, VP) || !MultiByteToWideChar(CP_UTF8, 0, rel, -1, relw, VP)) return 0;
     size_t sl = wcslen(src);
     if (sl && (src[sl - 1] == L'\\' || src[sl - 1] == L'/')) src[--sl] = 0;
-    WCHAR (*nm)[96] = (WCHAR (*)[96])malloc(128 * sizeof *nm);   /* [0..63] - пакеты на диске, [64..127] - включённые по порядку */
-    if (!nm) return 0;
-    int noff = 0, np = 0, found = 0;
-    if (env_on("DC_MODS_PACKS", 1)) np = vpack_order_r(src, nm + 64, 64, nm, &noff);
+    /* 13.12.2026: the layers of vlayers (with the active mode); 22.12.2026: as many as there are */
+    DcModeLayers ml;
+    VLayers ly;
+    memset(&ly, 0, sizeof ly);
+    int np = 0, found = 0;
+    if (env_on("DC_MODS_PACKS", 1)) np = vlayers(src, &ly, &ml);
     for (int i = -1; i < np; i++) {
         WCHAR p[VP];
         if (i < 0) _snwprintf(p, VP, L"%ls\\%ls", src, relw);
-        else _snwprintf(p, VP, L"%ls\\%ls\\%ls", src, nm[64 + i], relw);
+        else _snwprintf(p, VP, L"%ls\\%ls", ly.dir[i], relw);
         p[VP - 1] = 0;
         size_t n = 0;
         char *t = vread_all(p, &n);
         if (!t) continue;
         char lay[300] = "mods";
-        if (i >= 0 && !WideCharToMultiByte(CP_UTF8, 0, nm[64 + i], -1, lay, sizeof lay, NULL, NULL)) snprintf(lay, sizeof lay, "?");
+        if (i >= 0 && !WideCharToMultiByte(CP_UTF8, 0, ly.name[i], -1, lay, sizeof lay, NULL, NULL)) snprintf(lay, sizeof lay, "?");
         cb(t, n, lay, ud);
         free(t);
         found++;
     }
-    free(nm);
+    vlayers_free(&ly);
     return found;
 #else
     (void)rel; (void)cb; (void)ud;
     return 0;
 #endif
+}
+
+/* ⭐ 22.12.2026, MAP SCREEN COLORS. The studio passed on the player's words: «Цвета карты нужно, чтобы игра читала этот файл.
+ * То есть, я так понимаю, это цвет UI карты игры, да? Я бы хотел, чтобы игроки могли настраивать, менять цвет карты, элементов
+ * карты всех элементов карты.» textures\ui\map\colors.txt of the mods, its ids are the studio's (iface_map.cpp, kCol):
+ * «id = #RRGGBB»; an element that pulses - «id = #RRGGBB #RRGGBB», the two ends of its pulse (one color - it stays); «#» at the
+ * start of a line - a note; no file or no line - the game's color. Every layer of mods is read in its order (the mods folder,
+ * then the switched-on packages, dc_mods_layer_files): a later layer's line of the same id wins. Read at the start and again
+ * when something under textures\ changes (the mods watcher, dc_mods_reload). The game's code takes a color where it sets it
+ * (hooks in dc_hooks_ops.json: dc_mapcol(id, end, value) - the low 24 bits of the value are the color 0xBBGGRR, the top byte,
+ * a GPU command, stays). A pulse is the game's own func_80071C50(a, b, 4): it blends a and b channel by channel, so the hook
+ * gives it the two ends from the file. DC_MAP_COLORS=0 - the game's colors. */
+enum { MC_N = 16 };
+static const char *const s_mc_id[MC_N] = {
+    "room_unseen", "room_seen", "here", "target", "room_lines", "room_blocks", "room_hatch", "door_locked",
+    "door_key", "door_open", "floor_name", "floor_arrows", "compass_needle_back", "compass_needle_tip", "tab_picked",
+    "mark_save_tint",
+};
+static const uint8_t s_mc_pulse[MC_N] = {0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0};
+static uint32_t s_mc_col[MC_N][2];        /* 0xBBGGRR: [0] - the color (a pulse: its first end), [1] - a pulse's second end */
+static uint8_t  s_mc_has[MC_N];
+static uint32_t s_mc_sum;                 /* what was taken: a log line only when it changes */
+static int      s_mc_seen;
+
+/* six hex digits (the studio's rule), 0xRRGGBB -> 0xBBGGRR */
+static int mc_hex6(const char *q, uint32_t *out)
+{
+    uint32_t x = 0;
+    for (int i = 0; i < 6; i++) {
+        const int c = (unsigned char)q[i];
+        const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (d < 0) return 0;
+        x = x << 4 | (uint32_t)d;
+    }
+    if (q[6] && q[6] != ' ' && q[6] != '\t' && q[6] != '\r') return 0;
+    *out = ((x & 0xFFu) << 16) | (x & 0xFF00u) | ((x >> 16) & 0xFFu);
+    return 1;
+}
+
+/* dc_mods_layer_files: one layer's colors.txt */
+static void mc_layer(const char *text, size_t len, const char *layer, void *ud)
+{
+    (void)layer;
+    int *bad = (int *)ud;
+    size_t i = (len >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF) ? 3 : 0;
+    while (i < len) {
+        size_t e = i;
+        while (e < len && text[e] != '\n') e++;
+        char ln[256];
+        const size_t n = e - i < sizeof ln - 1 ? e - i : sizeof ln - 1;
+        memcpy(ln, text + i, n);
+        ln[n] = 0;
+        i = e + 1;
+        char *s = ln;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#' || *s == '\r') continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        char *ie = eq;
+        while (ie > s && (ie[-1] == ' ' || ie[-1] == '\t')) ie--;
+        *ie = 0;
+        int id = -1;
+        for (int k = 0; k < MC_N && id < 0; k++) if (!_stricmp(s, s_mc_id[k])) id = k;
+        uint32_t v[2] = {0, 0};
+        int nv = 0;
+        const char *q = eq + 1;
+        while (nv < 2) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '#') q++;
+            else if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
+            if (!mc_hex6(q, &v[nv])) break;
+            nv++;
+            q += 6;
+        }
+        if (id < 0 || !nv) { (*bad)++; continue; }
+        s_mc_col[id][0] = v[0];
+        s_mc_col[id][1] = (s_mc_pulse[id] && nv > 1) ? v[1] : v[0];
+        s_mc_has[id] = 1;
+    }
+}
+
+static void mapcol_load(void)
+{
+    memset(s_mc_has, 0, sizeof s_mc_has);
+    int bad = 0, files = 0;
+    if (env_on("DC_MAP_COLORS", 1)) files = dc_mods_layer_files("textures\\ui\\map\\colors.txt", mc_layer, &bad);
+    uint32_t sum = 0x811C9DC5u ^ (uint32_t)bad;
+    int n = 0;
+    for (int k = 0; k < MC_N; k++) {
+        if (!s_mc_has[k]) continue;
+        n++;
+        sum = (sum ^ (uint32_t)k) * 16777619u;
+        sum = (sum ^ s_mc_col[k][0]) * 16777619u;
+        sum = (sum ^ s_mc_col[k][1]) * 16777619u;
+    }
+    const int first = !s_mc_seen;
+    if (!first && sum == s_mc_sum) return;
+    s_mc_seen = 1;
+    s_mc_sum = sum;
+    if (!n && !bad) {
+        if (!first) fprintf(stderr, "map colors: the game's own again\n");
+        return;
+    }
+    fprintf(stderr, "map colors: %d of %d from textures\\ui\\map\\colors.txt (%d file(s)); %d line(s) not known or not #RRGGBB "
+            "(DC_MAP_COLORS=0 - the game's own)\n", n, MC_N, files, bad);
+}
+
+/* the hooks in the map screen's code (dc_hooks_ops.json): v - the value the game puts there, its top byte stays */
+uint32_t dc_mapcol(int id, int end, uint32_t v)
+{
+    if ((unsigned)id >= MC_N || !s_mc_has[id]) return v;
+    return (v & 0xFF000000u) | s_mc_col[id][end & 1];
+}
+
+static void vjson_find(const WCHAR *dir, int depth, VLayers *out)      /* 28.12.2026: the first folder with mod.json inside */
+{
+    WCHAR p[VP];
+    WIN32_FIND_DATAW fd;
+    _snwprintf(p, VP, L"%ls\\*", dir); p[VP - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || vskip_name(fd.cFileName) || vcat_dir(fd.cFileName)) continue;
+        _snwprintf(p, VP, L"%ls\\%ls", dir, fd.cFileName); p[VP - 1] = 0;
+        if (vroot_here(p) == 2) vlay_put(out, p, fd.cFileName, 0);
+        else if (depth < 6) vjson_find(p, depth + 1, out);
+    } while (!out->n && FindNextFileW(h, &fd));
+    FindClose(h);
+}
+/* 13.12.2026 (modes, dc_modes.c): every package of mods - the switched-on ones in their order, then the switched-off ones;
+ * cb(its folder name, its folder, its mod.json, length, on, ud), names and folders in UTF-8. Returns how many; DC_MODS=0 or
+ * DC_MODS_PACKS=0 - 0 (no packages then). */
+int dc_mods_each_pack(void (*cb)(const char *folder, const char *path, const char *json, size_t n, int on, void *ud), void *ud)
+{
+    if (!cb || !env_on("DC_MODS", 1) || !env_on("DC_MODS_PACKS", 1)) return 0;
+    char srcA[MAX_PATH];
+    mods_src(srcA, sizeof srcA);
+    WCHAR src[VP];
+    if (!MultiByteToWideChar(CP_ACP, 0, srcA, -1, src, VP)) return 0;
+    size_t sl = wcslen(src);
+    if (sl && (src[sl - 1] == L'\\' || src[sl - 1] == L'/')) src[--sl] = 0;
+    VPacks pk;                                    /* 22.12.2026: every package on the disc, as many as there are */
+    int done = 0;
+    const int np = vpack_order_r(src, &pk);
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < (pass ? pk.nall : np); i++) {
+            const WCHAR *f = pass ? pk.all[i] : pk.on[i];
+            if (pass) {
+                int on = 0;
+                for (int k = 0; k < np && !on; k++) on = !_wcsicmp(pk.on[k], f);
+                if (on) continue;
+            }
+            WCHAR d[VP], p[VP];
+            _snwprintf(d, VP, L"%ls\\%ls", src, f); d[VP - 1] = 0;
+            _snwprintf(p, VP, L"%ls\\mod.json", d); p[VP - 1] = 0;
+            size_t n = 0;
+            char *t = vread_all(p, &n);
+            if (!t && any_on()) {                 /* 28.12.2026: a mod in a folder of its own inside */
+                VLayers in;
+                memset(&in, 0, sizeof in);
+                vjson_find(d, 0, &in);
+                if (in.n) { wcscpy(d, in.dir[0]); _snwprintf(p, VP, L"%ls\\mod.json", d); p[VP - 1] = 0; t = vread_all(p, &n); }
+                vlayers_free(&in);
+            }
+            if (!t) continue;
+            char f8[300], d8[VP * 3];
+            if (WideCharToMultiByte(CP_UTF8, 0, f, -1, f8, sizeof f8, NULL, NULL) > 0 &&
+                WideCharToMultiByte(CP_UTF8, 0, d, -1, d8, sizeof d8, NULL, NULL) > 0) {
+                cb(f8, d8, t, n, !pass, ud);
+                done++;
+            }
+            free(t);
+        }
+    vpacks_free(&pk);
+    return done;
 }
 
 /* подпапки mods с файлами игры (cat_of, old_cat_of) */
@@ -755,7 +1595,6 @@ static const char *const cats[] = { "rooms", "doors", "characters", "items", "sc
 /* файлы в подпапках mods, которых нет среди файлов игры (наши комнаты и коллизию разбирает dc_pak.c) — в журнал */
 static void report_strangers(const char *base)
 {
-#ifdef _WIN32
     for (size_t c = 0; c < sizeof cats / sizeof cats[0]; c++) {
         char pat[MAX_PATH];
         snprintf(pat, sizeof pat, "%s%s\\*", base, cats[c]);
@@ -778,9 +1617,6 @@ static void report_strangers(const char *base)
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
-#else
-    (void)base;
-#endif
 }
 
 static void audio_movie_load(const char *base);   /* звуки WAV и ролики MP4 — ниже */
@@ -1153,10 +1989,79 @@ static void tp_put(const char *line, const TpPath *p, int np)
  * 08.12.2026 (S111) also the names of its folder in mods, DCME_TEXPACKS_DIR and DCME_TEXPACKS_OLD_DIR (the name before). */
 #include "../texpacks/src/dcme_texpacks.h"
 
+/* 28.12.2026: the folders of pictures for the import (dcme_texpacks4), UTF-8, a line each: of Third-Party Texture Packs - all but the mods in it; of mods itself - every folder of pictures that is no mod (it stays where it is).
+ * A pack of DuckStation unpacked as it is (textures\SLUS-00922\...) falls into the folder textures of the game's own layout: its folders there are looked at too. Pictures with no folder are put into one, Third-Party Texture Packs\Pictures */
+typedef struct { char *t; size_t n, cap; } TpList;
+static void tpl_add(TpList *l, const WCHAR *p)
+{
+    char u[VP * 3];
+    const int k = WideCharToMultiByte(CP_UTF8, 0, p, -1, u, sizeof u - 1, NULL, NULL);
+    if (k <= 1) return;
+    u[k - 1] = '\n';
+    if (l->n + (size_t)k + 1 > l->cap) { const size_t nc = l->cap * 2 + (size_t)k + 4096; char *q = (char *)realloc(l->t, nc); if (!q) return; l->t = q; l->cap = nc; }
+    memcpy(l->t + l->n, u, (size_t)k); l->n += (size_t)k; l->t[l->n] = 0;
+}
+static void tpl_find(TpList *l, const WCHAR *dir, int depth, int packs)
+{
+    WCHAR p[VP];
+    WIN32_FIND_DATAW fd;
+    _snwprintf(p, VP, L"%ls\\*", dir); p[VP - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const WCHAR *nm = fd.cFileName;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || vskip_name(nm) || (!depth && (vtp_dir(nm) || !_wcsicmp(nm, L"modes")))) continue;
+        _snwprintf(p, VP, L"%ls\\%ls", dir, nm); p[VP - 1] = 0;
+        if (!depth && vcat_dir(nm)) {              /* the game's own folder: a stranger's folders in its textures */
+            if (_wcsicmp(nm, L"textures")) continue;
+            WCHAR s[VP];
+            WIN32_FIND_DATAW f2;
+            _snwprintf(s, VP, L"%ls\\*", p); s[VP - 1] = 0;
+            HANDLE h2 = FindFirstFileW(s, &f2);
+            if (h2 == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (!(f2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || vskip_name(f2.cFileName)) continue;
+                _snwprintf(s, VP, L"%ls\\%ls", p, f2.cFileName); s[VP - 1] = 0;
+                VLook k;
+                memset(&k, 0, sizeof k);
+                vlook_walk(s, 0, L"textures", &k);
+                if (k.pics && !k.named && !k.data) tpl_add(l, s);
+            } while (FindNextFileW(h2, &f2));
+            FindClose(h2);
+            continue;
+        }
+        if (vroot_here(p) == 2) continue;
+        const VLook k = vlook(p);
+        if (vlook_pics(&k, packs)) tpl_add(l, p);
+        else if (k.pics && !vroot_here(p) && depth < 6) tpl_find(l, p, depth + 1, packs);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static void tpl_sweep(const WCHAR *from, const WCHAR *tp)          /* pictures with no folder */
+{
+    WCHAR p[VP], to[VP];
+    WIN32_FIND_DATAW fd;
+    int n = 0;
+    _snwprintf(p, VP, L"%ls\\*", from); p[VP - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.' || !vext_in(fd.cFileName, k_vx_pic) || !_wcsicmp(fd.cFileName, L"preview.png")) continue;
+        if (!n) { CreateDirectoryW(tp, NULL); _snwprintf(to, VP, L"%ls\\Pictures", tp); to[VP - 1] = 0; CreateDirectoryW(to, NULL); }
+        _snwprintf(p, VP, L"%ls\\%ls", from, fd.cFileName); p[VP - 1] = 0;
+        _snwprintf(to, VP, L"%ls\\Pictures\\%ls", tp, fd.cFileName); to[VP - 1] = 0;
+        if (MoveFileExW(p, to, 0)) n++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (n) fprintf(stderr, "texpacks: %d picture(s) with no folder put into " DCME_TEXPACKS_DIR "\\Pictures\n", n);
+}
+
 typedef struct {
+    char *folders;                                 /* 28.12.2026: the packs of pictures (tpl_find), NULL - the import looks for them itself */
     char img[MAX_PATH * 6], mods[MAX_PATH * 6];    /* UTF-8 */
     const TpPath *p;
     int np, rc;
+    char *files;                                   /* 16.12.2026: the game's list of its disc's files (dcme_texpacks3), NULL - none */
 } TpJob;
 
 /* a line of the import into the log, on its thread (fprintf locks the stream) */
@@ -1169,8 +2074,8 @@ static void tp_line(const char *utf8, void *ud)
 static DWORD WINAPI tp_thread(LPVOID ud)
 {
     TpJob *j = (TpJob *)ud;
-    j->rc = s_tpw.bar ? dcme_texpacks2(j->img, j->mods, tp_line, tp_progress, j)
-                      : dcme_texpacks(j->img, j->mods, tp_line, j);
+    /* 16.12.2026: dcme_texpacks3 - with the game's own list of its disc (files NULL: as dcme_texpacks2) */
+    j->rc = dcme_texpacks4(j->img, j->mods, j->files, j->folders, tp_line, s_tpw.bar ? tp_progress : NULL, j);      /* 28.12.2026: with the folders */
     return 0;
 }
 
@@ -1212,6 +2117,19 @@ static void texpacks_run(void)
         swprintf(dir, MAX_PATH * 2, L"%ls\\%hs", mods, DCME_TEXPACKS_OLD_DIR);
         a = GetFileAttributesW(dir);
     }
+    if (any_on()) {                                /* 28.12.2026 */
+        TpList l;
+        WCHAR tpd[VP];
+        memset(&l, 0, sizeof l);
+        _snwprintf(tpd, VP, L"%ls\\%hs", mods, a != INVALID_FILE_ATTRIBUTES && wcsstr(dir, L"\\Third-Party ") == NULL ? DCME_TEXPACKS_OLD_DIR : DCME_TEXPACKS_DIR); tpd[VP - 1] = 0;
+        tpl_sweep(tpd, tpd);
+        tpl_sweep(mods, tpd);
+        tpl_find(&l, tpd, 0, 1);
+        tpl_find(&l, mods, 0, 0);
+        if (!l.t) l.t = _strdup("");
+        if (l.n && (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY))) { CreateDirectoryW(tpd, NULL); a = GetFileAttributesW(tpd); }
+        job.folders = l.t;
+    }
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
         fprintf(stderr, "texpacks: no folder " DCME_TEXPACKS_DIR " in mods - nothing to import\n");
         return;
@@ -1236,6 +2154,29 @@ static void texpacks_run(void)
     job.p = paths;
     job.np = np;
     job.rc = 1;
+    /* ⭐ 16.12.2026 (the player: «Надо сделать так, чтобы сторонние моды... поддерживались всеми версиями дисков... при установке
+     * уже указываем образ... и он уже распознан... в игре на самом деле все текстуры одинаковые»): the import read the disc
+     * by itself - the files from the ISO9660 directory, and Dino Crisis only with the boot exe SLUS_009.22. Every PAL disc, the
+     * Japanese ones and Enterity were "not Dino Crisis", a translation that hides its directory (PT-BR) had no rooms, and the
+     * pack was left at once with no window, at every start. Now it gets the files the game itself reads (s_f: from the
+     * directory, or the version's list setup put into the program), "path<TAB>first sector<TAB>bytes", and takes the disc as
+     * the game's. DC_TEXPACKS_GAME_DISC=0 - as before (the import's own reading). */
+    job.files = NULL;
+    if (env_on("DC_TEXPACKS_GAME_DISC", 1) && s_n > 0) {
+        const size_t cap = (size_t)s_n * 80u + 1u;
+        size_t at = 0;
+        char *fl = (char *)malloc(cap);
+        if (fl) {
+            fl[0] = 0;
+            for (i = 0; i < s_n; i++) {
+                const int w = snprintf(fl + at, cap - at, "%s%s\t%u\t%u\n", s_f[i].dir, s_f[i].name, (unsigned)s_f[i].lba,
+                                       (unsigned)s_f[i].size);
+                if (w < 0 || (size_t)w >= cap - at) break;
+                at += (size_t)w;
+            }
+            job.files = fl;
+        }
+    }
     s_tpw.bar = env_on("DC_TEXPACKS_BAR", 1);      /* 07.12 night (2): the bar and the picture in the window */
     InitializeCriticalSection(&s_tpp.cs);
     s_tpp.stage = s_tpp.done = s_tpp.total = 0;
@@ -1246,6 +2187,7 @@ static void texpacks_run(void)
     if (!th) {
         fprintf(stderr, "texpacks: no thread for the import (error %lu) - HD texture packs are not imported\n", GetLastError());
         DeleteCriticalSection(&s_tpp.cs);
+        free(job.files); job.files = NULL;
         return;
     }
     for (;;) {
@@ -1262,6 +2204,7 @@ static void texpacks_run(void)
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
     CloseHandle(th);
+    free(job.files); job.files = NULL;                /* 16.12.2026: the game's list - the thread is gone */
     if (win) DestroyWindow(win);
     if (s_tpw.big) DeleteObject(s_tpw.big);
     if (s_tpw.small) DeleteObject(s_tpw.small);
@@ -1327,6 +2270,7 @@ void dc_mods_init(void *iso_handle)
     char base[MAX_PATH];
     texpacks_run();                               /* new HD texture packs (Third-Party Texture Packs) - before the view */
     view_prepare();                               /* 10.10: пакеты модов - вид data\mods_view */
+    mapcol_load();                                /* 22.12.2026: map screen colors (textures\ui\map\colors.txt) */
     mods_base(base, sizeof base);
     for (int i = 0; i < s_n; i++) s_active += mod_open(&s_f[i], base);
     report_strangers(base);
@@ -1395,7 +2339,6 @@ static void big_table_patch(uint8_t *body)
 static int slus_apply_fp(uint8_t *body, FILE *fp);
 static int slus_apply(uint8_t *body)
 {
-#ifdef _WIN32
     if (s_view_on && s_nvexe > 0) {               /* 10.10: пакеты - правки каждого слоя по порядку (позже - главнее) */
         int ch = 0;
         for (int k = 0; k < s_nvexe; k++) {
@@ -1404,11 +2347,10 @@ static int slus_apply(uint8_t *body)
         }
         return ch;
     }
-#endif
     char base[MAX_PATH], p[MAX_PATH + 64];
     mods_base(base, sizeof base);
     snprintf(p, sizeof p, "%sother\\SLUS_009.22", base);
-    FILE *fp = fopen(p, "rb");
+    FILE *fp = dc_fopen(p, "rb");
     if (!fp) return 0;
     return slus_apply_fp(body, fp);
 }
@@ -1624,7 +2566,7 @@ static uint16_t le16m(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8));
 /* WAV → int16 с чередованием каналов; 8/16/24 бит PCM и 32 бит float; петля из smpl */
 static int wav_load(const char *path, int16_t **out, uint32_t *frames, int *ch, int *rate, int32_t *loop)
 {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = dc_fopen(path, "rb");
     if (!fp) return 0;
     fseek(fp, 0, SEEK_END);
     long n = ftell(fp);
@@ -1913,11 +2855,9 @@ static int xa_scan_file(DiscFile *f, const char *dir)
  * (dc_movie.cpp: (кадр − первый) / 30 с — как выгрузка), показ рисует его кадр. Звук MP4 — на канал XA ролика (первый канал
  * звука в файле), как речь из WAV. DC_MODS_MOVIE=0 — без роликов из mods.
  * ====================================================================================================================== */
-#ifdef _WIN32
 extern int  dc_movie_audio(const wchar_t *path, int16_t **pcm, uint32_t *frames, int *ch, int *rate);
 extern void dc_movie_at(int id, const wchar_t *path, double t);
-#endif
-typedef struct { DiscFile *f; wchar_t path[MAX_PATH]; uint32_t first; } DcMovie;
+typedef struct { DiscFile *f; wchar_t path[MAX_PATH]; uint32_t first; double off; } DcMovie;      /* 28.12.2026: off - where the game's movie starts in the file, s (a title before it) */
 static DcMovie *s_mov;
 static int      s_nmov;
 static int      s_mov_gen;                /* 06.10.2026: растёт на каждом перечитывании — dc_movie.cpp открывает ролик заново */
@@ -1926,7 +2866,6 @@ static void movie_init(const char *base)
 {
     free(s_mov); s_mov = NULL; s_nmov = 0;
     s_mov_gen++;
-#ifdef _WIN32
     if (!env_on("DC_MODS", 1) || !env_on("DC_MODS_MOVIE", 1)) return;
     for (int i = 0; i < s_n; i++) {
         DiscFile *f = &s_f[i];
@@ -1937,7 +2876,8 @@ static void movie_init(const char *base)
         if (dot) *dot = 0;
         char p[MAX_PATH + 96];
         snprintf(p, sizeof p, "%smovie\\%s\\%s.mp4", base, stem, stem);
-        const uint64_t stp = file_stamp(p);
+        uint64_t stp = file_stamp(p);
+        for (int x = 1; !stp && any_on() && k_vx_movie[x]; x++) { snprintf(p, sizeof p, "%smovie\\%s\\%s.%ls", base, stem, stem, k_vx_movie[x]); stp = file_stamp(p); }      /* 28.12.2026: other kinds of video files */
         if (!stp) continue;
         uint32_t first = 0xFFFFFFFFu;                      /* номер первого кадра: заголовок первого видеосектора */
         uint8_t u[2048];
@@ -1953,6 +2893,12 @@ static void movie_init(const char *base)
         /* 18.10.2026: путь целиком из корня mods (GetModuleFileNameA - кодировка ANSI) и имени файла диска (латиница):
          * переводится как ANSI. Как UTF-8 он ломался на русских буквах в пути к игре - ролик молча не находился. */
         MultiByteToWideChar(CP_ACP, 0, p, -1, m->path, MAX_PATH);
+        m->off = 0;
+        if (any_on()) {                           /* 28.12.2026: known since the view was made (vmovies_put) */
+            const wchar_t *one = m->path; int mv = -1; double off = 0; float df = 0;
+            dc_movie_tell(vmovies_kept(), &one, 1, &mv, &off, &df);
+            if (mv >= 0 && !_stricmp(dc_movie_stem(mv), stem)) m->off = off;
+        }
         /* звук: дорожка MP4 на первый канал XA ролика */
         int nxa_before = s_nxa;
         if (env_on("DC_MODS_AUDIO", 1)) {
@@ -1977,6 +2923,10 @@ static void movie_init(const char *base)
                     int16_t *pcm = NULL; uint32_t fr = 0; int ch = 0, sr = 0;
                     if (dc_movie_audio(m->path, &pcm, &fr, &ch, &sr) && fr) st = pcm_convert(pcm, fr, ch, sr, 2, rate, &of);
                     free(pcm);
+                    if (st && m->off > 0) {        /* 28.12.2026: the title before the movie is left out of the sound too */
+                        const uint32_t cut = (uint32_t)(m->off * rate);
+                        if (cut < of) { memmove(st, st + (size_t)cut * 2u, (size_t)(of - cut) * 2u * sizeof *st); of -= cut; }
+                    }
                 }
                 DcXa *nx = st ? (DcXa *)realloc(s_xa, (size_t)(s_nxa + 1) * sizeof *nx) : NULL;
                 if (nx) {
@@ -1994,33 +2944,25 @@ static void movie_init(const char *base)
         fprintf(stderr, "mods: movie\\%s\\%s.mp4 - instead of %s (first frame %u, sound %s)\n", stem, stem, f->name, first,
                 s_nxa > nxa_before ? "from the MP4" : "the game's");
     }
-#else
-    (void)base;
-#endif
 }
 
 /* сектор данных прочитан приводом (cdrom.c): видеосектор подменённого ролика — время его кадра в dc_movie.cpp */
 void dc_mods_movie_sector(uint32_t lba, const uint8_t *u)
 {
-#ifdef _WIN32
     if (!s_nmov || !u || u[0] != 0x60 || u[1] != 0x01 || u[2] != 0x01 || u[3] != 0x80) return;
     for (int i = 0; i < s_nmov; i++) {
         const DcMovie *m = &s_mov[i];
         if (lba < m->f->lba || lba >= m->f->lba + m->f->nsec) continue;
         const uint32_t fr = (uint32_t)(u[8] | (u[9] << 8) | (u[10] << 16) | ((uint32_t)u[11] << 24));
-        dc_movie_at(i + s_mov_gen * 4096, m->path, fr >= m->first ? (double)(fr - m->first) / 30.0 : 0.0);
+        dc_movie_at(i + s_mov_gen * 4096, m->path, (fr >= m->first ? (double)(fr - m->first) / 30.0 : 0.0) + m->off);
         return;
     }
-#else
-    (void)lba; (void)u;
-#endif
 }
 
 /* таблицы звуков пусты (audio_movie_load отдала прежние в список keep) */
 static void audio_init(const char *base)
 {
     if (!env_on("DC_MODS", 1) || !env_on("DC_MODS_AUDIO", 1)) return;
-#ifdef _WIN32
     static const char *const se_groups[] = {"sound\\se\\room", "sound\\se\\door", "sound\\se\\weapon", "sound\\se\\common", "sound\\bgm"};
     int nsmp = 0, nxa = 0, nsong = 0;
     for (size_t g = 0; g < sizeof se_groups / sizeof se_groups[0]; g++) {
@@ -2063,9 +3005,6 @@ static void audio_init(const char *base)
         FindClose(h);
     }
     if (nsmp || nxa || nsong) fprintf(stderr, "mods: sounds from WAV - %d samples, %d XA channels, %d songs\n", nsmp, nxa, nsong);
-#else
-    (void)base;
-#endif
 }
 
 /* звуки WAV и ролики MP4 (06.10.2026: и снова, при подхвате на лету): декодированное прежде — в список keep, таблицы — заново
@@ -2338,8 +3277,9 @@ void dc_mods_cooked(uint32_t lba, uint8_t *buf)
  * ====================================================================================================================== */
 enum { RL_FILES = 1, RL_EXE = 2, RL_MESH = 4, RL_TEX = 8, RL_SND = 16, RL_MOV = 32, RL_VIEW = 64 };
 #define RL_ALL (RL_FILES | RL_EXE | RL_MESH | RL_TEX | RL_SND | RL_MOV | RL_VIEW)
-#ifdef _WIN32
 static volatile LONG     s_live_mask;          /* изменения ждут простоя привода */
+static volatile LONG     s_live_force;         /* 13.12.2026: the view is asked for at once (a mode on or off, main.cpp) */
+static volatile LONG     s_reload_gen;         /* 13.12.2026: reloads done (the title waits for the view of a mode) */
 static volatile LONGLONG s_data_tick;          /* когда привод последний раз читал файл данных (не XA / STR) */
 static int               s_live;               /* сторож запущен */
 static char              s_live_base[MAX_PATH];
@@ -2360,11 +3300,43 @@ static LONG live_cat(const WCHAR *top)
     return -1;
 }
 
+/* ⭐ 15.12.2026 (студия S146; игрок на её вопрос «передать главной сессии правку игры, чтобы PNG из characters\ и
+ * rooms\ подхватывались сразу?» - «Да, передай»): картинка (.png) в rooms, doors, characters, items, weapons (и в них же внутри
+ * пакета), поправленная на месте в другой программе, будила только файлы и модели. Перечитать PNG со сменившейся меткой умеет
+ * только dcvk_mods_reload (RL_TEX: textures\index.txt и screens\index.txt заново, декодируются только изменившиеся картинки) -
+ * и до новой записи index.txt игра показывала прежнюю картинку. Теперь такой PNG будит и текстуры. Сторож Linux глубже второго
+ * уровня отдаёт поддерево одной строкой «...\*» - у этих категорий тоже. DC_MODS_LIVE_PNG=0 - как было */
+static int live_png_tex(const WCHAR *n, int len)
+{
+    static int on = -1;                            /* один поток-сторож */
+    if (on < 0) { const char *e = getenv("DC_MODS_LIVE_PNG"); on = (e && *e == '0') ? 0 : 1; }
+    if (!on) return 0;
+    if (len >= 2 && n[len - 1] == L'*' && n[len - 2] == L'\\') return 1;   /* Linux: всё поддерево папки */
+    if (len >= 4 && !_wcsnicmp(n + len - 4, L".png", 4)) return 1;
+    /* 25.12.2026 (GitHub #43): face_<id>.json - a mod's contours of a face, read with the pictures (gpu_vk_facehd.inl) */
+    int k = len;
+    while (k > 0 && n[k - 1] != L'\\') k--;
+    return len - k >= 11 && !_wcsnicmp(n + k, L"face_", 5) && !_wcsnicmp(n + len - 5, L".json", 5);
+}
+
 /* путь изменённого файла от папки mods -> что перечитать. 10.10: RL_VIEW - с пакетами вид собран из ссылок на файлы mods
  * (новый или удалённый файл - пересобрать вид); путь внутри пакета (mods\<пакет>\<категория>\...) будит свою категорию */
 static LONG live_bits(const WCHAR *n, int len)
 {
     int k = 0;
+    if (any_on() && len > 0 && len < VP) {         /* 28.12.2026: a movie anywhere; a mod inside other folders */
+        WCHAR w[VP];
+        memcpy(w, n, (size_t)len * sizeof(WCHAR)); w[len] = 0;
+        if (vext_in(w, k_vx_movie) && !wcschr(wcsrchr(w, L'.'), L'\\')) return RL_VIEW | RL_FILES | RL_MOV;
+        int at = 0, lev = 0;
+        for (int i = 0; i <= len; i++) {
+            if (i < len && w[i] != L'\\') continue;
+            if (i < len) w[i] = 0;
+            if (lev >= 2 && i < len) { const LONG c = live_cat(w + at); if (c >= 0) return c | RL_VIEW | (((c & RL_MESH) && live_png_tex(n, len)) ? RL_TEX : 0); }
+            else if (lev < 2 && i < len && live_cat(w + at) >= 0) break;      /* the game's own folder at the top of mods or of a mod: below, as before */
+            at = i + 1; lev++;
+        }
+    }
     while (k < len && n[k] != L'\\') k++;
     if (k == len) {                                /* файл в самой папке mods */
         if (len == 9 && !_wcsnicmp(n, L"names.txt", 9)) return RL_MESH | RL_VIEW;
@@ -2376,7 +3348,7 @@ static LONG live_bits(const WCHAR *n, int len)
     memcpy(top, n, (size_t)k * sizeof(WCHAR));
     top[k] = 0;
     const LONG c = live_cat(top);
-    if (c >= 0) return c | RL_VIEW;
+    if (c >= 0) return c | RL_VIEW | (((c & RL_MESH) && live_png_tex(n, len)) ? RL_TEX : 0);   /* 15.12.2026: live_png_tex */
     /* 10.10: пакет: сама папка (появилась, пропала) - всё; mod.json и прочее о пакете - ничего; категория внутри - её */
     const WCHAR *r = n + k + 1;
     const int rl = len - k - 1;
@@ -2395,7 +3367,21 @@ static LONG live_bits(const WCHAR *n, int len)
     memcpy(cat, r, (size_t)k2 * sizeof(WCHAR));
     cat[k2] = 0;
     const LONG c2 = live_cat(cat);
-    return (c2 >= 0 ? c2 : 0) | RL_VIEW;
+    return (c2 >= 0 ? (c2 | (((c2 & RL_MESH) && live_png_tex(n, len)) ? RL_TEX : 0)) : 0) | RL_VIEW;   /* 15.12.2026: live_png_tex */
+}
+
+#ifdef _WIN32
+/* 25.12.2026: a whole folder dragged into mods or out of it on the same disk is ONE notice with the name of the folder and not a word of what is inside: it was not seen until the next change. A folder of the
+ * game's own (characters ...) - everything is read again; any other entry - the list of the packages is looked over, and if it is not the same, everything */
+static LONG live_moved(const WCHAR *n, int len)
+{
+    WCHAR top[96];
+    if (len <= 0 || len >= 96 || n[0] == L'.') return 0;
+    for (int i = 0; i < len; i++) if (n[i] == L'\\') return 0;
+    memcpy(top, n, (size_t)len * sizeof(WCHAR));
+    top[len] = 0;
+    const LONG c = live_cat(top);
+    return c > 0 ? RL_ALL : c < 0 ? RL_VIEW : 0;
 }
 
 static DWORD WINAPI live_thread(LPVOID unused)
@@ -2439,7 +3425,8 @@ static DWORD WINAPI live_thread(LPVOID unused)
         const uint8_t *p = (const uint8_t *)buf;
         for (;;) {
             const FILE_NOTIFY_INFORMATION *fi = (const FILE_NOTIFY_INFORMATION *)p;
-            const LONG b = live_bits(fi->FileName, (int)(fi->FileNameLength / sizeof(WCHAR)));
+            LONG b = live_bits(fi->FileName, (int)(fi->FileNameLength / sizeof(WCHAR)));
+            if (!b && fi->Action != FILE_ACTION_MODIFIED) b = live_moved(fi->FileName, (int)(fi->FileNameLength / sizeof(WCHAR)));
             if (b) { pend |= b; last = GetTickCount64(); }
             if (!fi->NextEntryOffset) break;
             p += fi->NextEntryOffset;
@@ -2449,11 +3436,144 @@ static DWORD WINAPI live_thread(LPVOID unused)
     CloseHandle(dir);
     return 0;
 }
+
+#else
+/* 17.11.2026: Linux - no ReadDirectoryChangesW. The watcher takes a fingerprint (names, sizes, times) of every entry of the
+ * first two levels of mods (a deeper folder counts as one entry: its whole subtree) once a second; what differs goes
+ * through live_bits like a Windows notice, and 0.7 s without new changes hands the mask over, as above. */
+typedef struct { char rel[320]; uint64_t fp; } LiveFp;
+
+static uint64_t live_fnv(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
+    return h;
+}
+
+static uint64_t stat_fp(const struct stat *st)
+{
+    uint64_t v[3] = { (uint64_t)st->st_size, (uint64_t)st->st_mtime, (uint64_t)st->st_mode };
+    return live_fnv(0xCBF29CE484222325ull, v, sizeof v);
+}
+
+static uint64_t tree_fp(const char *dir, int depth)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    DIR *d = opendir(dir);
+    if (!d) return h;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+        char p[MAX_PATH];
+        snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        const uint64_t e = S_ISDIR(st.st_mode) && depth < 16 ? tree_fp(p, depth + 1) : stat_fp(&st);
+        h ^= live_fnv(e, de->d_name, strlen(de->d_name));   /* xor: the order readdir gives does not matter */
+    }
+    closedir(d);
+    return h;
+}
+
+static void fp_add(LiveFp **v, int *n, int *cap, const char *rel, uint64_t fp)
+{
+    if (*n == *cap) {
+        const int nc = *cap ? *cap * 2 : 256;
+        LiveFp *nv = (LiveFp *)realloc(*v, (size_t)nc * sizeof *nv);
+        if (!nv) return;
+        *v = nv; *cap = nc;
+    }
+    snprintf((*v)[*n].rel, sizeof (*v)[*n].rel, "%s", rel);
+    (*v)[*n].fp = fp;
+    (*n)++;
+}
+
+/* rel as live_bits wants it: "T" a file in mods, "T\\C" a file in a folder, "T\\C\\*" something inside folder C */
+static int live_snapshot(const char *root, LiveFp **out, int *cap)
+{
+    int n = 0;
+    DIR *d = opendir(root);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+        char p[MAX_PATH], rel[320];
+        snprintf(p, sizeof p, "%s/%s", root, de->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (!S_ISDIR(st.st_mode)) { fp_add(out, &n, cap, de->d_name, stat_fp(&st)); continue; }
+        DIR *d2 = opendir(p);
+        if (!d2) continue;
+        struct dirent *e2;
+        while ((e2 = readdir(d2)) != NULL) {
+            if (e2->d_name[0] == '.' && (!e2->d_name[1] || (e2->d_name[1] == '.' && !e2->d_name[2]))) continue;
+            char p2[MAX_PATH];
+            snprintf(p2, sizeof p2, "%s/%s", p, e2->d_name);
+            struct stat s2;
+            if (stat(p2, &s2) != 0) continue;
+            if (S_ISDIR(s2.st_mode)) {
+                snprintf(rel, sizeof rel, "%s\\%s\\*", de->d_name, e2->d_name);
+                fp_add(out, &n, cap, rel, tree_fp(p2, 0));
+            } else {
+                snprintf(rel, sizeof rel, "%s\\%s", de->d_name, e2->d_name);
+                fp_add(out, &n, cap, rel, stat_fp(&s2));
+            }
+        }
+        closedir(d2);
+    }
+    closedir(d);
+    return n;
+}
+
+static LONG live_rel_bits(const char *rel)
+{
+    WCHAR w[340];
+    const int n = MultiByteToWideChar(CP_UTF8, 0, rel, -1, w, 340);
+    return n > 1 ? live_bits(w, n - 1) : 0;
+}
+
+static LONG live_diff(const LiveFp *a, int na, const LiveFp *b, int nb)
+{
+    LONG bits = 0;
+    for (int i = 0; i < nb; i++) {                 /* new or changed */
+        int k = 0;
+        while (k < na && strcmp(a[k].rel, b[i].rel)) k++;
+        if (k == na || a[k].fp != b[i].fp) bits |= live_rel_bits(b[i].rel);
+    }
+    for (int k = 0; k < na; k++) {                 /* gone */
+        int i = 0;
+        while (i < nb && strcmp(a[k].rel, b[i].rel)) i++;
+        if (i == nb) bits |= live_rel_bits(a[k].rel);
+    }
+    return bits;
+}
+
+static void *live_thread(void *unused)
+{
+    (void)unused;
+    char root[MAX_PATH];
+    dc_posix_path(s_live_base, root, sizeof root);
+    LiveFp *was = NULL, *now = NULL;
+    int cw = 0, cn = 0;
+    int nw = live_snapshot(root, &was, &cw);
+    LONG pend = 0;
+    ULONGLONG last = 0;
+    for (;;) {
+        Sleep(pend ? 250 : 1000);
+        const int nn = live_snapshot(root, &now, &cn);
+        const LONG b = live_diff(was, nw, now, nn);
+        LiveFp *t = was; was = now; now = t;
+        int tc = cw; cw = cn; cn = tc;
+        nw = nn;
+        if (b) { pend |= b; last = GetTickCount64(); continue; }
+        if (pend && GetTickCount64() - last >= 700) { InterlockedOr(&s_live_mask, pend); pend = 0; }
+    }
+    return NULL;
+}
 #endif
 
 static void live_start(const char *base)
 {
-#ifdef _WIN32
     if (s_live || !env_on("DC_MODS_LIVE", 1)) return;
     snprintf(s_live_base, sizeof s_live_base, "%s", base);
     const size_t n = strlen(s_live_base);
@@ -2463,46 +3583,53 @@ static void live_start(const char *base)
         fprintf(stderr, "mods: no folder %s - nothing to watch\n", s_live_base);
         return;
     }
+#ifdef _WIN32
     HANDLE t = CreateThread(NULL, 0, live_thread, NULL, 0, NULL);
     if (!t) return;
     SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
     CloseHandle(t);
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, live_thread, NULL) != 0) return;
+    pthread_detach(t);
+#endif
     s_live = 1;
     fprintf(stderr, "mods: changes in the mods folder are picked up while the game runs (DC_MODS_LIVE=0 - off)\n");
-#else
-    (void)base;
-#endif
 }
 
 /* сектор прочитан приводом (cdrom.c): файл данных — подхват подождёт, пока игра не дочитает его (поток XA / STR — не ждёт) */
 void dc_mods_note_read(uint32_t lba)
 {
-#ifdef _WIN32
     if (!s_live) return;
     const DiscFile *f = find(dc_mods_virtual_home(lba));
     if (f && f->stream) return;
     s_data_tick = (LONGLONG)GetTickCount64();
-#else
-    (void)lba;
-#endif
 }
 
 int dc_mods_changed(void)
 {
-#ifdef _WIN32
     if (!s_live_mask) return 0;                    /* обычный случай: одно чтение */
+    if (s_live_force) return 1;                    /* 13.12.2026: a mode on or off - not waiting for the drive's quiet */
     return GetTickCount64() - (ULONGLONG)s_data_tick >= 500u;
-#else
-    return 0;
-#endif
 }
+
+/* 13.12.2026 (modes): build the view again at the drive's next idle moment (cdrom.c) - a mode went on or off; 0 - mods are off
+ * (DC_MODS=0), nothing to wait for. dc_mods_reload_gen() grows by one with every reload done. */
+int dc_mods_request_view(void)
+{
+    if (!env_on("DC_MODS", 1)) return 0;
+    InterlockedOr(&s_live_mask, RL_VIEW);
+    InterlockedExchange(&s_live_force, 1);
+    return 1;
+}
+
+unsigned dc_mods_reload_gen(void) { return (unsigned)s_reload_gen; }
 
 /* файлы игры, чей мод изменился (размер или время), появился или исчез, открываются заново; остальные не трогаются.
  * *big — у большой комнаты поменялись сектора или размер (запись таблицы файлов в RAM) */
 static int files_rescan(const char *base, int *big)
 {
     *big = 0;
-#ifdef _WIN32
     typedef struct { const char *cat; char name[32]; uint64_t stamp; } Seen;
     Seen *sv = NULL;
     int ns = 0, cs = 0;
@@ -2547,15 +3674,11 @@ static int files_rescan(const char *base, int *big)
     s_active = 0;
     for (int i = 0; i < s_n; i++) if (s_f[i].mode != M_NONE) s_active++;
     return changed;
-#else
-    (void)base;
-    return 0;
-#endif
 }
 
 void dc_mods_reload(void)
 {
-#ifdef _WIN32
+    InterlockedExchange(&s_live_force, 0);
     LONG m = InterlockedExchange(&s_live_mask, 0);
     if (!m) return;
     const ULONGLONG t0 = GetTickCount64();
@@ -2576,12 +3699,15 @@ void dc_mods_reload(void)
     if (m & RL_MESH) { extern void dc_meshrep_reload(const char *mods); dc_meshrep_reload(base); }
     if (m & RL_FILES) { extern void dc_poly_opaque_dirty(void); dc_poly_opaque_dirty(); }   /* 13.11: пометки Opaque студии - заново (pt_renderer.c) */
     if (m & RL_TEX) { extern void dcvk_mods_reload(void); dcvk_mods_reload(); }
+    if (m & RL_TEX) mapcol_load();               /* 22.12.2026: map screen colors */
     fprintf(stderr, "mods: picked up on the fly:%s%s%s%s%s%s%s - %d game file(s) changed, %u ms\n",
             (s_view_on && (m & RL_VIEW)) ? " packages" : "",
             (m & RL_FILES) ? " files" : "", (m & RL_EXE) ? " program" : "", (m & RL_MESH) ? " meshes" : "",
             (m & RL_TEX) ? " textures" : "", (m & RL_SND) ? " sounds" : "", (m & RL_MOV) ? " movies" : "", nf,
             (unsigned)(GetTickCount64() - t0));
-#endif
+    if (m & (RL_VIEW | RL_FILES | RL_MESH)) dc_store_mods_changed();      /* 25.12.2026: before the generation grows - whoever waits for it finds the new files */
+    InterlockedIncrement(&s_reload_gen);
+    dc_mods_layers_preload();
 }
 
 /* ======================================================================================================================
@@ -2666,7 +3792,11 @@ uint8_t *dc_mods_game_file(const char *stem, const char *ext, uint32_t *n)
 {
     DiscFile *f = (stem && ext && n && s_iso) ? find_stem(stem, ext) : NULL;
     if (!f) return NULL;
+#ifdef DCME_RELEASE   /* ME 1.09 room edits: a room of the program is read like a file of the mods */
+    const int big = s_active && f->mode == M_DATA && f->vnsec && (f->fp || f->mem);
+#else
     const int big = s_active && f->mode == M_DATA && f->vnsec && f->fp;
+#endif
     const uint32_t ns = big ? f->vnsec : f->nsec;
     uint8_t *d = ns ? (uint8_t *)malloc((size_t)ns * 2048u) : NULL;
     if (!d) return NULL;
@@ -2731,6 +3861,52 @@ static uint8_t *rq_block(const uint8_t *d, uint32_t n, uint32_t *bn)
     return NULL;
 }
 
+/* 25.12.2026 (gpu_vk_lampride.inl): the room blocks at the start of the game, for a thread of its own - by handles of its own (the image opened once more, the mod's file opened here): the disc of the
+ * game that runs is not touched. The rooms of the disc; which file of a room is in use (0 - the disc's, else the mod's: its time and size); its block into out (1 MB), how many bytes */
+int dc_mods_room_codes(int *out, int cap)
+{
+    int n = 0;
+    for (int i = 0; i < s_n && n < cap; i++) {
+        const char *q = s_f[i].name; char *e = NULL;
+        if (strlen(q) != 9 || q[0] != 'S' || q[1] != 'T' || _stricmp(q + 5, ".DAT")) continue;
+        const long c = strtol(q + 2, &e, 16); if (e == q + 5 && c > 0) out[n++] = (int)c;
+    }
+    return n;
+}
+unsigned long long dc_mods_room_stamp(int room)
+{
+    char stem[16]; snprintf(stem, sizeof stem, "ST%03X", (unsigned)room);
+    const DiscFile *f = find_stem(stem, ".DAT"); return f && s_active && f->mode == M_DATA ? (unsigned long long)f->stamp : 0ull;
+}
+void *dc_mods_iso_own(void)
+{
+    extern void *iso_open(const char *path); return s_image[0] ? iso_open(s_image) : NULL;
+}
+uint32_t dc_mods_room_block(void *iso, int room, uint8_t *out)
+{
+    char stem[16]; snprintf(stem, sizeof stem, "ST%03X", (unsigned)room);
+    const DiscFile *f = find_stem(stem, ".DAT"); if (!f || !out) return 0;
+    uint8_t *d = NULL; uint32_t n = 0, bn = 0;
+#ifdef DCME_RELEASE   /* ME 1.09 room edits: its block at the start of the game (the lamps that ride with a lift, a boat) */
+    if (s_active && f->mode == M_DATA && f->mem) {
+        if ((d = (uint8_t *)malloc(f->msize)) != NULL) { memcpy(d, f->mem, f->msize); n = (uint32_t)f->msize; }
+    } else
+#endif
+    if (s_active && f->mode == M_DATA) {
+        char base[MAX_PATH], p[MAX_PATH + 64]; mods_base(base, sizeof base); snprintf(p, sizeof p, "%s%s\\%s", base, f->cat, f->name);
+        FILE *fp = open_shared(p); long k = -1;
+        if (fp && fseek(fp, 0, SEEK_END) == 0) k = ftell(fp);
+        if (fp && k > 0 && fseek(fp, 0, SEEK_SET) == 0 && (d = (uint8_t *)malloc((size_t)k)) != NULL) n = (uint32_t)fread(d, 1, (size_t)k, fp);
+        if (fp) fclose(fp);
+    } else if (iso && f->nsec && (d = (uint8_t *)malloc((size_t)f->nsec * 2048u)) != NULL) {
+        n = f->nsec * 2048u;
+        for (uint32_t i = 0; i < f->nsec; i++) if (!iso_read_sector(iso, f->lba + i, d + (size_t)i * 2048u, 2048)) memset(d + (size_t)i * 2048u, 0, 2048);
+    }
+    uint8_t *b = d && n ? rq_block(d, n, &bn) : NULL;
+    if (b) { if (bn > 0x100000u) bn = 0x100000u; memcpy(out, b, bn); } else bn = 0;
+    free(b); free(d); return bn;
+}
+
 uint32_t dc_mods_room_edits_qs(void)
 {
     static int on = -1;
@@ -2777,6 +3953,220 @@ uint32_t dc_mods_room_edits_qs(void)
     }
     free(P); free(D); free(m); free(o);
     return w;
+}
+
+/* ⭐ 14.12.2026 - ORIGINAL LIGHT WITH THE DISC'S LAMPS (the player: «будет опция оригинальный свет... по сути, оригинальный свет
+ * в игре»; GRAPHICS -> Lighting, gpu_vk_raster.cpp dc_light_mode). The game lights Regina and the creatures from the lamp table
+ * of the room block: block header word 0 points at it, the game copies the pointer into ctx+348 when it reads the room and
+ * reads the table through ctx+348 every frame (14.12, ST10D: a pointer written there is taken at once and kept). The Studio's
+ * lamps of a room are that table in the room's file: a grown table is moved to the end of the block (header word 0 points
+ * there, its old place is zeroed), a small edit is made in place. With Lighting: Original the game reads the disc's table:
+ * moved - the disc's table goes back into its old place (zeros in the file there) and ctx+348 points at it; in place - the
+ * disc's bytes over the table. With the other values the file's table again. Only in a room whose file has a mod and whose
+ * table differs from the disc's, only while RAM holds the block of that file (its header) and ctx+348 points at one of the
+ * two tables. Every room, every pack, no lists; a quick load or a door is the same check. DC_LIGHT_ORIG_TABLE=0 - off */
+#define LT_MAXB (36u + 20u * 64u)
+typedef struct {
+    char stem[8];
+    uint32_t key;                                  /* FNV of the RAM block header it was read for */
+    int ok;                                        /* 1 - the file's table differs from the disc's and the disc's has a place */
+    uint32_t da, ma, dn, mn;                       /* offsets in the block (header word 0 of the disc's / the file's), sizes */
+    uint8_t hdr[0x28];                             /* the file's block header */
+    uint8_t dt[LT_MAXB], mt[LT_MAXB], mz[LT_MAXB]; /* the disc's table, the file's table, the file's bytes at the disc's place */
+} LtRoom;
+static LtRoom s_lt;
+static int s_lt_inplace = 0;                       /* the disc's bytes are written over the table in place (room s_lt.stem) */
+
+static uint32_t lt_tsize(const uint8_t *t, uint32_t left)
+{
+    if (left < 36u) return 0;
+    const uint32_t n = (uint32_t)(t[0] | (t[1] << 8)) + (uint32_t)(t[2] | (t[3] << 8));
+    const uint32_t sz = 36u + 20u * n;
+    return (n <= 64u && sz <= left) ? sz : 0;
+}
+
+static void lt_read(const char *stem, uint32_t key)
+{
+    memset(&s_lt, 0, sizeof s_lt);
+    snprintf(s_lt.stem, sizeof s_lt.stem, "%s", stem);
+    s_lt.key = key;
+    s_lt_inplace = 0;
+    DiscFile *f = find_stem(stem, ".DAT");
+    if (!f || f->mode == M_NONE) return;                     /* no mod of this room: the disc's table */
+    uint32_t nm = 0, np = 0, nd = 0;
+    uint8_t *m = dc_mods_game_file(stem, ".DAT", &nm);
+    uint8_t *o = (uint8_t *)malloc((size_t)f->nsec * 2048u);
+    if (o)
+        for (uint32_t i = 0; i < f->nsec; i++)
+            if (!iso_read_sector(s_iso, f->lba + i, o + (size_t)i * 2048u, 2048)) memset(o + (size_t)i * 2048u, 0, 2048);
+    uint8_t *P = m ? rq_block(m, nm, &np) : NULL, *D = o ? rq_block(o, f->nsec * 2048u, &nd) : NULL;
+    if (P && D) {
+        const uint32_t da = le32(D) - 0x80100000u, ma = le32(P) - 0x80100000u;
+        const uint32_t dn = da < nd ? lt_tsize(D + da, nd - da) : 0u, mn = ma < np ? lt_tsize(P + ma, np - ma) : 0u;
+        if (dn && mn && da + dn <= np && (dn != mn || memcmp(D + da, P + ma, dn) != 0)) {
+            int place = 1;
+            if (da != ma) {                                  /* moved: its old place is free in the file, apart from the new one */
+                for (uint32_t i = 0; i < dn && place; i++) if (P[da + i]) place = 0;
+                if (da < ma + mn && ma < da + dn) place = 0;
+            } else if (dn > mn) place = 0;                   /* in place: the disc's table fits into the file's */
+            if (place) {
+                s_lt.ok = 1; s_lt.da = da; s_lt.ma = ma; s_lt.dn = dn; s_lt.mn = mn;
+                memcpy(s_lt.hdr, P, 0x28u);
+                memcpy(s_lt.dt, D + da, dn); memcpy(s_lt.mt, P + ma, mn); memcpy(s_lt.mz, P + da, dn);
+            } else fprintf(stderr, "light: %s - the disc's lamp table has no free place in the block of the room's file, "
+                                   "Original keeps the file's lamps\n", stem);
+        }
+    }
+    free(P); free(D); free(m); free(o);
+}
+
+/* 29.12.2026 (Lighting: Shadows Only): the lamps of the room's file while the game reads the disc's (the tick below with 0) - pt_renderer.c glamp_read. at - where the game's pointer stands; NULL - one table for both. What the game has
+ * changed in its table since it was read (a lamp put out, another colour, the common light) goes over to the same lamp of the file: by its set and its number in the set */
+const uint8_t *dc_light_table_file(uint32_t at)
+{
+    static uint8_t t[LT_MAXB];
+    const uint8_t *ram = memory_get_ram_ptr();
+    if (!s_lt.ok || !ram || at != 0x100000u + s_lt.da || (s_lt.da == s_lt.ma && !s_lt_inplace)) return NULL;
+    const uint8_t *now = ram + at, *d = s_lt.dt;
+    if (memcmp(ram + 0x100000u, s_lt.hdr, 0x28u) || memcmp(now, d, 4)) return NULL;
+    const uint32_t d1 = d[0] | (d[1] << 8), d2 = d[2] | (d[3] << 8), m1 = s_lt.mt[0] | (s_lt.mt[1] << 8), m2 = s_lt.mt[2] | (s_lt.mt[3] << 8);
+    memcpy(t, s_lt.mt, s_lt.mn);
+    for (uint32_t q = 4; q < 36u; q++) if (now[q] != d[q]) t[q] = now[q];
+    for (uint32_t i = 0; i < d1 + d2; i++) {
+        const uint32_t k = i < d1 ? i : i - d1, o = 36u + 20u * i, m = 36u + 20u * (i < d1 ? k : m1 + k);
+        if (k < (i < d1 ? m1 : m2) && memcmp(now + o, d + o, 4)) memcpy(t + m, now + o, 4);
+    }
+    return t;
+}
+
+/* 29.12.2026. His words (the bot's run of the Original type, the boat ST612): "the weapon cases on the boat turn wrongly: they turn, but with the transform of the modern mode". The case there is a piece of the room its script spins by itself, and the room's file
+ * of the Studio lays it flat on its place for the Modern view (another place, another height, turned on its side): in the Original view the same turn of the script made it tumble. A piece the script spins inside a zone of an item stands by the file in use with
+ * Item View Modern and by the disc's file with Original: the place and the turn of its CREATE in the script, and of the piece itself if it stands already. Read once for a room; every room, no lists. DC_ITEM_ORIG_DISC=0 - by the file in use always, as before */
+typedef struct { uint32_t gp, pc; int16_t at[3]; uint8_t slot, cam; } DcRoomMade;      /* pt_renderer.c */
+int dc_room_script_made(const uint8_t *m, int room, DcRoomMade *out, int cap, uint8_t *moved);
+int dc_room_script_spun(const uint8_t *m, uint8_t *how);
+int dc_room_script_item_at(const uint8_t *m, int x, int z);
+typedef struct { uint32_t pc, gp; uint8_t slot, how; int16_t d[6], m[6]; } ItPiece;      /* where its CREATE is in the block, whose; the axes it is spun about; place and turn: the disc's, the file's */
+static struct { char stem[8]; uint32_t key; int n, now; uint8_t hdr[0x28]; ItPiece p[24]; } s_itd;
+static void it_read(const char *stem, uint32_t key, int room)
+{
+    memset(&s_itd, 0, sizeof s_itd); snprintf(s_itd.stem, sizeof s_itd.stem, "%s", stem); s_itd.key = key; s_itd.now = -1;
+    DiscFile *f = find_stem(stem, ".DAT");
+    if (!f || f->mode == M_NONE) return;                     /* no mod of this room: the disc's pieces */
+    uint32_t nm = 0, np = 0, nd = 0;
+    uint8_t *m = dc_mods_game_file(stem, ".DAT", &nm), *o = (uint8_t *)malloc((size_t)f->nsec * 2048u);
+    if (o) for (uint32_t i = 0; i < f->nsec; i++) if (!iso_read_sector(s_iso, f->lba + i, o + (size_t)i * 2048u, 2048)) memset(o + (size_t)i * 2048u, 0, 2048);
+    uint8_t *P = m ? rq_block(m, nm, &np) : NULL, *D = o ? rq_block(o, f->nsec * 2048u, &nd) : NULL;
+    uint8_t *mp = P ? (uint8_t *)calloc(1, 0x200000u) : NULL, *md = D ? (uint8_t *)calloc(1, 0x200000u) : NULL;
+    if (mp && md) {
+        memcpy(mp + 0x100000u, P, np < 0x100000u ? np : 0x100000u); memcpy(md + 0x100000u, D, nd < 0x100000u ? nd : 0x100000u); memcpy(s_itd.hdr, P, 0x28u);
+        static DcRoomMade A[512], B[512]; uint8_t mv[64], how[64];
+        const int na = dc_room_script_spun(md, how) ? dc_room_script_made(md, room, A, 512, mv) : 0, nb = na ? dc_room_script_made(mp, room, B, 512, mv) : 0;
+        for (int i = 0; i < nb && s_itd.n < 24; i++) {
+            if (B[i].slot >= 36 || !how[B[i].slot]) continue;
+            int k = 0, j = 0; for (int q = 0; q < i; q++) k += B[q].slot == B[i].slot && B[q].gp == B[i].gp;      /* the same command of the disc's: the k-th of this slot and group */
+            for (; j < na; j++) if (A[j].slot == B[i].slot && A[j].gp == B[i].gp && !k--) break;
+            if (j >= na || !memcmp(mp + B[i].pc + 12u, md + A[j].pc + 12u, 12) || !dc_room_script_item_at(md, A[j].at[0], A[j].at[2])) continue;
+            ItPiece *t = &s_itd.p[s_itd.n++]; t->pc = B[i].pc - 0x100000u; t->gp = B[i].gp; t->slot = B[i].slot; t->how = how[B[i].slot];
+            memcpy(t->d, md + A[j].pc + 12u, 12); memcpy(t->m, mp + B[i].pc + 12u, 12);
+            fprintf(stderr, "item view: %s slot %d grp %06X, spun by the script in the zone of an item: the disc has it at %d %d %d turned %d %d %d, the mod's file at %d %d %d turned %d %d %d - Original goes by the disc's (DC_ITEM_ORIG_DISC=0 - as before)\n",
+                    stem, t->slot, t->gp, t->d[0], t->d[1], t->d[2], t->d[3], t->d[4], t->d[5], t->m[0], t->m[1], t->m[2], t->m[3], t->m[4], t->m[5]);
+        }
+    }
+    free(mp); free(md); free(P); free(D); free(m); free(o);
+}
+void dc_items_disc_tick(int orig)      /* main.cpp dc_items_tick, once a frame, before the items of the Modern view are laid */
+{
+    static int on = -1; if (on < 0) on = env_on("DC_ITEM_ORIG_DISC", 1);
+    uint8_t *ram = memory_get_ram_ptr(); const uint8_t *sp = memory_get_scratchpad_ptr();
+    if (!on || !ram || !sp || !s_iso || !s_active || ram[0xB7878] != 3) return;
+    const uint32_t ctx = le32(sp) & 0x1FFFFFu; if (ctx < 0x10000u || ctx + 0x9000u > 0x200000u) return;
+    uint8_t *R = ram + 0x100000u; const int room = ((int)ram[0xC12F1] << 8) | ram[0xC12F0]; char stem[16];
+    uint32_t key = 0x811C9DC5u; for (uint32_t i = 0; i < 0x28u; i++) key = (key ^ R[i]) * 16777619u;
+    snprintf(stem, sizeof stem, "ST%03X", (unsigned)room);
+    if (key != s_itd.key || strcmp(stem, s_itd.stem)) it_read(stem, key, room);
+    if (!s_itd.n || memcmp(R, s_itd.hdr, 0x28u)) return;
+    int put = 0;
+    for (int i = 0; i < s_itd.n; i++) {
+        const ItPiece *t = &s_itd.p[i]; const int16_t *want = orig ? t->d : t->m, *other = orig ? t->m : t->d;
+        uint8_t *q = R + t->pc + 12u; if (!memcmp(q, other, 12)) { memcpy(q, want, 12); put++; } else if (memcmp(q, want, 12)) continue;      /* neither: somebody else's */
+        uint8_t *e = ram + ctx + 0x7CDCu + 136u * t->slot; if (!(e[48] & 1) || (le32(e + 60) & 0x1FFFFFu) != t->gp) continue;
+        int16_t p[3], r[3]; memcpy(p, e + 32, 6); memcpy(r, e + 40, 6);
+        int so = !memcmp(p, other, 6), sw = !memcmp(p, want, 6);      /* the piece that stands: by its place and by the turn about the axes the script does not spin it about */
+        for (int k = 0; k < 3; k++) if (!(t->how & (1 << k))) { so &= ((r[k] - other[3 + k]) & 4095) == 0; sw &= ((r[k] - want[3 + k]) & 4095) == 0; }
+        if (!so || sw) continue;
+        for (int k = 0; k < 3; k++) r[k] = (int16_t)(r[k] + want[3 + k] - other[3 + k]);
+        memcpy(e + 32, want, 6); memcpy(e + 40, r, 6); put++;
+    }
+    if (put && s_itd.now != orig) { s_itd.now = orig; static long n = 0; if (++n <= 40) fprintf(stderr, "item view: %s - the pieces of the items stand by %s\n", stem, orig ? "the disc's file (Original)" : "the mod's file (Modern)"); }
+}
+
+void dc_light_table_tick(int mode)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = env_on("DC_LIGHT_ORIG_TABLE", 1);
+        fprintf(stderr, "light: Lighting Original - Regina and the creatures lit by the lamps of the disc's room, not of its "
+                        "mod: %s (DC_LIGHT_ORIG_TABLE=0 off)\n", on ? "on" : "off");
+    }
+    uint8_t *ram = memory_get_ram_ptr();
+    const uint8_t *sp = memory_get_scratchpad_ptr();
+    if (!on || !ram || !sp || !s_iso || !s_active) return;
+    if (ram[0xB7878] != 3) return;                           /* the world (not a door, a load, a menu) */
+    const uint32_t ctx = le32(sp) & 0x1FFFFFu;
+    if (ctx < 0x10000u || ctx + 352u > 0x200000u) return;
+    uint8_t *R = ram + 0x100000u;
+    const uint32_t p = le32(ram + ctx + 348u);
+    if (mode != 0 && p == le32(R) && !s_lt_inplace) return;  /* the game's own table and nothing written: nothing to do */
+    char stem[16];
+    snprintf(stem, sizeof stem, "ST%03X", ((unsigned)ram[0xC12F1] << 8) | ram[0xC12F0]);
+    uint32_t key = 0x811C9DC5u;
+    for (uint32_t i = 0; i < 0x28u; i++) key = (key ^ R[i]) * 16777619u;
+    if (strcmp(stem, s_lt.stem) || key != s_lt.key) lt_read(stem, key);
+    if (!s_lt.ok || memcmp(R, s_lt.hdr, 0x28u)) return;
+    const uint32_t DA = 0x80100000u + s_lt.da, MA = 0x80100000u + s_lt.ma;
+    uint8_t *rd = R + s_lt.da;
+    int now = -1;                                            /* 0 - the disc's lamps now, 1 - the file's */
+    if (s_lt.da != s_lt.ma) {
+        if (mode == 0) {
+            if (p != MA && p != DA) return;                  /* the pointer is somebody else's */
+            if (memcmp(rd, s_lt.dt, s_lt.dn)) {
+                if (memcmp(rd, s_lt.mz, s_lt.dn)) return;    /* the place holds other bytes now: leave it */
+                memcpy(rd, s_lt.dt, s_lt.dn);
+            }
+            if (p != DA) { volatile uint32_t *w = (volatile uint32_t *)(ram + ctx + 348u); *w = DA; }
+            now = 0;
+        } else {
+            if (p != DA) return;
+            { volatile uint32_t *w = (volatile uint32_t *)(ram + ctx + 348u); *w = MA; }
+            if (!memcmp(rd, s_lt.dt, s_lt.dn)) memcpy(rd, s_lt.mz, s_lt.dn);
+            now = 1;
+        }
+    } else {
+        if (p != MA) return;
+        if (mode == 0) {
+            if (memcmp(rd, s_lt.dt, s_lt.dn)) {
+                if (memcmp(rd, s_lt.mt, s_lt.mn)) return;    /* neither table: the game changed it, leave it */
+                memcpy(rd, s_lt.dt, s_lt.dn);
+            }
+            s_lt_inplace = 1;
+            now = 0;
+        } else {
+            if (!memcmp(rd, s_lt.dt, s_lt.dn) && memcmp(rd, s_lt.mt, s_lt.mn)) memcpy(rd, s_lt.mt, s_lt.mn);
+            s_lt_inplace = 0;
+            now = 1;
+        }
+    }
+    static char said[16] = "";
+    static int said_now = -1;
+    if (now >= 0 && (now != said_now || strcmp(said, stem))) {
+        said_now = now; snprintf(said, sizeof said, "%s", stem);
+        const unsigned dl = (unsigned)((s_lt.dt[0] | (s_lt.dt[1] << 8)) + (s_lt.dt[2] | (s_lt.dt[3] << 8)));
+        const unsigned ml = (unsigned)((s_lt.mt[0] | (s_lt.mt[1] << 8)) + (s_lt.mt[2] | (s_lt.mt[3] << 8)));
+        if (now == 0) fprintf(stderr, "light: %s - Lighting Original: the disc's lamp table (%u lamps) at %08X %s, not the mod's "
+                                      "(%u lamps)\n", stem, dl, DA, s_lt.da != s_lt.ma ? "in its old place" : "in place", ml);
+        else fprintf(stderr, "light: %s - the mod's lamp table again (%u lamps at %08X)\n", stem, ml, MA);
+    }
 }
 
 /* the sound records of one file into R: what = 1 the room's own (every slot 2/3 and every entry), 2 only the stage's part
@@ -2899,7 +4289,6 @@ static void fks_bank_read(int k)
         const char *mods = dc_mods_dir();
         const int st = fks_bank_stage(bank);
         if (mods && st) {
-#ifdef _WIN32
             char pat[MAX_PATH];
             snprintf(pat, sizeof pat, "%srooms\\%s\\kinds\\*", mods, dc_room_name(cur));
             WIN32_FIND_DATAA fd;
@@ -2913,7 +4302,6 @@ static void fks_bank_read(int k)
                 } while (B->ridx0 < 0 && FindNextFileA(h, &fd));
                 FindClose(h);
             }
-#endif
         }
         if (B->ridx0 < 0) fprintf(stderr, "fksound: bank %d (stage %d) - no note and no kinds folder, its sounds stay the room's\n", k, st);
     }

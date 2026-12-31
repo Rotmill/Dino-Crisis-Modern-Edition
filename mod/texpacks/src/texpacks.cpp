@@ -60,7 +60,7 @@ bool is_archive(const fs::path& p) {
 }
 
 int texpacks_run(const fs::path& image, const fs::path& mods, const std::function<void(const std::string&)>& line,
-                 const TexPackArchive& archive, Progress* progress) {
+                 const TexPackArchive& archive, Progress* progress, const std::vector<fs::path>* folders) {
     const auto t0 = std::chrono::steady_clock::now();
     auto say = [&](const std::string& s) { if (line) line(s); };
     // 08.12.2026 (S111): mods\Texture Packs (its name till S110) moved to mods\Third-Party Texture Packs first (packs.h); it
@@ -80,8 +80,24 @@ int texpacks_run(const fs::path& image, const fs::path& mods, const std::functio
         std::wstring wname;
         std::string name, key;   // key: "bytes|time" - a pack changed is new again
         bool dir = false;
+        bool stays = false;       // 28.12.2026: outside the packs' folder - not moved, listed in skip.txt as taken
     };
     std::vector<Pack> packs;
+    if (folders)                  // 28.12.2026 (the game, dcme_texpacks4): its list of folders
+        for (const fs::path& f : *folders) {
+            Pack k;
+            k.p = f;
+            k.name = path_u8(f.lexically_relative(tp));
+            if (k.name.empty() || k.name == ".") continue;
+            k.wname = u8path(k.name).wstring();
+            k.stays = k.name.rfind("..", 0) == 0;
+            k.dir = true;
+            unsigned long long bytes = 0;
+            long long newest = 0;
+            folder_stamp(k.p.wstring(), bytes, newest);
+            k.key = strfmt("%llu|%lld", bytes, newest);
+            packs.push_back(k);
+        }
     {
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((tp.wstring() + L"\\*").c_str(), &fd);
@@ -93,6 +109,7 @@ int texpacks_run(const fs::path& image, const fs::path& mods, const std::functio
                 k.name = path_u8(fs::path(k.wname));
                 if (k.name.empty() || k.name[0] == '.') continue;
                 k.dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if (k.dir && folders) continue;   // 28.12.2026: named by the game
                 if (k.dir) {
                     bool own = false;
                     for (const char* o : own_dirs) own = own || !_stricmp(k.name.c_str(), o);
@@ -160,6 +177,10 @@ int texpacks_run(const fs::path& image, const fs::path& mods, const std::functio
         std::string err;
         if (!d.open(image, err)) { say("texture packs: cannot open the image " + path_u8(image) + ": " + err); return 1; }
         if (!d.dino_crisis) { say("texture packs: the image is not Dino Crisis: " + path_u8(image)); return 1; }
+        if (disc_known_on())   // 16.12.2026: the game's own disc - any version it was installed from
+            say("texture packs: the game's disc, boot exe " + (d.exe_name.empty() ? std::string("unknown") : d.exe_name) +
+                (disc_known_added() ? strfmt(", %d of its files from the game's list (its directory does not show them)", disc_known_added())
+                                    : std::string()));
         // 08.12.2026 (S112): stage 0 - done of total files of the disc read: the textures' catalog (the library), then the index
         // the pictures are placed by - one for all the packs of the run (built by the first with pictures), both on every core;
         // name - the first pack, then each pack's own
@@ -222,6 +243,11 @@ int texpacks_run(const fs::path& image, const fs::path& mods, const std::functio
     std::error_code ec;
     if (!took.empty() || !left.empty()) fs::create_directories(done, ec);
     for (const Pack* k : took) {
+        if (k->stays) {   // 28.12.2026
+            say("texture pack " + k->name + ": taken, its folder stays where it is");
+            kept_lines += k->name + "|" + k->key + "|taken, it stays where it is\n";
+            continue;
+        }
         fs::path to = done / k->p.filename();
         for (int n = 2; fs::exists(to, ec) && n < 1000; n++)
             to = done / u8path(k->dir ? k->name + strfmt(" (%d)", n)

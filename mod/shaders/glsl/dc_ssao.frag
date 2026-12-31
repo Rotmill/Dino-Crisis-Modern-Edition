@@ -45,6 +45,8 @@ const int bayer4[16] = int[16]( 0,  8,  2, 10,
                                 3, 11,  1,  9,
                                15,  7, 13,  5);
 
+bool aoBaked(float z) { return (floatBitsToUint(z) & 1u) != 0u; }   // 22.12.2026: the shade of this pixel is in the baked map (dc_ssao_z2.frag)
+bool aoItem(float z) { return (floatBitsToUint(z) & 2u) != 0u; }    // 26.12.2026: a thing to pick up (dc_ssao_z2.frag): no shade on it, none from it
 void main() {
     ivec2 hp = ivec2(gl_FragCoord.xy);
 #if DC_AO_STEP == 4
@@ -56,7 +58,8 @@ void main() {
 #endif
     if (ip.x >= int(pc.rt.x) || ip.y >= int(pc.rt.y)) { out_ao = vec4(1.0, 0.0, 0.0, 1.0); return; }
     float zs = texelFetch(zTex, ip, 0).r;
-    if (zs <= 0.0) { out_ao = vec4(1.0, 0.0, 0.0, 1.0); return; }   // пустота или поверх плоское
+    if (zs <= 0.0 || aoBaked(zs)) { out_ao = vec4(1.0, 0.0, 0.0, 1.0); return; }   // пустота, поверх плоское или запечено
+    if (aoItem(zs)) { out_ao = vec4(1.0, zs, 0.0, 1.0); return; }
     vec2 fc = vec2(ip) + 0.5;
     vec3 P = viewPos(fc, zs);
 
@@ -102,7 +105,7 @@ void main() {
         vec2 sp = projPix(S);
         if (sp.x < 0.0 || sp.y < 0.0 || sp.x >= pc.rt.x || sp.y >= pc.rt.y) continue;   // за кадром — сведений нет
         float sw = abs(texelFetch(zTex, ivec2(sp), 0).r);
-        if (sw <= 0.0) continue;
+        if (sw <= 0.0 || aoItem(sw)) continue;
         if (sw < S.z - bias) {
             // заслонивший далеко впереди (Регина в метрах от стены) — не угол, ореола нет
             occ += smoothstep(0.0, 1.0, R / max(abs(P.z - sw), 1e-3));

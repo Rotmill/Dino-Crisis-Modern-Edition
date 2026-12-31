@@ -7,6 +7,7 @@
 #include "core.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace dc {
@@ -36,6 +37,12 @@ std::vector<DatEntry> parse_container(const Bytes& data) {
     return ents;
 }
 
+static bool lzss_end_on() {                                       // 16.12.2026, lzss_decode
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DC_TEXPACKS_LZSS_END"); v = (e && *e == '0') ? 0 : 1; }
+    return v != 0;
+}
+
 bool lzss_decode(const uint8_t* src, size_t n, Bytes& out) {
     out.clear();
     out.reserve(n * 2);
@@ -54,6 +61,12 @@ bool lzss_decode(const uint8_t* src, size_t n, Bytes& out) {
             pos += 2;
             size_t off = ((hi & 0x0F) << 8) | lo;
             size_t ln = (hi >> 4) + 2;
+            /* 16.12.2026 (the game: third-party texture packs on every disc version): a reference with offset 0 is the end of
+             * the data - fan translations (VIT, PT-BR v1.3 ...) packed their rooms anew and filled the rest of the entry with
+             * zeros, which read as such references; the game never reads past its data, the module took the whole block for
+             * broken and the room had no textures for the import (VIT 47 of 1432, PT-BR 172). The discs of Capcom have no such
+             * reference before their end (every block of theirs decoded to its end before) */
+            if (off == 0 && lzss_end_on()) break;                 // DC_TEXPACKS_LZSS_END=0 - such a block is dropped, as before
             if (off == 0 || off > out.size()) return false;
             for (size_t k = 0; k < ln; k++) out.push_back(out[out.size() - off]);
         }

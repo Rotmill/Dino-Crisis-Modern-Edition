@@ -23,8 +23,12 @@
 // модель — glTF/GLB, FBX или OBJ (ufbx.c, MIT); оружие в руке из папки персонажа (characters\<костюм>\<in_hand_XX>\) — только
 // для него, из weapons\ — для всех.
 // Откат: DC_MODS_MESHES=0. Разбор: DC_MESHREP_LOG=1 (ключи моделей, которые видит игра, и что заменено).
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include "dc_platform.h"   // 17.11.2026: Linux - the same Win32 calls over POSIX (dc_win32_posix.h)
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -71,6 +75,7 @@ void dc_shadow_note_k(const float* fx, const float* fy, const float* w, int kind
 void sw_draw_rep_triangle(int x0, int y0, uint32_t c0, int x1, int y1, uint32_t c1, int x2, int y2, uint32_t c2,
                           uint16_t clut_x, uint16_t clut_y, uint16_t texpage, int slot, const float* uv);
 extern int g_sw_actor_prim, g_sw_char_prim, g_sw_texclass;
+extern int g_sw_char_own; int dc_char_owner_of(uint32_t ctx);   // 26.12.2026: whose body it is (the groups of the shadow casters)
 extern float g_pt_proj_h, g_pt_proj_ofx, g_pt_proj_ofy;
 int dc_room_current(void);                  // 06.10.2026: the room of the visit (pt_renderer.c) - models of one room's kinds
 const char* dc_room_name(int room);
@@ -81,24 +86,34 @@ uint64_t gpu_flip_seq(void);                // 16.11.2026: DC_MESH_ROOM_TRACE (g
 }
 int gpu_env();                              // 06.10.2026 (2): DC_MESH_GPU (ниже, у gpu_build)
 
+#include "dc_facehd.h"      // 25.12.2026: FhShape (dc_face_json)
 namespace {
 
-// ================================================================== JSON (то, что нужно glTF)
+// ================================================================== JSON (то, что нужно glTF; 25.12.2026: и контуры лиц, dc_face_json)
+// 17.11.2026: the key/value pair is its own struct - std::pair<std::string, Jv> inside Jv needs Jv complete, which
+// libc++ lets pass and libstdc++ (Linux) does not; first/second as before
+struct JvKV;
 struct Jv {
     enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } t = NUL;
     double n = 0;
     std::string s;
     std::vector<Jv> a;
-    std::vector<std::pair<std::string, Jv>> o;
-    const Jv* get(const char* k) const {
-        if (t != OBJ) return nullptr;
-        for (const auto& kv : o)
-            if (kv.first == k) return &kv.second;
-        return nullptr;
-    }
+    std::vector<JvKV> o;
+    const Jv* get(const char* k) const;
     const Jv* at(size_t i) const { return (t == ARR && i < a.size()) ? &a[i] : nullptr; }
     size_t size() const { return t == ARR ? a.size() : 0; }
 };
+struct JvKV {
+    std::string first;
+    Jv second;
+    JvKV(std::string k, Jv v) : first(std::move(k)), second(std::move(v)) {}
+};
+const Jv* Jv::get(const char* k) const {
+    if (t != OBJ) return nullptr;
+    for (const auto& kv : o)
+        if (kv.first == k) return &kv.second;
+    return nullptr;
+}
 const Jv* jg(const Jv* v, const char* k) { return v ? v->get(k) : nullptr; }
 const Jv* ja(const Jv* v, size_t i) { return v ? v->at(i) : nullptr; }
 int ji(const Jv* v, int d = -1) { return (v && v->t == Jv::NUM) ? (int)v->n : d; }
@@ -795,6 +810,15 @@ bool ufbx_node_under(const ufbx_node* nd, const std::string& want) {
     return false;
 }
 // картинка материала: вложенные байты или файл (путь от модели, затем имя файла рядом с моделью)
+// absolute texture path in a model: "C:\..." on Windows, "\home\..." ('/' already turned into '\') on Linux
+inline bool path_is_abs(const std::wstring& w) {
+#ifdef _WIN32
+    return w.size() > 1 && w[1] == L':';
+#else
+    return !w.empty() && w[0] == L'\\';
+#endif
+}
+
 bool ufbx_tex(const ufbx_texture* tx, const std::wstring& dir, RTex& t) {
     if (!tx) return false;
     if (tx->content.size) {
@@ -808,7 +832,7 @@ bool ufbx_tex(const ufbx_texture* tx, const std::wstring& dir, RTex& t) {
         std::wstring w = u8w(std::string(s->data, s->length));
         for (auto& c : w) if (c == L'/') c = L'\\';
         const size_t sl = w.find_last_of(L'\\');
-        const std::wstring cands[2] = {(w.size() > 1 && w[1] == L':') ? w : dir + w, dir + (sl == std::wstring::npos ? w : w.substr(sl + 1))};
+        const std::wstring cands[2] = {path_is_abs(w) ? w : dir + w, dir + (sl == std::wstring::npos ? w : w.substr(sl + 1))};
         for (const std::wstring& c : cands)
             if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) { t.path = c; return true; }
     }
@@ -1259,6 +1283,7 @@ void read_index(const std::wstring& file, const std::string& base, MeshSet& S, c
 // тысячами полигонов, машина — всё должно подхватываться и работать, как обычные модели». mods\names.txt (пишет Studio при
 // каждом запуске и установщик) — каждый меш игры: ключ и путь <папка>\<имя>\<имя>.gltf. Есть там glTF/GLB — подмена; нетронутая
 // копия выгрузки (отпечаток export_fnv в <имя>.json рядом: FNV-1a 64 <имя>.gltf + <имя>.bin) — пропуск, рядом своя модель — она.
+// 15.12.2026: the list is names.txt of the game's own folder (data\), mods\names.txt only when there is none (scan_all).
 uint64_t files_fnv(const std::wstring& dir, const std::wstring& id, std::initializer_list<const wchar_t*> exts) {
     uint64_t h = 0xCBF29CE484222325ull;
     for (const wchar_t* ext : exts) {
@@ -1330,9 +1355,10 @@ std::string rel_of(const std::wstring& model, const std::string& base) {   // п
 
 struct NameLine { bool actor = false; uint64_t key = 0; std::string tag, rest, node; std::wstring dir, id; };
 
-void read_names(const std::wstring& file, const std::string& base, MeshSet& S) {
+// 15.12.2026: returns how many lines of the list it took, -1 when there is no such file (scan_all)
+int read_names(const std::wstring& file, const std::string& base, MeshSet& S) {
     FILE* f = _wfopen(file.c_str(), L"rb");
-    if (!f) return;
+    if (!f) return -1;
     char line[2048];
     std::vector<NameLine> L;
     while (fgets(line, sizeof line, f)) {
@@ -1406,6 +1432,7 @@ void read_names(const std::wstring& file, const std::string& base, MeshSet& S) {
         }
     }
     if (n) fprintf(stderr, "mods: %d model(s) put under their names (names.txt), %d of them for one character only%c", n, own, 10);
+    return (int)L.size();
 }
 
 // все модели папки mods: index.txt в подпапках (кроме textures и screens — там свой формат) и names.txt
@@ -1435,7 +1462,26 @@ void scan_all(const std::string& base, MeshSet& S) {
             FindClose(hr);
         }
     }
-    read_names(wb + L"names.txt", base, S);     // модели, положенные под своим именем (без конвертации)
+    // модели, положенные под своим именем (без конвертации).
+    // 15.12.2026 (the player: everything in mods but the folders of the mods themselves is junk; his choice - "move it
+    // into data"): the list of every mesh by name is the game's own file - names.txt of the folder the game works from
+    // (data\ of the release, dc_boot.c; the run folder of the dev), setup puts it there. mods\names.txt (setups up to
+    // 1.08 and the studio wrote it there) is read only when the game's own is not there; the paths in the list stay
+    // paths in mods. DC_NAMES_DATA=0 - only mods\names.txt, as before.
+    static int names_data = -1;
+    if (names_data < 0) { const char* e = getenv("DC_NAMES_DATA"); names_data = (e && *e == '0') ? 0 : 1; }
+    int got = names_data ? read_names(L"names.txt", base, S) : -1;
+    const bool in_game = got >= 0;
+    if (!in_game) got = read_names(wb + L"names.txt", base, S);
+    static bool said = false;
+    if (!said) {
+        said = true;
+        if (got >= 0)
+            fprintf(stderr, "mods: models by name - %d in the list, names.txt of %s%c", got,
+                    in_game ? "the game's folder" : "mods (the old place)", 10);
+        else
+            fprintf(stderr, "mods: no names.txt - a model put under its name into mods is not taken%c", 10);
+    }
 }
 
 bool ready(Entry* e) {
@@ -1610,6 +1656,7 @@ struct Inst {
     // dc_meshrep_actor below)
     std::vector<int> par;
     int bwarp = 0;
+    uint32_t ctx = 0;                            // 26.12.2026: the entry of its creature
 };
 std::vector<Inst> s_inst[2];
 const uint32_t kOtBase = 0xB5850u;           // списки игры: 0x800B5850 + (байт 0x800B56F4) << 12, по 1024 входа
@@ -1793,8 +1840,17 @@ void draw_tris(const Inst& in, float H, float OFX, float OFY, float wsx, float d
         const int slot = dcvk_rep_tex_slot(m.texs[(size_t)mt.tex].idx);
         if (slot < 0) continue;
         BV v[3];
+        /* 23.12.2026: out in the order of the game's faces (its outer side is -(e1 x e2)): the light on the characters takes the side from it. The mesh's own
+         * normals tell which way its triangle runs */
+        int k1 = 1, k2 = 2;
+        {   const float* q0 = &m.pos[(size_t)m.idx[t * 3] * 3]; const float* q1 = &m.pos[(size_t)m.idx[t * 3 + 1] * 3]; const float* q2 = &m.pos[(size_t)m.idx[t * 3 + 2] * 3];
+            const float a[3] = {q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2]}, c[3] = {q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2]};
+            const float x[3] = {a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]};
+            float s = 0.f;
+            for (int k = 0; k < 3; k++) { const float* n = &m.nrm[(size_t)m.idx[t * 3 + (size_t)k] * 3]; s += x[0] * n[0] + x[1] * n[1] + x[2] * n[2]; }
+            if (s > 0.f) { k1 = 2; k2 = 1; } }
         for (int k = 0; k < 3; k++) {
-            const uint32_t i = m.idx[t * 3 + (size_t)k];
+            const uint32_t i = m.idx[t * 3 + (size_t)(k == 0 ? 0 : k == 1 ? k1 : k2)];
             v[k].x = s_V[(size_t)i * 3]; v[k].y = s_V[(size_t)i * 3 + 1]; v[k].z = s_V[(size_t)i * 3 + 2];
             v[k].u = m.uv[(size_t)i * 2]; v[k].v = m.uv[(size_t)i * 2 + 1];
             v[k].r = s_C[(size_t)i * 3] * mt.col[0]; v[k].g = s_C[(size_t)i * 3 + 1] * mt.col[1]; v[k].b = s_C[(size_t)i * 3 + 2] * mt.col[2];
@@ -1817,7 +1873,10 @@ CtxKey* ctx_actor(const uint8_t* R, uint32_t ctx) {
     ctx &= 0x1FFFFFu;
     if (ctx < 0x10000 || ctx + 180 > 0x200000) return nullptr;
     CtxKey& c = s_ctx[ctx];
-    const uint32_t hdr = rd32(R + ctx + 156) & 0x1FFFFFu;
+    // 13.12.2026: модель вне 2 МБ консоли (память для модов: тело врага, перенесённое погоней) - не наша, рисует игра; раньше
+    // маска 0x1FFFFF читала из RAM чужое место
+    const uint32_t mp = rd32(R + ctx + 156);
+    const uint32_t hdr = (mp >> 24) == 0x80u ? (mp & 0x1FFFFFu) : 0u;
     if (c.serial == s_build_serial && c.hdr == hdr) return c.ok ? &c : nullptr;
     c.serial = s_build_serial;
     c.hdr = hdr;
@@ -2043,6 +2102,7 @@ void rl_reap() {
 }  // namespace
 
 // ==================================================================== вход из игры
+extern "C" int dc_meshrep_have(void) { return s_on > 0; }   // 22.12.2026: в mods есть модели (gpu_vk_raster.cpp raster_feat_want)
 extern "C" void dc_meshrep_boot(const char* mods) {
     if (s_on >= 0) return;
     s_on = 0;
@@ -2209,6 +2269,7 @@ extern "C" int dc_meshrep_actor(CPUState* cpu, uint32_t ctx) {
     in.e = e;
     in.kind = 0;
     in.player = cx == 0xB928Cu;
+    in.ctx = cx;
     in.nb = c->nb;
     in.hdr = hdr;
     in.rt.resize((size_t)in.nb * 9); in.tr.resize((size_t)in.nb * 3);
@@ -2322,7 +2383,8 @@ static int group_snap(CPUState* cpu, uint32_t hdr, uint32_t arr, int lit, uint64
     return 1;
 }
 
-extern "C" int dc_meshrep_group(CPUState* cpu, uint32_t hdr, uint32_t arr, int lit) { return group_snap(cpu, hdr, arr, lit, 0); }
+extern "C" void pt_left_group(CPUState* cpu, uint32_t arr);      // pt_renderer.c, 27.12.2026
+extern "C" int dc_meshrep_group(CPUState* cpu, uint32_t hdr, uint32_t arr, int lit) { if (!lit) pt_left_group(cpu, arr); return group_snap(cpu, hdr, arr, lit, 0); }
 
 // вложение кости (func_80075094, в проекторе): hdr — группа вложения, node — узел кости (матрица), ctx — персонаж. Персонаж
 // заменён моделью со своими пропорциями — вложение (кисть с оружием) встаёт в сустав модели (перенос GTE), игра рисует его там;
@@ -2452,7 +2514,10 @@ void gpu_build(Entry* e) {
     e->gpu = -1;
     e->gslot.clear();
     const RMesh& m = e->mesh;
-    if (!gpu_env() || !dcvk_mesh_ok() || !e->prepped) return;   // путь процессора берёт места картинок каждый кадр
+    if (!gpu_env() || !e->prepped) return;       // путь процессора берёт места картинок каждый кадр
+    { const int mk = dcvk_mesh_ok();
+      if (mk == 2) { e->gpu = -2; return; }      // 22.12.2026: конвейер под меши ещё строится - пока путь процессора, потом сюда ещё раз
+      if (!mk) return; }
     // 06.10.2026 (2): вершины склеены в потоке разбора (gpu_prep, в slot — номер материала); здесь — номер картинки растра
     // (ready(e): все картинки модели уже на месте) и загрузка в видеопамять
     std::vector<float> mslot(m.mats.size(), -1.f);
@@ -2543,6 +2608,7 @@ bool gpu_draw(const Inst& in, float H, float OFX, float OFY, float wsx, float do
             bx0 = std::min(bx0, sx - rs); bx1 = std::max(bx1, sx + rs);
             by0 = std::min(by0, sy - rs); by1 = std::max(by1, sy + rs);
             const float fx[3] = {sx - rs, sx + rs, sx}, fy[3] = {sy + rs, sy + rs, sy - rs}, w[3] = {v[2] * zmul, v[2] * zmul, v[2] * zmul};
+            g_sw_char_own = dc_char_owner_of(in.ctx);
             dc_shadow_note_k(fx, fy, w, in.player ? 1 : 2, -1);
         }
         if (in.player) {
@@ -2609,6 +2675,7 @@ static void draw_list(int o, int idx) {
         transform_inst(in);
         g_sw_actor_prim = in.player ? 1 : 0;
         g_sw_char_prim = in.kind == 0 ? 1 : 0;
+        g_sw_char_own = in.kind == 0 ? dc_char_owner_of(in.ctx) : 0;
         g_sw_texclass = 0;
         draw_tris(in, H, OFX, OFY, wsx, (float)dox, (float)doy, false, 1.f, 1.f);
         if (s_log) {
@@ -2742,4 +2809,52 @@ extern "C" int dc_meshrep_room_rec(const uint8_t* ram, uint32_t rec, const float
 #endif
     say_once(in.e, "the room mesh is drawn from the mod");
     return 1;
+}
+/* SMX (20.12.2026): is there any ready room replacement at all - then the static mesh path leaves the walk to the old one */
+extern "C" int dc_meshrep_room_any(const uint8_t* ram) { return !(s_on <= 0 || s_rg.empty() || ram != memory_get_ram_ptr()); }
+/* 25.12.2026 (pt_room_mesh.inl): does a ready room replacement of a mod draw any of the records [lo, hi) - then this piece goes the old way, the others stay ready */
+extern "C" int dc_meshrep_room_covers(uint32_t lo, uint32_t hi) {
+    lo &= 0x1FFFFFu; hi = ((hi - 1u) & 0x1FFFFFu) + 1u;
+    if (s_on <= 0) return 0;
+    for (const RG& g : s_rg) if (g.lo < hi && g.hi > lo && g.e && ready(g.e)) return 1;
+    return 0;
+}
+
+/* 25.12.2026 (GitHub #43, gpu_vk_facehd.inl): face_<id>.json of a mod - its own contours of a face, written by the studio (faces.cpp there):
+ * "costumes": {"<n>": {"iris", "open", "lash", "brow", "hair", "mouth", "lipline": [{"p": [[x, y, corner], ...]}, ...]}}, "axis": {"x", "y", "a"}.
+ * s comes with the game's window and axis; the contours of the costume are taken whole: a part that is not there does not move.
+ * Called on a thread of its own */
+bool dc_face_json(const wchar_t* path, int costume, FhShape& s, std::string& err) {
+    std::vector<uint8_t> b;
+    if (!read_all(path, b)) { err = "cannot be read"; return false; }
+    b.push_back(0);
+    JParse jp{ (const char*)b.data(), (const char*)b.data() + b.size() - 1 };
+    if (b.size() > 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) jp.p += 3;
+    Jv j;
+    if (!jp.val(j, 0) || j.t != Jv::OBJ) { err = "the JSON is broken"; return false; }
+    const Jv* const c = jg(jg(&j, "costumes"), std::to_string(costume).c_str());
+    if (!c || c->t != Jv::OBJ) { err = "no costume " + std::to_string(costume) + " in it"; return false; }
+    if (ji(jg(&j, "w"), s.w) != s.w || ji(jg(&j, "h"), s.h) != s.h) { err = "its window is not the game's"; return false; }
+    const char* const nm[7] = { "iris", "open", "lash", "brow", "hair", "mouth", "lipline" };
+    std::vector<FhCurve> k[7];
+    for (int i = 0; i < 7; i++) {
+        const Jv* const l = jg(c, nm[i]);
+        for (size_t q = 0; l && q < l->size(); q++) {
+            const Jv* const p = jg(ja(l, q), "p");
+            FhCurve f;
+            for (size_t n = 0; p && n < p->size(); n++) {
+                const Jv* const x = ja(ja(p, n), 0); const Jv* const y = ja(ja(p, n), 1); const Jv* const t = ja(ja(p, n), 2);
+                if (!x || !y || x->t != Jv::NUM || y->t != Jv::NUM || !(x->n > -4096.0 && x->n < 4096.0) || !(y->n > -4096.0 && y->n < 4096.0)) {
+                    err = std::string(nm[i]) + ": a point is [x, y, corner]"; return false;
+                }
+                f.push_back({ x->n, y->n, t && (t->t == Jv::NUM || t->t == Jv::BOOL) && t->n != 0.0 });
+            }
+            if (f.size() < (size_t)(i == 2 || i == 6 ? 2 : 3)) { err = std::string(nm[i]) + ": a contour has too few points"; return false; }
+            k[i].push_back(std::move(f));
+        }
+    }
+    s.iris.swap(k[0]); s.open.swap(k[1]); s.lash.swap(k[2]); s.brow.swap(k[3]); s.hair.swap(k[4]); s.mouth.swap(k[5]); s.lipline.swap(k[6]);
+    const Jv* const a = jg(&j, "axis");
+    s.ax = jd(jg(a, "x"), s.ax); s.ay = jd(jg(a, "y"), s.ay); s.aa = jd(jg(a, "a"), s.aa);
+    return true;
 }

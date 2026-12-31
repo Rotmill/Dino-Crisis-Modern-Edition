@@ -24,11 +24,12 @@ layout(push_constant) uniform PC {
 
 layout(location = 0) out vec4 out_color;
 
+bool aoBaked(float z) { return (floatBitsToUint(z) & 1u) != 0u; }   // 22.12.2026: the shade of this pixel is in the baked map (dc_ssao_z2.frag)
 void main() {
     ivec2 ip = ivec2(gl_FragCoord.xy);
     bool dbg = pc.par2.z > 0.5;
     float w0 = texelFetch(zTex, ip, 0).r;
-    if (w0 <= 0.0) { out_color = dbg ? vec4(0.10, 0.12, 0.35, 1.0) : vec4(1.0); return; }
+    if (w0 <= 0.0 || aoBaked(w0)) { out_color = dbg ? vec4(0.10, 0.12, 0.35, 1.0) : vec4(1.0); return; }
 #if DC_AO_STEP == 4
     ivec2 qsz = (ivec2(pc.rt.xy) + 3) / 4;
     float tol = w0 * 0.04 + 16.0;                        // точки вдвое дальше, чем у половинной сетки - допуск вдвое

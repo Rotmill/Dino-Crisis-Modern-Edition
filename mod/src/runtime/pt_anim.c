@@ -1214,8 +1214,10 @@ static void head_free_tick(uint8_t *ram) {
     if (n < 20) { n++; fprintf(stderr, "headfree: Regina's head stayed on the head controller (auto look) while the animation drives it - "
                                        "built in the animation's order again (DC_HEAD_FREE=0 off)%c", 10); }
 }
+static void kick_feet_draw(uint8_t *ram);   /* 14.12: шаг из удара (DC_KICK_FEET) - в конце файла */
 void pt_anim_aimoff_draw_enter(CPUState *cpu) { gl_run_deferred(cpu); head_free_tick(memory_get_ram_ptr()); ao_enter(cpu, 0);
-                                                ft_draw_enter(memory_get_ram_ptr()); }   /* 11.12: стопы на полу в кат-сценах */
+                                                ft_draw_enter(memory_get_ram_ptr());   /* 11.12: стопы на полу в кат-сценах */
+                                                kick_feet_draw(memory_get_ram_ptr()); }
 void pt_anim_aimoff_enter(CPUState *cpu) { ao_enter(cpu, 1); }
 /* 12.10.2026 поздно, РЕЖИМ 3 заново (игрок: «то же самое, что в режиме 0; только когда жмёшь направление и она
  * поворачивается, уже в повороте принимает позу приготовления к стрельбе - верх тела как на ходу. Сейчас слайдится назад при
@@ -1366,6 +1368,7 @@ static struct { int last[45]; int last_ok; uint64_t last_f; int seen_n; int on; 
 static int qsb_ang(const uint8_t *ram, int i) {
     return *(const uint16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)(i / 3) + AP_NODE_ANG + 2u * (uint32_t)(i % 3)) & 0xFFF;
 }
+static int lad_fit_down_ended(const uint8_t *ram);       /* 23.12 (DC_LADDER_FIT), below */
 static void ao_qs_blend_post(void) {
     static int nt = -1;
     if (nt < 0) { const char *e = getenv("DC_QS_POSE_BLEND"); nt = e ? atoi(e) : 10; if (nt < 0) nt = 0; if (nt > 30) nt = 30;
@@ -1400,6 +1403,11 @@ static void ao_qs_blend_post(void) {
             fprintf(stderr, "qsblend: weapon switch done f=%llu - no pose right before the load (last f=%llu, load from f=%llu), no blend%c",
                     (unsigned long long)f1, (unsigned long long)s_qsb.last_f, (unsigned long long)f0, 10);
     }
+    if (lad_fit_down_ended(ram) && s_qsb.last_ok && s_qsb.last_f + 8 >= fr) {   /* 23.12: down the ladder - for one tick the script puts on a stance with the left
+                                                                                * hand 220 away; from the last pose of the way down to the stance over nt ticks */
+        memcpy(s_qsb.src, s_qsb.last, sizeof s_qsb.src); s_qsb.on = 1; s_qsb.f1 = fr; s_qsb.nt = nt; s_qsb.src_turn = 0;
+        s_qsb.src_root_ok = s_qsb.droot_ok && s_qsb.draw_f + 8 >= fr; memcpy(s_qsb.src_droot, s_qsb.droot_last, sizeof s_qsb.src_droot);
+    }
     if (s_qsb.on) {
         const float t = (float)(fr - s_qsb.f1) / (2.f * (float)nt);
         if (fr < s_qsb.f1 || t >= 1.f) s_qsb.on = 0;
@@ -1416,12 +1424,76 @@ static void ao_qs_blend_post(void) {
     for (int i = 0; i < 45; i++) s_qsb.last[i] = qsb_ang(ram, i);
     s_qsb.last_ok = 1; s_qsb.last_f = fr;
 }
+/* ===== 14.11.2026 (сборка Dev_Kick): УДАР НОГОЙ - ПОЗА РЕГИНЫ ================================================================
+ * Игрок: «крит удара после того, как ты критически оглушил противника»; движение - из сцены у вертолёта, где она бьёт ногой
+ * Кирка (dc_kick.c читает его кадры с диска игрока). Игра этого движения в мире не играет: для неё Регина стоит (пад отпущен
+ * замком), а поза удара ложится здесь, последним проходом, поверх всех костей - вес входа и выхода и кадр по тактам удара даёт
+ * dc_kick_pose; углы - кратчайшей дугой от живой позы. Логика игры наших углов не видит (выход вернёт снимок входа). Корень
+ * скелета - на отрисовке (kick_draw_enter ниже). DC_KICK=0 - удара нет. */
+float dc_kick_pose(int *ang, int *root);   /* dc_kick.c */
+static struct { int rapplied; int16_t rsaved[3], rwrote[3]; } s_kk;
+static int s_kk_live[45], s_kk_live_ok;   /* 14.12: её поза под ударом (до смеси) - шагу из удара */
+/* 14.12.2026 (игрок: «Регина из окончания своей анимации интерполейтится в дефолтную стойку... делает это криво, у неё ноги
+ * едут»): поворот каждой кости между позой удара и живой позой - кватернионом по кратчайшей дуге (slerp), а не тремя углами
+ * Эйлера по отдельности. Замер (удар в пустоту из стойки, места узлов): лодыжки в конце удара и в стойке рядом (до 70 ед.), а
+ * за 15 тактов выхода обе уходили вбок на ~300 ед. и возвращались - смесь по углам шла через чужие повороты (одна и та же
+ * поза записывается разными тройками углов). Кадры самого удара (вес 1) - как были. DC_KICK_SLERP=0 - по углам, как было. */
+static void sl_m2q(const float *m, float *q);           /* ниже (ноги стрейфа) */
+static void sl_q2m(const float *q, float *m);
+static int kk_slerp_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_KICK_SLERP"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "kick: the blend of the kick pose with her own (entry, exit) - each bone by the shortest arc (slerp): %s "
+                                 "(DC_KICK_SLERP)%c", v ? "on" : "off - by the three angles, as before", 10); }
+    return v;
+}
+static void kk_blend_node(const int *live, const int *kick, float w, int *out) {
+    float ml[9], mk[9], ql[4], qk[4], q[4], m[9];
+    ao_euler(live[0], live[1], live[2], ml); ao_euler(kick[0], kick[1], kick[2], mk);
+    sl_m2q(ml, ql); sl_m2q(mk, qk);
+    float dt = ql[0] * qk[0] + ql[1] * qk[1] + ql[2] * qk[2] + ql[3] * qk[3];
+    if (dt < 0.f) { for (int i = 0; i < 4; i++) qk[i] = -qk[i]; dt = -dt; }
+    float wa = 1.f - w, wb = w;
+    if (dt < 0.9995f) { const float th = acosf(dt), s = sinf(th); wa = sinf((1.f - w) * th) / s; wb = sinf(w * th) / s; }
+    float n = 0.f;
+    for (int i = 0; i < 4; i++) { q[i] = wa * ql[i] + wb * qk[i]; n += q[i] * q[i]; }
+    n = sqrtf(n);
+    if (n < 1e-6f) { for (int c = 0; c < 3; c++) out[c] = kick[c]; return; }
+    for (int i = 0; i < 4; i++) q[i] /= n;
+    sl_q2m(q, m); ao_decompose(m, out);
+}
+static void ao_kick_post(void) {
+    int ang[45], root[3];
+    const float w = dc_kick_pose(ang, root);
+    if (w <= 0.f) return;
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
+    for (int i = 0; i < 45; i++)                         /* 14.12: её поза под ударом - шагу из удара (kick_feet_draw) */
+        s_kk_live[i] = *(uint16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)(i / 3) + AP_NODE_ANG + 2u * (uint32_t)(i % 3)) & 0xFFF;
+    s_kk_live_ok = 1;
+    if (kk_slerp_on() && w < 0.9999f) {
+        for (int b = 0; b < 15; b++) {
+            uint16_t *pp = (uint16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)b + AP_NODE_ANG);
+            const int live[3] = { pp[0] & 0xFFF, pp[1] & 0xFFF, pp[2] & 0xFFF };
+            int o[3];
+            kk_blend_node(live, ang + 3 * b, w, o);
+            for (int c = 0; c < 3; c++) pp[c] = (uint16_t)((pp[c] & ~0xFFF) | (o[c] & 0xFFF));
+        }
+    } else
+    for (int i = 0; i < 45; i++) {
+        uint16_t *pp = (uint16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)(i / 3) + AP_NODE_ANG + 2u * (uint32_t)(i % 3));
+        const int live = *pp & 0xFFF;
+        const int d = ((ang[i] - live + 2048) & 0xFFF) - 2048;
+        *pp = (uint16_t)((*pp & ~0xFFF) | ((live + (int)lroundf((float)d * w)) & 0xFFF));
+    }
+    s_ao.saved_all_valid = 1; s_ao.active = 1;           /* выход вернёт снимок входа (s_ao.saved_all - углы игры) */
+}
 static void ao_enter_main(CPUState *cpu, int gate_actor);
 static void ao_enter(CPUState *cpu, int gate_actor) {
     if (gate_actor && (cpu->gpr[4] & 0x1FFFFFu) != 0xB928Cu) return;
     ao_enter_main(cpu, gate_actor);
     ao_m3_post();
     ao_qs_blend_post();                                  /* 12.11 вечер (C2): смена оружия быстрым слотом - поза плавно */
+    ao_kick_post();                                      /* 14.11 (Dev_Kick): поза удара ногой - поверх всего */
     if (!gate_actor) { uint8_t *ram = memory_get_ram_ptr(); if (ram) ao_drawpose_log(ram); }
 }
 static void ao_enter_main(CPUState *cpu, int gate_actor) {
@@ -1753,7 +1825,8 @@ static struct { int aim_q, legs_q; uint32_t frame; int applied; int16_t saved[9]
                 int papplied; int16_t psaved[9], pwrote[9];
                 int gapplied; int16_t gsaved[2][3][16], gwrote[2][3][16];
                 int rapplied; int16_t rsaved[3], rwrote[3];
-                int t0applied; int16_t t0saved[16], t0wrote[16]; int lf_q; } s_sf;
+                int t0applied; int16_t t0saved[16], t0wrote[16]; int lf_q;
+                uint32_t fpv; } s_sf;                    /* 14.12 ночь: такт, когда ветка первого лица main.cpp просила тело по камере прохода */
 /* 12.10 (вечер, игрок: «на один-два кадра моделька поворачивается в противоположную сторону»): main.cpp отдаёт АБСОЛЮТНЫЙ курс
  * прицела, а не разницу: матрица актёра в кадре смены курса бывает ещё прошлой (её строит игра по курсу не в каждом кадре до
  * отрисовки), и поворот «на разницу» от неё давал разворот на 90° в другую сторону. Теперь курс матрицы меряется по ней самой.
@@ -1765,6 +1838,10 @@ void dc_strafe_draw_set2(int torso_q, int legs_q) {
     s_sf.aim_q = torso_q & 4095; s_sf.legs_q = legs_q & 4095;
     s_sf.frame = (uint32_t)s_frame_count;
 }
+/* ⭐ 14.12.2026 ночь, последнее: от первого лица вне прицела (main.cpp, DC_FP_TURN_INSTANT) - тело рисуется ровно по курсу камеры
+ * прохода (memory.c dc_nots_view_q), а не по курсу, что main.cpp видел на опросе пада: strafe_draw_enter берёт его на отрисовке,
+ * направление ног сдвигается на ту же разницу */
+void dc_strafe_draw_fp(void) { extern uint64_t s_frame_count; s_sf.fpv = (uint32_t)s_frame_count; }
 /* 12.10 ночь: смещение перекрестия от направления камеры (кванты, + вправо; main.cpp, пока идёт стрейф) - оно правее камеры на
  * ~8-12°. Ноги считают направление на круге клипов от «камеры» (корпус минус это смещение; доворот режима 2 - вместе с корпусом). */
 void dc_strafe_legs_frame(int q) { s_sf.lf_q = q; }
@@ -1848,7 +1925,8 @@ static struct { float phi, th, thv, won; uint32_t frame, spd_frame; float spdk; 
                 float tg, twa, twc, tw0, twt; int tws, twi; uint32_t twf;   /* 13.10 поздний вечер: клэмп таза от корпуса (tw_max), кванты: поворот позы
                                                                              * в этом такте (tg), выдано (twa), цель (twc), бленд от tw0 и его время (twt,
                                                                              * меньше 0 - нет), сторона за 180° (tws), готово (twi), такт (twf) */
-                float hdy; int hdy_m, hdy_ok; uint32_t hdy_key; } s_sl;    /* 13.10: рост клипов под ходьбу текущего оружия */
+                float hdy; int hdy_m, hdy_ok; uint32_t hdy_key;            /* 13.10: рост клипов под ходьбу текущего оружия */
+                int fp_idle_ok; float fp_idle[24]; } s_sl;                 /* 14.12: от первого лица вне прицела - её стойка (ноги и таз) */
 #ifdef DCME_RELEASE   /* ME aim-walk tuning: our data from the program (dc_pak.c) */
 #include "dc_pak.h"
 #pragma push_macro("GetFileAttributesExA")
@@ -2149,8 +2227,27 @@ static float sl_clip_yaw(int kd) {
     }
     return y[mir][c];
 }
+/* ⭐ 15.12.2026 (игрок: «при ходьбе обычной... ноги с пелвисом, они немного под углом, как будто бы я типа в прицеле стою... возьми
+ * нормальный локомоушен для обычной ходьбы Регины»; «при ходьбе звук шагов расходится с анимацией шагов»). От первого лица вне
+ * прицела узлом «вперёд» круга ног была её ходьба прицела (M11 набора оружия: таз повёрнут к корпусу на ~10°, корень ниже), а фаза
+ * ног шла своим ходом: игра в act 1 играет её обычную ходьбу (ядро, 30 кадров, метки звука шага - кадры 8 и 23), и шаги звучали
+ * мимо стоп. Теперь от первого лица её ходьба - та, что играет игра (моушен её записи, ключ на кадр - sl_core_walk): узел «вперёд» -
+ * её кадр фазы как есть, постановки стоп - по её стопам (FK: кадр после самого дальнего выноса стопы вперёд); фаза идёт с кадром
+ * игры и тянется к нему долей DC_FP_WALK_LOCK (0.5 за такт) - постановки клипов всех направлений приходятся на звук шага. Рост
+ * клипов, разворот их таза и ровный корпус на шаге вбок - от её ходьбы (а не от M11). Скорость: вперёд - её родная, клипы и шаг
+ * назад - под длину их цикла на её частоте шага (fk * 34 / nf). Пока ноги после ходьбы уходят в стойку - от той же ходьбы. Прицел -
+ * как было. DC_FP_NORMAL_WALK=0 - как было. */
+static struct { int on, lock, ok, nf, tr, tl, fr, pfr, plock; uint32_t dptr, data, sum, wf; float base_yaw, hdy, t0m[3], w; } s_slc;
+/* 15.12 (3): s_slc.w - доля её ходьбы против ходьбы прицела набора (1 - её, 0 - прицела); переход - за DC_FP_WALK_BLEND с */
 /* средний курс таза её ходьбы с оружием (моушен wm) - от него отсчитывается разворот таза клипов */
+static float sl_base_yaw_set(uint8_t *ram, int wm);
 static float sl_base_yaw(uint8_t *ram, int wm) {
+    const float ob = sl_base_yaw_set(ram, wm);
+    if (!s_slc.on) return ob;                                    /* 15.12: от первого лица - её обычная ходьба (доля w) */
+    if (ob < -9000.f || s_slc.w >= 0.999f) return s_slc.base_yaw;
+    return ob + sl_wq(s_slc.base_yaw - ob) * s_slc.w;
+}
+static float sl_base_yaw_set(uint8_t *ram, int wm) {
     if (wm < 0 || wm >= s_ao_nmot || s_ao_mots[wm].nf < 16 || s_ao_mots[wm].nf > 64) return -9999.f;
     if (s_sl.base_m != wm || s_sl.base_key != s_ao_ext.key) {
         float cs = 0.f, sn = 0.f;
@@ -2233,7 +2330,13 @@ static void sl_leg_ik(float *p, const float A[2][3]) {
  * руках - привстаёт; выровняй по росту оригинальных, во всех режимах с чужими анимациями»): клипы подогнаны по высоте корня к её
  * ходьбе с пистолетом (SL_REF_Y); с другим оружием её ходьба ниже (дробовик M18: корень -1094 против -1115, стойки -1075) - корень
  * клипа опускается на разницу средних высот корня её ходьбы с этим оружием, ноги - IK к прежним стопам. height_fit 0 - выкл. */
+static float sl_height_dy_set(uint8_t *ram, int wm);
 static float sl_height_dy(uint8_t *ram, int wm) {
+    const float oh = sl_height_dy_set(ram, wm);
+    if (!s_slc.on) return oh;                                    /* 15.12: от первого лица - рост её обычной ходьбы (доля w) */
+    return oh + (s_slc.hdy * sl_lv_f("height_fit", 1.f) - oh) * s_slc.w;
+}
+static float sl_height_dy_set(uint8_t *ram, int wm) {
     if (wm < 0 || wm >= s_ao_nmot || s_ao_mots[wm].nf < 16 || s_ao_mots[wm].nf > 64) return 0.f;
     if (!s_sl.hdy_ok || s_sl.hdy_m != wm || s_sl.hdy_key != s_ao_ext.key) {
         float sy = 0.f;
@@ -2245,6 +2348,103 @@ static float sl_height_dy(uint8_t *ram, int wm) {
     }
     return s_sl.hdy * sl_lv_f("height_fit", 1.f);
 }
+static float sl_core_lockk(void) {
+    static float k = -1.f;
+    if (k < 0.f) { const char *e = getenv("DC_FP_WALK_LOCK"); k = e ? (float)atof(e) : 0.5f; if (k < 0.f) k = 0.f; if (k > 1.f) k = 1.f; }
+    return k;
+}
+static float sl_core_blend_s(void) {
+    static float s = -1.f;
+    if (s < 0.f) { const char *e = getenv("DC_FP_WALK_BLEND"); s = e ? (float)atof(e) : 0.25f; if (s < 0.01f) s = 0.01f; }
+    return s;
+}
+static int sl_core_en(void) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("DC_FP_NORMAL_WALK"); en = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "first person walk: %s (DC_FP_NORMAL_WALK=%d); the leg phase follows the game's frame, pulled %.2f per "
+                                  "tick (DC_FP_WALK_LOCK), to the aim walk and back over %.2f s (DC_FP_WALK_BLEND)%c",
+                                  en ? "her own walk that the game plays, the strafe clips around it"
+                                  : "the aim walk of her weapon set, as before", en, sl_core_lockk(), sl_core_blend_s(), 10); }
+    return en;
+}
+static uint32_t sl_core_sum(const uint8_t *ram, uint32_t data) { uint32_t s = 0; for (uint32_t i = 0; i < 80u; i++) s = s * 31u + ram[data + i]; return s; }
+/* её ходьба, которую игра играет сейчас (act 1): запись моушена проверяется, ходьба изучается раз на моушен; 1 - s_slc.fr = кадр игры.
+ * 15.12 (2) (прогон fw_new): в первый такт шага игра ещё играет стойку (20 кадров, обе стопы ставятся в одном кадре), после прицела
+ * такт - ходьбу прицела набора (M11): их брало за её ходьбу - перечитывалось и писалось в журнал на каждом старте шага, фаза на такт
+ * шла по сломанной разметке. Теперь её ходьба - моушен, где стопы ставятся через полцикла (+-1/6), и не ходьба прицела набора
+ * (M wm, wm+1); отвергнутый запоминается (8 записей, причина в журнале один раз), узнанная ходьба остаётся. */
+static int sl_core_walk(uint8_t *ram, int wm) {
+    const uint32_t dptr = lad_u32(ram, 0xB92FCu), data = dptr & 0x1FFFFFu, keys = lad_u32(ram, 0xB92E4u) & 0x1FFFFFu;
+    if (keys < 0x10008u || keys + 0x108u > 0x200000u || data < 0x10000u || data + 64u * 80u > 0x200000u) return 0;
+    if (lad_u32(ram, keys - 8u) != dptr) return 0;                       /* заголовок моушена: [данные][число ключей - 1][ключи] */
+    const uint32_t cnt = lad_u32(ram, keys - 4u);
+    if (cnt < 15u || cnt > 63u) return 0;
+    const int nf = (int)cnt + 1;
+    const uint32_t cur = lad_u32(ram, 0xB92E0u) & 0x1FFFFFu;
+    if (cur < data || (cur - data) % 80u != 0u || (cur - data) / 80u >= (uint32_t)nf) return 0;
+    const uint32_t sum = sl_core_sum(ram, data);
+    if (!(s_slc.ok == 1 && s_slc.dptr == dptr && s_slc.sum == sum)) {
+        static uint32_t rj_d[8], rj_s[8]; static int rj_n = 0;
+        for (int i = 0; i < 8; i++) if (rj_d[i] == dptr && rj_s[i] == sum) return 0;
+        char why[96]; why[0] = 0;
+        for (int i = 0; i < nf && !why[0]; i++) if (ram[keys + 4u * (uint32_t)i + 1u] != (uint8_t)i) snprintf(why, sizeof why, "no key per frame (key %d)", i);
+        for (int m = wm; m <= wm + 1 && !why[0]; m++)
+            if (m >= 0 && m < s_ao_nmot && ((AP_BLOCK + s_ao_mots[m].data) & 0x1FFFFFu) == data)
+                snprintf(why, sizeof why, "the aim walk M%02d of her weapon set", m);
+        float zr = -1e9f, zl = -1e9f, cs = 0.f, sn = 0.f, sy = 0.f, tc[3] = { 0.f, 0.f, 0.f }, ts[3] = { 0.f, 0.f, 0.f };
+        int kr = 0, kl = 0;
+        if (!why[0]) for (int k = 0; k < nf; k++) {
+            const uint8_t *f = ram + data + (uint32_t)k * 80u;
+            int ang[45]; ao_unpack45(f, ang);
+            float W[15][9], P[15][3]; ao_fk(ang, W, P);
+            const float rz = (float)*(const int16_t *)(f + 4);
+            if (P[11][2] + rz > zr) { zr = P[11][2] + rz; kr = k; }          /* правая стопа дальше всего вперёд */
+            if (P[14][2] + rz > zl) { zl = P[14][2] + rz; kl = k; }
+            float p[24]; sl_from_frame(f, p); const float a = sl_pose_yaw(p) * AO_ANG; cs += cosf(a); sn += sinf(a);
+            sy += (float)*(const int16_t *)(f + 2);
+            for (int c = 0; c < 3; c++) { tc[c] += cosf((float)ang[c] * AO_ANG); ts[c] += sinf((float)ang[c] * AO_ANG); }
+        }
+        const int tr = (kr + 1) % nf, tl = (kl + 1) % nf, dd = ((tl - tr) % nf + nf) % nf;   /* постановка - кадр после выноса */
+        if (!why[0] && abs(2 * dd - nf) * 3 > nf) snprintf(why, sizeof why, "not a walk - the feet go down at frames %d and %d", tr, tl);
+        if (why[0]) { rj_d[rj_n] = dptr; rj_s[rj_n] = sum; rj_n = (rj_n + 1) & 7;
+                      fprintf(stderr, "first person walk: the motion %08X (%d frames) is not her walk - %s%c", dptr, nf, why, 10);
+                      return 0; }
+        s_slc.dptr = dptr; s_slc.sum = sum; s_slc.data = data; s_slc.nf = nf; s_slc.tr = tr; s_slc.tl = tl;
+        s_slc.base_yaw = atan2f(sn, cs) / AO_ANG;
+        s_slc.hdy = sy / (float)nf - (float)SL_REF_Y;
+        for (int c = 0; c < 3; c++) s_slc.t0m[c] = atan2f(ts[c], tc[c]) / AO_ANG;
+        char fl[64]; int nfl = 0; fl[0] = 0;
+        for (int i = 0; i < nf && nfl < 56; i++) if (ram[keys + 4u * (uint32_t)i + 3u]) nfl += snprintf(fl + nfl, sizeof fl - (size_t)nfl, " %d", i);
+        s_slc.ok = 1;
+        fprintf(stderr, "first person walk: her walk %08X, %d frames, feet down at frames %d (right) and %d (left), step sounds at "
+                        "frames%s; pelvis %.1f deg, root %.0f (the clips %s by %.0f)%c", dptr, nf, s_slc.tr, s_slc.tl, nfl ? fl : " none",
+                s_slc.base_yaw * 360.f / 4096.f, sy / (float)nf, s_slc.hdy >= 0.f ? "lowered" : "raised", fabsf(s_slc.hdy), 10);
+    }
+    s_slc.fr = (int)((cur - data) / 80u);
+    return 1;
+}
+static int sl_core_pose(uint8_t *ram, float ph, float *o) {      /* её ходьба в кадре фазы (без поворота таза и подгонки роста) */
+    const int nf = s_slc.nf;
+    float f = sl_ph2frame(ph, s_slc.tr, s_slc.tl, nf);
+    const int i0 = (int)f % nf, i1 = (i0 + 1) % nf; const float t = f - floorf(f);
+    float a[24], b[24];
+    sl_from_frame(ram + s_slc.data + (uint32_t)i0 * 80u, a);
+    sl_from_frame(ram + s_slc.data + (uint32_t)i1 * 80u, b);
+    sl_lerp(a, b, t, o); return 1;
+}
+static float sl_own_mean_yaw(uint8_t *ram, int m);
+/* 15.12 (2): средняя высота корня моушена набора (Y вниз) */
+static float sl_own_mean_root(uint8_t *ram, int m) {
+    static float y = 0.f; static int ym = -1; static uint32_t yk = 0;
+    if (m < 0 || m >= s_ao_nmot || s_ao_mots[m].nf < 16 || s_ao_mots[m].nf > 64) return -9999.f;
+    if (ym != m || yk != s_ao_ext.key) {
+        float s = 0.f;
+        for (int k = 0; k < s_ao_mots[m].nf; k++) s += (float)*(const int16_t *)(ram + AP_BLOCK + s_ao_mots[m].data + (uint32_t)k * 80u + 2u);
+        y = s / (float)s_ao_mots[m].nf; ym = m; yk = s_ao_ext.key;
+    }
+    return y;
+}
+static float sl_fwd_w(float th) { float t; const int i = sl_seg(th, &t); return (s_sl.kd[i] == -1 ? 1.f - t : 0.f) + (s_sl.kd[i + 1] == -1 ? t : 0.f); }
 static int sl_node_pose(uint8_t *ram, int kd, int wm, float ph, float *o) {
     if (kd >= 0) { sl_clip_pose(kd, ph, o);
                    const int mir = kd >= SL_MIRROR;
@@ -2262,6 +2462,29 @@ static int sl_node_pose(uint8_t *ram, int kd, int wm, float ph, float *o) {
                    o[1] += sl_height_dy(ram, wm);                         /* 13.10: рост - под ходьбу текущего оружия (Y вниз) */
                    if (sl_lv_f("foot_lock", 1.f) != 0.f) sl_leg_ik(o, A0);
                    return 1; }
+    if (kd == -1 && s_slc.on) {                                   /* 15.12: от первого лица вперёд - её обычная ходьба */
+        if (s_slc.w >= 0.999f) return sl_core_pose(ram, ph, o);
+        float a[24], c[24];                                         /* 15.12 (3): вход в прицел и выход - смесь с ходьбой прицела */
+        if (!sl_own_pose(ram, wm, 0, ph, a)) return sl_core_pose(ram, ph, o);
+        sl_core_pose(ram, ph, c); sl_blend(a, c, s_slc.w, o); return 1;
+    }
+    /* 15.12 (2): назад - ходьба прицела набора назад (M12): её таз повёрнут, как в прицеле (прогон fw_new: -18 от корпуса). При её
+     * ходьбе таз - к курсу её ходьбы (pelvis_twist.own_back, 0 - полностью), корень - на рост её ходьбы, стопы - на месте (IK), как
+     * у клипов */
+    if (kd == -2 && s_slc.on) {
+        if (!sl_own_pose(ram, wm + 1, 1, ph, o)) return 0;
+        float A0[2][3]; sl_leg_points(o, A0);
+        const float my = sl_own_mean_yaw(ram, wm + 1), ry = sl_own_mean_root(ram, wm + 1), tw = sl_lv_f("pelvis_twist.own_back", 0.f);
+        const float dq = my > -9000.f ? -(1.f - tw) * sl_wq(my - s_slc.base_yaw) : 0.f;
+        const float dy = ry > -9000.f ? (s_slc.hdy + (float)SL_REF_Y - ry) * sl_lv_f("height_fit", 1.f) : 0.f;
+        if (tw < 0.999f) sl_twist(o, dq * s_slc.w);
+        o[1] += dy * s_slc.w;
+        if (sl_lv_f("foot_lock", 1.f) != 0.f) sl_leg_ik(o, A0);
+        { static uint32_t ld = 0; static int lm = -1; if (ld != s_slc.dptr || lm != wm + 1) { ld = s_slc.dptr; lm = wm + 1;
+            fprintf(stderr, "first person walk: the back step M%02d - pelvis turned %.1f deg to her walk's course, root %s by %.0f%c",
+                    wm + 1, dq * 360.f / 4096.f, dy >= 0.f ? "lowered" : "raised", fabsf(dy), 10); } }
+        return 1;
+    }
     return kd == -1 ? sl_own_pose(ram, wm, 0, ph, o) : sl_own_pose(ram, wm + 1, 1, ph, o);
 }
 /* 13.10 поздний вечер (5): средний курс таза позы узла круга (кванты, система персонажа, + вправо) - как его строит sl_node_pose:
@@ -2349,6 +2572,11 @@ static void sl_legs(uint8_t *ram, int fresh) {
     extern uint64_t s_frame_count; const uint32_t fr = (uint32_t)s_frame_count;
     sl_live_poll();
     const int sub = ram[0xB92CA], act = ram[0xB92C9];
+    /* 14.12.2026: от первого лица вне прицела (main.cpp, ветка после прицела) её ходьба (act 1) - шаг стрейфа, как походка с
+     * оружием (sub 5) в прицеле; бег (act 5) - её ноги */
+    extern int dc_fp_active(void);
+    const int fpn = dc_fp_active() && act != 6;
+    const int step_sub = fpn ? (act == 1) : (sub == 5);
     const float thb = sl_wq((float)(((s_sf.legs_q - s_sf.aim_q + 2048) & 4095) - 2048));   /* движение от корпуса, + вправо */
     /* 12.10 ночь (игрок: «перебираешь направления или крутишь стик - таз бесится, рывки и дрожание»): при узкой смеси (0.5) клип
      * на каждых 45° менялся за 2-3 такта, а поворот ног под шаг прыгал от -12° до +12°. Теперь направление на круге клипов - от
@@ -2359,6 +2587,28 @@ static void sl_legs(uint8_t *ram, int fresh) {
     /* 1. её походка в наборе оружия (как у режима 3): моушен ходьбы и фаза по кадру, который играет игра */
     int wm = -1;
     if (m3_pose(ram)) wm = s_m3.learned ? s_m3.walk_m : s_ao_ext.mot[0] - 4;
+    /* 15.12.2026: от первого лица её ходьба - та, что играет игра (выше, s_slc): узнана - узел «вперёд», рост, таз и корпус от неё;
+     * пока игра играет её (act 1) - фаза за кадром игры */
+    s_slc.on = 0; s_slc.lock = 0;
+    { int want = 0;                                                  /* 1 - её ходьба, 2 - прицел (к ходьбе прицела), 0 - сразу без неё */
+      if (dc_fp_active() && wm >= 0 && sl_core_en()) {
+          if (fpn && act == 1 && sl_core_walk(ram, wm)) s_slc.lock = 1;
+          if (s_slc.ok == 1 && sl_core_sum(ram, s_slc.data) == s_slc.sum) want = fpn ? 1 : 2; else s_slc.lock = 0;
+      }
+      /* 15.12 (3) (прогон fw_sg): вход в прицел менял узел «вперёд» с её ходьбы на ходьбу прицела разом - с дробовиком корпус
+       * проседал на 6 см за кадр (с пистолетом на 3.4). Теперь доля w идёт к 0 в прицеле и к 1 вне его за DC_FP_WALK_BLEND с */
+      if (!want) s_slc.w = 0.f;
+      else {
+          const float tg = want == 1 ? 1.f : 0.f;
+          const uint32_t dfw = s_slc.wf ? fr - s_slc.wf : 2u;
+          const float st = (float)(dfw > 8u ? 8u : dfw) / 60.f / sl_core_blend_s();
+          if (s_slc.w < tg) { s_slc.w += st; if (s_slc.w > tg) s_slc.w = tg; }
+          else if (s_slc.w > tg) { s_slc.w -= st; if (s_slc.w < tg) s_slc.w = tg; }
+      }
+      s_slc.wf = fr;
+      s_slc.on = s_slc.w > 0.001f;
+      if (!s_slc.on) s_slc.lock = 0;
+    }
     float dt = 0.f;
     if (fr != s_sl.frame) {
         const uint32_t df = s_sl.frame ? fr - s_sl.frame : 2u; s_sl.frame = fr;
@@ -2369,7 +2619,7 @@ static void sl_legs(uint8_t *ram, int fresh) {
         /* 12.10 ночь (быстрое нажатие в обратную сторону - ноги ещё наполовину шли прежним шагом и прокручивались на 180° через
          * задние клипы уже на ходу, рывки до 26°): разворот направления ног больше 100° - сначала ноги к стойке (доля скорости
          * к нулю, шаг игры тоже), там направление сменяется сразу, потом разгон по новому. */
-        const int walking = fresh && sub == 5;
+        const int walking = fresh && step_sub;
         /* 13.10 день (3), режим 3: и когда поза ждёт на боку смены варианта, а направление ушло от бока дальше m3_wait_dip (30°) -
          * ноги тормозят, как на развороте (ниже, в конце позы на круге): ожидание кончается фазой шага или стойкой, поворот ног не
          * растёт (было: назад-влево -> назад ждало до 0.8 с, поворот ног до 90°, таз на 112° от корпуса). Смена варианта вне своей
@@ -2390,9 +2640,23 @@ static void sl_legs(uint8_t *ram, int fresh) {
         /* фаза - СВОЯ и непрерывная: шагает с долей скорости (стопы не скользят на разгоне и торможении); игра на каждом новом
          * нажатии начинает свою ходьбу с одного кадра - раньше фаза прыгала туда же и анимация «сбрасывалась». К фазе походки
          * игры она лишь мягко подтягивается, когда впереди её родная ходьба (корпус игры в такт ногам). */
-        s_sl.phi += dt * 30.f / 34.f * s_sl.ks; s_sl.phi -= floorf(s_sl.phi);
+        /* 15.12.2026: от первого лица, пока игра играет её ходьбу, - фаза идёт с кадром игры и тянется к нему (звук шага - по
+         * меткам её кадров); со стойки (ноги ещё в стойке) - сразу на кадр игры; иначе - как было, своим ходом */
+        if (s_slc.lock) {
+            const int nfc = s_slc.nf; int dfr = ((s_slc.fr - s_slc.pfr) % nfc + nfc) % nfc;
+            const float tph = sl_frame2ph((float)s_slc.fr, s_slc.tr, s_slc.tl, nfc);
+            if (!s_sl.init || sl_smooth(s_sl.ks) < 0.1f) s_sl.phi = tph;
+            else {
+                if (s_slc.plock && dfr <= 3) s_sl.phi += (float)dfr / (float)nfc;
+                float e = tph - s_sl.phi; e -= floorf(e + 0.5f);
+                s_sl.phi += e * sl_core_lockk();
+            }
+            s_sl.phi -= floorf(s_sl.phi);
+        } else { const float cad = s_slc.on ? s_slc.w / (float)s_slc.nf + (1.f - s_slc.w) / 34.f : 1.f / 34.f;
+                 s_sl.phi += dt * 30.f * cad * s_sl.ks; s_sl.phi -= floorf(s_sl.phi); }
+        s_slc.pfr = s_slc.fr; s_slc.plock = s_slc.lock;
         { int mm = -1, kk = 0;
-          if (wm >= 0 && sub == 5 && ao_last_motion(&mm, &kk) && mm == wm) {
+          if (!s_slc.lock && wm >= 0 && sub == 5 && ao_last_motion(&mm, &kk) && mm == wm) {
               float tt; const int si0 = sl_seg(thq, &tt);
               const float wown = (s_sl.kd[si0] == -1 ? 1.f - tt : 0.f) + (s_sl.kd[si0 + 1] == -1 ? tt : 0.f);
               float e = sl_frame2ph((float)kk, SL_OWN_TD_FWD, SL_OWN_TDL_FWD, s_ao_mots[wm].nf) - s_sl.phi; e -= floorf(e + 0.5f);
@@ -2403,7 +2667,7 @@ static void sl_legs(uint8_t *ram, int fresh) {
             s_sl.hold = 12; s_sl.hold_x = *(const int16_t *)(ram + 0xB92ACu); s_sl.hold_z = *(const int16_t *)(ram + 0xB92B0u); }
         if (sub == 5 || act != 6) s_sl.hold = 0; else if (s_sl.hold > 0) s_sl.hold--;
         s_sl.prev_sub = sub;
-        const float wt = ((fresh && sub == 5) || s_sl.hold > 0) ? 1.f : 0.f;
+        const float wt = ((fresh && step_sub) || s_sl.hold > 0) ? 1.f : 0.f;
         { float wtm = sl_lv_f("won_time", 0.25f); if (wtm < 0.05f) wtm = 0.05f;   /* переход ног игры <-> стрейф (12.10 ночь: 0.17 -> 0.25 с, ровнее старт) */
           if (s_sl.won < wt) { s_sl.won += dt / wtm; if (s_sl.won > wt) s_sl.won = wt; }
           else { s_sl.won -= dt / wtm; if (s_sl.won < wt) s_sl.won = wt; } }
@@ -2511,7 +2775,7 @@ static void sl_legs(uint8_t *ram, int fresh) {
                       if (!s_sl.lx[sp]) {
                           const float w0 = sp == 0 ? 0.64f : 0.17f, wl = sp == 0 ? 0.54f : 0.51f;
                           float in = s_sl.phi - w0; in -= floorf(in);
-                          const float cyc = (34.f / 30.f) / (s_sl.ks > 0.1f ? s_sl.ks : 0.1f);
+                          const float cyc = s_slc.lock ? (float)s_slc.nf / 30.f : (34.f / 30.f) / (s_sl.ks > 0.1f ? s_sl.ks : 0.1f);
                           if (in < wl && (wl - in) * cyc >= xf) s_sl.lx[sp] = 1;
                       }
                       if (s_sl.lx[sp]) {
@@ -2529,8 +2793,16 @@ static void sl_legs(uint8_t *ram, int fresh) {
         /* 13.10 день (3), режим 3: пока ноги ныряют в стойку ради смены варианта бока (и выныривают), шаг игры - не меньше m3_wait_speed
          * её шага (0.5): полная остановка на «назад-влево -> назад» читалась заминкой; стопы чуть скользят, пока ноги в стойке */
         { float kk = sl_spdk(); if (s_sl.dipk) { const float fl = sl_lv_f("m3_wait_speed", 0.5f); if (kk < fl) kk = fl; }
-          s_sl.k = s_sl.hold > 0 ? 0.f : (bk * wb + sk * (1.f - wb)) * sl_smooth(kk); }
-        if ((fresh && sub == 5) || s_sl.hold > 0) {
+          s_sl.k = s_sl.hold > 0 ? 0.f : (bk * wb + sk * (1.f - wb)) * sl_smooth(kk);
+          /* 14.12: от первого лица её ходьба (54 за такт) - со скоростью ходьбы с оружием (43): стопы клипов стрейфа не скользят */
+          if (fpn && act == 1) { static float fk = -1.f; if (fk < 0.f) { const char *e = getenv("DC_FP_WALK_K"); fk = e ? (float)atof(e) : 43.f / 54.f; if (fk < 0.05f) fk = 0.05f; }
+                                 /* 15.12: её обычная ходьба - вперёд её родной шаг (54), клипы и шаг назад - под длину цикла на её частоте */
+                                 const float ko = s_sl.k * fk;
+                                 if (s_slc.on) { const float wf = sl_fwd_w(thq), cr = 34.f / (float)s_slc.nf;
+                                                 const float kc = s_sl.hold > 0 ? 0.f : (wf + (bk * wb + sk * (1.f - wb - wf)) * fk * cr) * sl_smooth(kk);
+                                                 s_sl.k = ko + (kc - ko) * s_slc.w; }
+                                 else s_sl.k = ko; } }
+        if ((fresh && step_sub) || s_sl.hold > 0) {
             s_sl.k_frame = fr;
             if (s_sl.v_have) {                                   /* шаг следующего такта = скорость игры * наш множитель */
                 const int nv = (int)lroundf((float)s_sl.v_game * s_sl.k);
@@ -2562,7 +2834,7 @@ static void sl_legs(uint8_t *ram, int fresh) {
             else if (v >= 0.999f) okn = sl_node_pose(ram, kb2, wm, s_sl.phi, N);
             else { okn = sl_node_pose(ram, kf, wm, s_sl.phi, nf) && sl_node_pose(ram, kb2, wm, s_sl.phi, nb); if (okn) sl_blend(nf, nb, v, N); }
             okp = okn && sl_node_pose(ram, s_sl.kd[lat_a ? si + 1 : si], wm, s_sl.phi, D);
-            if (okp && dc_aim_walk_raw() == 6) {
+            if (okp && dc_aim_walk_raw() == 6 && !dc_fp_active()) {
                 const float mf = sl_node_mean_yaw(ram, kf, wm);
                 const float mn = (v <= 0.001f || kb2 < -2) ? mf : sl_wq(mf + sl_wq(sl_node_mean_yaw(ram, kb2, wm) - mf) * (v >= 0.999f ? 1.f : v));
                 const float md = sl_node_mean_yaw(ram, s_sl.kd[lat_a ? si + 1 : si], wm);
@@ -2570,7 +2842,7 @@ static void sl_legs(uint8_t *ram, int fresh) {
             }
         } else {
             okp = sl_node_pose(ram, s_sl.kd[si], wm, s_sl.phi, a) && sl_node_pose(ram, s_sl.kd[si + 1], wm, s_sl.phi, b);
-            if (okp && dc_aim_walk_raw() == 6) { pmA = sl_node_mean_yaw(ram, s_sl.kd[si], wm); pmB = sl_node_mean_yaw(ram, s_sl.kd[si + 1], wm); }
+            if (okp && dc_aim_walk_raw() == 6 && !dc_fp_active()) { pmA = sl_node_mean_yaw(ram, s_sl.kd[si], wm); pmB = sl_node_mean_yaw(ram, s_sl.kd[si + 1], wm); }
         }
     }
     s_sl.te = te;
@@ -2594,7 +2866,7 @@ static void sl_legs(uint8_t *ram, int fresh) {
          * больше m6_pelvis_max (45°, мягко). Стойка, старт и разворот через стойку - без отставания. Только режим 6. */
         s_sl.pmc = 0.f;
         { const float om = sl_lv_f("m6_pelvis_omega", 8.f);
-          if (dc_aim_walk_raw() == 6 && om > 0.f) {
+          if (dc_aim_walk_raw() == 6 && !dc_fp_active() && om > 0.f) {
               const float tgt = sl_wq(pmA + sl_wq(pmB - pmA) * te + s_sl.rho);
               /* старт, стойка, разворот через стойку: пружина - от таза, который нарисован сейчас (на старте - её стойка), а не
                * сразу на цели (старт назад-влево: поза «влево» с поворотом ног до 50° включалась за 0.25 с - таз на -69° от корпуса) */
@@ -2621,7 +2893,9 @@ static void sl_legs(uint8_t *ram, int fresh) {
      * M17: корень на 30 ед. впереди, ноги почти те же). Через ~0.4 с, когда ноги возвращались игре, таз уезжал на 3 см над
      * стоящими стопами. Теперь цель остановки - стойка, которую рисует игра (её живая поза, когда она стоит в прицеле в одной из
      * стоек набора), до остановки - последняя такая (новый набор оружия - заново), без неё - «прямо». */
-    { int mm = -1, kk = 0;
+    /* 14.12: от первого лица вне прицела - её собственная стойка (strafe_draw_enter запоминает, пока она стоит), без неё - живая поза */
+    if (fpn) memcpy(idle, s_sl.fp_idle_ok ? s_sl.fp_idle : live, sizeof idle);
+    else { int mm = -1, kk = 0;
       if (s_sl.idle_ok && s_sl.idle_key != s_ao_ext.key) s_sl.idle_ok = 0;
       if (act == 6 && sub == 1 && s_ao_ext.valid && ao_last_motion(&mm, &kk) &&
           (mm == s_ao_ext.mot[0] || mm == s_ao_ext.mot[1] || mm == s_ao_ext.mot[2])) {
@@ -2653,7 +2927,9 @@ static void sl_legs(uint8_t *ram, int fresh) {
         s_sl.active = 1;
         if (wsc > 0.002f) {
             float L0[9]; int ql[3]; sf_load((const int16_t *)(ram + AP_NODES), L0); ao_decompose(L0, ql);
-            int T0[3]; for (int c = 0; c < 3; c++) T0[c] = (int)lroundf((float)ql[c] + sl_wq(s_sl.t0m[c] - (float)ql[c]) * wsc) & 4095;
+            float t0mm[3];                                                /* 15.12: от первого лица - корпус её обычной ходьбы (доля w) */
+            for (int c = 0; c < 3; c++) t0mm[c] = s_slc.on ? s_sl.t0m[c] + sl_wq(s_slc.t0m[c] - s_sl.t0m[c]) * s_slc.w : s_sl.t0m[c];
+            int T0[3]; for (int c = 0; c < 3; c++) T0[c] = (int)lroundf((float)ql[c] + sl_wq(t0mm[c] - (float)ql[c]) * wsc) & 4095;
             float Ln[9]; ao_euler(T0[0], T0[1], T0[2], Ln);
             int16_t *N0 = (int16_t *)(ram + AP_NODES);
             memcpy(s_sf.t0saved, N0, sizeof s_sf.t0saved); sf_store(Ln, N0); memcpy(s_sf.t0wrote, N0, sizeof s_sf.t0wrote); s_sf.t0applied = 1;
@@ -2710,12 +2986,54 @@ static void sl_legs(uint8_t *ram, int fresh) {
                         wst, s_sl.ws, s_sl.k, s_sl.rho, s_sl.lv[0], s_sl.lv[1], s_sl.thp, s_sl.hdy, s_sl.h3, s_sl.hg, fr - s_goal_f <= 3u ? s_goal_q : 9999, twd, s_sl.vw, s_sl.tg * 360.f / 4096.f, s_sl.pmc * 360.f / 4096.f, 10);
       { static int dbgp = -1; if (dbgp < 0) { const char *e = getenv("DC_STRAFE_DBG"); dbgp = (e && *e == '2') ? 1 : 0; }   /* 2: итоговая поза ног */
         if (dbgp) { fprintf(stderr, "strafe4p: f=%u", fr); for (int i = 0; i < 24; i++) fprintf(stderr, " %.1f", out[i]); fprintf(stderr, "%c", 10); } } }
+    if (s_slc.on) { static int dbgc = -1; if (dbgc < 0) { const char *e = getenv("DC_STRAFE_DBG"); dbgc = (e && (*e == '1' || *e == '2')) ? 1 : 0; }
+      if (dbgc) fprintf(stderr, "fpwalk: f=%u act=%d lock=%d game frame %d (feet %d/%d of %d) phase %.3f game phase %.3f k=%.3f won=%.2f ks=%.2f w=%.2f%c",
+                        fr, act, s_slc.lock, s_slc.fr, s_slc.tr, s_slc.tl, s_slc.nf, s_sl.phi,
+                        s_slc.lock ? sl_frame2ph((float)s_slc.fr, s_slc.tr, s_slc.tl, s_slc.nf) : -1.f, s_sl.k, s_sl.won, s_sl.ks, s_slc.w, 10); }
     { static long n = 0; if (++n <= 3 || (n % 1800) == 0)
         fprintf(stderr, "aimwalk: strafe legs from the player's set (legs 4) - direction %.0f deg, walk motion M%02d, phase %.2f%c",
                 s_sl.th * 360.f / 4096.f, wm, s_sl.phi, 10); }
 }
+/* ⭐ 14.12.2026 ночь, последнее: от первого лица на бегу (act 5) всё тело повёрнуто в камеру (курс прохода), а бежит она по курсу
+ * логики - вперёд-влево и вперёд-вправо до DC_FP_RUN_DEG (50°) от вида. Ноги бега - ноги игры, по корпусу: таз (узел 8) здесь
+ * поворачивается обратно к направлению бега вокруг её вертикали (R8' = R0^T * Ry(c) * R0 * R8), ноги идут за тазом - стопы бегут
+ * туда, куда она бежит, корпус и руки смотрят в камеру. Доля - за DC_FP_RUN_PELVIS_S (0.1 с) к цели и обратно к нулю (шаг, стойка,
+ * прицел); поворот больше 100° не делается. DC_FP_RUN_PELVIS=0 - всё тело в камеру и на бегу. */
+static float s_fpp_c = 0.f; static uint32_t s_fpp_f = 0;
+static void fp_run_pelvis(uint8_t *ram, int on, int dqs) {
+    extern uint64_t s_frame_count; const uint32_t fr = (uint32_t)s_frame_count;
+    static int en = -1; static float tau = 0.1f;
+    if (en < 0) { const char *e = getenv("DC_FP_RUN_PELVIS"); en = (e && *e == '0') ? 0 : 1;
+                  const char *t = getenv("DC_FP_RUN_PELVIS_S"); if (t) tau = (float)atof(t); if (tau < 0.f) tau = 0.f;
+                  fprintf(stderr, "first person run: %s (DC_FP_RUN_PELVIS=%d, blend %.2f s)%c",
+                          en ? "the pelvis and legs turn back to the run direction, the torso faces the camera" : "off, the whole body faces the camera", en, tau, 10); }
+    if (!en) { s_fpp_c = 0.f; return; }
+    const uint32_t df = s_fpp_f ? fr - s_fpp_f : 99u; s_fpp_f = fr;
+    if (df > 4u) s_fpp_c = 0.f;                                                /* перерыв - заново */
+    const int run = on && ram[0xB92C9] == 5 && abs(dqs) <= 1138;
+    const float tgt = run ? -(float)dqs : 0.f;
+    if (df >= 1u && df <= 4u) {
+        float e = tgt - s_fpp_c; while (e > 2048.f) e -= 4096.f; while (e < -2048.f) e += 4096.f;
+        const float k = tau > 0.f ? 1.f - expf(-((float)df / 60.f) / tau) : 1.f;
+        s_fpp_c += e * k;
+        if (fabsf(tgt - s_fpp_c) < 0.5f) s_fpp_c = tgt;
+    }
+    const int ci = (int)lroundf(s_fpp_c);
+    if (ci == 0) return;
+    float L0[9], L0T[9], L8[9], W8[9], Rc[9], W8n[9], L8n[9];
+    sf_load((const int16_t *)(ram + AP_NODES), L0);
+    int16_t *P8 = (int16_t *)(ram + AP_NODES + AP_NODE_STRIDE * 8u);
+    sf_load(P8, L8);
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) L0T[r*3+c] = L0[c*3+r];
+    ao_mul(L0, L8, W8); ao_euler(0, ci, 0, Rc); ao_mul(Rc, W8, W8n); ao_mul(L0T, W8n, L8n);
+    for (int i = 0; i < 9; i++) if (fabsf(L8n[i]) > 7.9f) return;              /* не матрица поворота - не трогаем */
+    if (!s_sf.papplied) { memcpy(s_sf.psaved, P8, sizeof s_sf.psaved); s_sf.papplied = 1; }   /* стрейф таз не писал - вернуть игре её */
+    sf_store(L8n, P8); memcpy(s_sf.pwrote, P8, sizeof s_sf.pwrote);
+}
+static int s_fp_vf = 0;   /* 16.12 (3): эта отрисовка повернула её ровно на курс камеры прохода (fpv) - для глаза (fp_head_note) */
 static void strafe_draw_enter(void) {
     extern uint64_t s_frame_count;
+    s_fp_vf = 0;
     s_sf.applied = 0; s_sf.papplied = 0; s_sf.gapplied = 0; s_sf.rapplied = 0; s_sf.t0applied = 0;
     s_qsb.turn_now = 0;                                                        /* 12.11 (C2): доворот этой отрисовки - для смены оружия */
     { static int dbg = -1;                                                     /* DC_STRAFE_DBG=1: курс каждой отрисовки в прицеле */
@@ -2729,10 +3047,25 @@ static void strafe_draw_enter(void) {
                   (float)Md[4] / 4096.f, s_sf.aim_q, (uint32_t)s_frame_count - s_sf.frame <= 3u, 10);
       } }
     const int fresh = (uint32_t)s_frame_count - s_sf.frame <= 3u;
+    /* 14.12: от первого лица - стойка, пока она стоит без прицела (цель ног на остановке её ходьбы, sl_legs) */
+    extern int dc_fp_active(void);
+    const int fpa = dc_fp_active();
+    if (fpa) { uint8_t *rs = memory_get_ram_ptr();
+               if (rs && rs[0xB92C8] == 1 && rs[0xB92C9] == 0 && (lad_u32(rs, LAD_NODE0 + 56u) & 0x1FFFFFu) == 0xB928Cu) {
+                   sl_live_pose(rs, s_sl.fp_idle); s_sl.fp_idle_ok = 1; } }
     if (!fresh && !s_sl.active) return;                                      /* ноги после стрейфа ещё возвращаются к ногам игры */
     uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
-    if (ram[0xB92C8] != 1 || (fresh && ram[0xB92C9] != 6)) return;            /* только мир и прицел */
+    /* только мир и прицел; 14.12: от первого лица - и стоя, на ходу и на бегу без прицела (main.cpp, ветка после прицела) */
+    const int fp_ok = fpa && (ram[0xB92C9] == 0 || ram[0xB92C9] == 1 || ram[0xB92C9] == 5);
+    if (ram[0xB92C8] != 1 || (fresh && ram[0xB92C9] != 6 && !fp_ok)) return;
     if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return;       /* корень скелета - узел игрока */
+    /* ⭐ 14.12.2026 ночь, последнее: от первого лица вне прицела (main.cpp просила, dc_strafe_draw_fp) курс тела - курс камеры прохода
+     * (memory.c dc_nots_view_q): камера прохода посчитана до её отрисовки, а кадры между тактами держат её с камерой - тело смотрит
+     * ровно туда же, куда камера, в каждом кадре. Направление ног (legs_q) сдвигается на ту же разницу: шаг от тела тот же */
+    const int fpv = fresh && fp_ok && (uint32_t)s_frame_count - s_sf.fpv <= 3u;
+    if (fpv) { extern int dc_nots_view_q(int *q); int vq = 0;
+               if (dc_nots_view_q(&vq)) { const int dv = ((vq - s_sf.aim_q + 2048) & 4095) - 2048;
+                                          s_sf.aim_q = vq; s_sf.legs_q = (s_sf.legs_q + dv) & 4095; s_fp_vf = 1; } }
     static float sgn = 0.f;
     if (sgn == 0.f) { const char *e = getenv("DC_STRAFE_SIGN"); sgn = (e && atoi(e) < 0) ? -1.f : 1.f; }
     int16_t *M = (int16_t *)(ram + 0xB928Cu);
@@ -2757,6 +3090,24 @@ static void strafe_draw_enter(void) {
       if (dbg2) fprintf(stderr, "strafedbg:   drawn matyaw=%d (turned %d) legs %d%c", (int)lroundf(atan2f((float)M[2], (float)M[0]) / AO_ANG) & 4095,
                         dqs, s_sf.legs_q, 10); }
     sl_legs(ram, fresh);                                                    /* ноги - из набора стрейфов игрока */
+    fp_run_pelvis(ram, fpv, dqs);                                           /* 14.12 ночь: от первого лица на бегу таз и ноги - по бегу */
+}
+/* 14.12.2026 ночь, последнее: DC_FP_TURN_DBG=1 - от первого лица каждая отрисовка: курс камеры прохода (view), курс логики (ram),
+ * нарисованный курс (курс логики + поворот стрейфа) и его отставание от камеры (lag), курс матрицы актёра после всех правок (в нём
+ * ещё камера зоны игры - смотреть на постоянство mat-view), доля поворота таза на бегу */
+static void fp_turn_log(void) {
+    static int en = -1; if (en < 0) { const char *e = getenv("DC_FP_TURN_DBG"); en = (e && *e == '1') ? 1 : 0; }
+    if (!en) return;
+    extern int dc_fp_active(void); if (!dc_fp_active()) return;
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram || ram[0xB92C8] != 1) return;
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return;
+    extern int dc_nots_view_q(int *q); int vq = 0; if (!dc_nots_view_q(&vq)) return;
+    extern uint64_t s_frame_count;
+    const int ry = *(const int16_t *)(ram + 0xB92B6u) & 4095, dr = (ry + s_qsb.turn_now) & 4095;
+    const int16_t *M = (const int16_t *)(ram + 0xB928Cu);
+    const int my = (int)lroundf(atan2f((float)M[2], (float)M[0]) / AO_ANG) & 4095;
+    fprintf(stderr, "fpturn: f=%u act=%d sub=%d view=%d ram=%d drawn=%d lag=%d mat=%d mat-view=%d pelvis=%.0f%c", (uint32_t)s_frame_count,
+            ram[0xB92C9], ram[0xB92CA], vq, ry, dr, ((dr - vq + 2048) & 4095) - 2048, my, ((my - vq + 2048) & 4095) - 2048, s_fpp_c, 10);
 }
 static void strafe_draw_exit(void) {
     uint8_t *ram = memory_get_ram_ptr(); if (!ram) { s_sf.applied = s_sf.papplied = s_sf.gapplied = s_sf.rapplied = 0; return; }
@@ -2817,9 +3168,10 @@ static void pose_log(void) {
  * она уже не в прицеле - доворот пропадал в один кадр (замер, прицел со смены: мировой курс тот же, вся модель скачком
  * поворачивалась). Теперь доворот и смещение корня скелета (узел 0, +68), как они нарисованы до загрузки, уходят к живым тем же
  * весом, что и углы костей (ao_qs_blend_post). Выход - qsb_draw_exit (матрицу возвращает strafe_draw_exit). */
+static int s_qsb_dq_now = 0;   /* 15.12 ночь: доворот модели этой отрисовки от смены оружия - курс нарисованной модели (fp_head_note) */
 static void qsb_draw_enter(void) {
     extern uint64_t s_frame_count; const uint64_t fr = s_frame_count;
-    s_qsb.rapplied = 0;
+    s_qsb.rapplied = 0; s_qsb_dq_now = 0;
     uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
     if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return;       /* корень скелета - узел игрока */
     int16_t *rp = (int16_t *)(ram + LAD_NODE0 + 68u);
@@ -2843,6 +3195,7 @@ static void qsb_draw_enter(void) {
         ao_euler(0, dq, 0, Ry); ao_mul(R, Ry, Rn);
         memcpy(s_sf.saved, M, sizeof s_sf.saved); sf_store(Rn, M); memcpy(s_sf.wrote, M, sizeof s_sf.wrote);
         s_sf.applied = 1;                                                      /* матрицу вернёт strafe_draw_exit */
+        s_qsb_dq_now = dq;
     }
     if (s_qsb.src_root_ok) {
         for (int k = 0; k < 3; k++) {
@@ -2859,6 +3212,31 @@ static void qsb_draw_exit(void) {
     uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
     int16_t *rp = (int16_t *)(ram + LAD_NODE0 + 68u);
     if (rp[0] == s_qsb.rwrote[0] && rp[1] == s_qsb.rwrote[1] && rp[2] == s_qsb.rwrote[2]) for (int k = 0; k < 3; k++) rp[k] = s_qsb.rsaved[k];
+}
+/* 14.11.2026 (сборка Dev_Kick): удар ногой - корень скелета (узел 0, +68, в системе Регины) на время отрисовки идёт к корню
+ * кадра удара тем же весом, что и углы костей (ao_kick_post): прыжок, вынос вперёд, низкая стойка. Выход возвращает корень
+ * игры - её место, столкновения и камера сдвига не видят. */
+static void kick_draw_enter(void) {
+    s_kk.rapplied = 0;
+    int ang[45], root[3];
+    const float w = dc_kick_pose(ang, root);
+    if (w <= 0.f) return;
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return;       /* корень скелета - узел игрока */
+    int16_t *rp = (int16_t *)(ram + LAD_NODE0 + 68u);
+    for (int k = 0; k < 3; k++) {
+        s_kk.rsaved[k] = rp[k];
+        rp[k] = (int16_t)lroundf((float)rp[k] + ((float)root[k] - (float)rp[k]) * w);
+        s_kk.rwrote[k] = rp[k];
+    }
+    s_kk.rapplied = 1;
+}
+static void kick_draw_exit(void) {
+    if (!s_kk.rapplied) return;
+    s_kk.rapplied = 0;
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
+    int16_t *rp = (int16_t *)(ram + LAD_NODE0 + 68u);
+    if (rp[0] == s_kk.rwrote[0] && rp[1] == s_kk.rwrote[1] && rp[2] == s_kk.rwrote[2]) for (int k = 0; k < 3; k++) rp[k] = s_kk.rsaved[k];
 }
 /* ⭐ 20.11.2026 ночь (игрок, слот 17, ST109: «Идешь вправо-влево и через ступеньку... это выглядит не гладко... чтобы она просто
  * плавно там за полсекунды или секунду... на высоту этой ступеньки поднималась, когда заходит на нее и когда сходит, опускалась»;
@@ -2932,14 +3310,471 @@ static void step_draw_exit(void) {
                             (int)(int32_t)lad_u32(ram, 0xB9504u), (int)lad_s16(ram, 0xB92AEu), 10);
     if (rp[0] == s_stepd.wrote[0] && rp[1] == s_stepd.wrote[1] && rp[2] == s_stepd.wrote[2]) for (int k = 0; k < 3; k++) rp[k] = s_stepd.saved[k];
 }
+/* ===== ОТ ПЕРВОГО ЛИЦА: «ВИРТУАЛЬНАЯ КОСТЬ КОРПУСА» (14.12.2026, CAMERA -> First Person, memory.c dc_fp_active) ===============
+ * Игрок: «камера жёстко констрейнена к корпусу... он не дёргается анимацией своей, он стабилен полностью. Не шатается, не
+ * офсетится», «все анимации стрельбы с руками трогать не надо. Именно условная виртуальная кость корпуса, мы ею крутим. Мувмент ног
+ * остается такой же, как при прицеливании». func_80073F10 сцепляет узлы на месте: узел 0 (корпус) - от матрицы актёра M
+ * (0xB928C, вид камеры игры), остальные - от родителей; затем по ним проецирует (GTE, переприцел в нашу камеру: вид' = D вид + T,
+ * memory.c dc_nots_get_delta). На входе в неё (здесь, после всех прочих правок отрисовки) ЛОКАЛЬНЫЕ узлы переписываются так:
+ *  - корпус (узел 0): в нашем виде - постоянный поворот (система камеры) и место (0, U, -F) от глаза (глаз ставит memory.c: пояс
+ *    + Np^T (0,-U,F)). В виде игры это D^-1 (Rv, tv - T), локально - M^-1 от того: ни шага, ни качания, ни наклона анимации;
+ *  - руки (узлы 1 и 4): с 14.12 ночи по умолчанию (DC_FP_ARMS=0) - от неподвижного корпуса как есть (поворот корпуса игры у них
+ *    пропадает, плечи на месте - в беге иначе отрывались). DC_FP_ARMS=1 - прежнее: как их ставит игра относительно её системы
+ *    (поворот корпуса игры R0 на руку), только эта система - камера;
+ *  - таз (узел 8): мировой поворот - как у игры (ноги идут, как она их ведёт, и стрейф прицела), место - от пояса, как у игры
+ *    (DC_FP_LEGS=0); DC_FP_LEGS=1 - таз на месте, где его ставит игра;
+ *  - голова (узел 7) - от неподвижного корпуса; её не видно (растр).
+ * На выходе - вернуть то, что сцепка не переписала (повороты она заменяет сцепленными - так и у игры). */
+static struct { uint32_t mask; int16_t s[16][12], w[16][12]; } s_fpd;
+static int fp_inv3(const float *m, float *o) {
+    const float c0 = m[4]*m[8] - m[5]*m[7], c1 = m[5]*m[6] - m[3]*m[8], c2 = m[3]*m[7] - m[4]*m[6];
+    const float det = m[0]*c0 + m[1]*c1 + m[2]*c2;
+    if (fabsf(det) < 1e-6f) return 0;
+    const float k = 1.f / det;
+    o[0] = c0*k; o[1] = (m[2]*m[7] - m[1]*m[8])*k; o[2] = (m[1]*m[5] - m[2]*m[4])*k;
+    o[3] = c1*k; o[4] = (m[0]*m[8] - m[2]*m[6])*k; o[5] = (m[2]*m[3] - m[0]*m[5])*k;
+    o[6] = c2*k; o[7] = (m[1]*m[6] - m[0]*m[7])*k; o[8] = (m[0]*m[4] - m[1]*m[3])*k;
+    return 1;
+}
+static int16_t fp_s16(float v) { if (v > 32767.f) v = 32767.f; if (v < -32768.f) v = -32768.f; return (int16_t)lroundf(v); }
+static void fp_node_put(uint8_t *ram, int f, const float *R, const float *t) {     /* сохранить игровое, записать своё */
+    int16_t *N = (int16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)f);
+    for (int i = 0; i < 9; i++) s_fpd.s[f][i] = N[i];
+    for (int i = 0; i < 3; i++) s_fpd.s[f][9 + i] = N[34 + i];
+    if (R) sf_store(R, N);
+    if (t) for (int i = 0; i < 3; i++) N[34 + i] = fp_s16(t[i]);
+    for (int i = 0; i < 9; i++) s_fpd.w[f][i] = N[i];
+    for (int i = 0; i < 3; i++) s_fpd.w[f][9 + i] = N[34 + i];
+    s_fpd.mask |= 1u << f;
+}
+static float s_fp_aimw = -1.f;                 /* 14.12 поздний вечер: доля тела прицела (0 - от первого лица, 1 - тело игры), < 0 - заново */
+static void ft_slerp(const float *ma, const float *mb, float t, float *m);   /* ниже (стопы в кат-сценах) */
+static void fp_draw_enter(void) {
+    s_fpd.mask = 0;
+    extern int dc_fp_active(void);
+    if (!dc_fp_active()) { s_fp_aimw = -1.f; return; }
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return;       /* корень скелета - узел игрока */
+    /* 14.12 поздний вечер (игрок: «Анимацию рук пока менять не надо. Вот как они были в камере из-за плеча при прицеливании, так они
+     * ... и оставь их. То есть корпус с руками особо не анимируется дополнительно... Просто есть слой поворота торса с шеей, с головой,
+     * в зависимости от наклона... в камере из-за плеча было то же самое в прицеливании»). Прогон t4 (s49): в прицеле корпус игры
+     * повёрнут на 36 градусов и наклонён вперёд на 18-34 (стойка, байт высоты рук), а здесь он рисовался ровным в системе камеры -
+     * руки (они от корпуса игры) отрывались от плеч: левое плечо выходило на 167 вперёд и вставало рядом с глазом (большая рука
+     * слева в кадре на прицеле вниз), пояс был на 96 выше пояса стойки (ноги над полом). Теперь в прицеле (действие 6) тело - тело
+     * прицела из-за плеча целиком: здесь ничего не переписывается (стойка, руки, байт высоты рук и доворот - на весь взгляд, main.cpp),
+     * камера - на своём ровном месте (memory.c). Вход и выход - смесь за DC_FP_AIM_BLEND тактов (6): корпус и руки - по кратчайшей
+     * дуге, места - по прямой, таз с ногами - от пояса. DC_FP_AIM_GAME=0 - как было (memory.c dc_fp_aim_game). */
+    extern int dc_fp_aim_game(void);
+    static int nstep = -1;
+    if (nstep < 0) { const char *e = getenv("DC_FP_AIM_BLEND"); nstep = e ? atoi(e) : 6; if (nstep < 0) nstep = 0;
+                     fprintf(stderr, "first person: into and out of the aim the body blends over %d tick(s) (DC_FP_AIM_BLEND)%c", nstep, 10); }
+    /* ⭐ 14.12.2026 ночь (игрок: «мне нравится, как она перемещается, ну, и её тело, в том числе с торсом, перемещаются при
+     * прицеливании. А вне прицеливания корпус просто залочен, и анимации выглядят очень странно. Ты можешь вернуть, ну, нормальное
+     * поведение корпуса?» - «Ну, с камеры от первого лица, да»): и вне прицела тело - тело игры как есть, как в прицеле: здесь ничего
+     * не переписывается (стоит, идёт, бежит - корпус и руки по её анимации, таз и ноги - как их ставит стрейф, sl_legs). Камера - на
+     * своём ровном месте, как в прицеле (memory.c): анимация корпуса её не качает. DC_FP_BODY_GAME=0 - как было: вне прицела корпус
+     * неподвижен в системе камеры (ниже), в прицел и из него - смесь. При DC_FP_AIM_GAME=0 - как было везде. */
+    static int bodyg = -1;
+    if (bodyg < 0) { const char *e = getenv("DC_FP_BODY_GAME"); bodyg = (e && *e == '0') ? 0 : 1;
+                     fprintf(stderr, "first person: outside the aim the body is %s (DC_FP_BODY_GAME=%d)%c",
+                             bodyg ? "the game's body as it is, as in the aim" : "held in the camera's view, the torso fixed", bodyg, 10); }
+    { const float to = (dc_fp_aim_game() && (bodyg || ram[0xB92C9] == 6)) ? 1.f : 0.f;
+      if (s_fp_aimw < 0.f || nstep == 0) s_fp_aimw = to;
+      else if (s_fp_aimw < to) { s_fp_aimw += 1.f / (float)nstep; if (s_fp_aimw > to) s_fp_aimw = to; }
+      else if (s_fp_aimw > to) { s_fp_aimw -= 1.f / (float)nstep; if (s_fp_aimw < to) s_fp_aimw = to; } }
+    const float aw = s_fp_aimw;
+    if (aw >= 1.f) return;                                                      /* прицел: тело - как у камеры из-за плеча */
+    extern int dc_nots_get_delta(float D[9], float T[3]);
+    float D[9], T[3], Di[9]; if (!dc_nots_get_delta(D, T) || !fp_inv3(D, Di)) return;
+    static int arms = -1, legs = -1;
+    /* 14.12.2026 ночь (игрок: «При беге руки отваливаются от тела. Они прям совсем с телом рассинхронятся»): в беге (действие 5)
+     * корпус игры наклонён на 27-36 градусов и повёрнут до 32 (прогоны ra_cur, ra_sgcur), а руки брали этот поворот поверх
+     * неподвижного корпуса - плечи уходили на ~145 вперёд и вверх, к глазу. Прицел давно рисуется телом игры целиком (выше), так что
+     * поворот корпуса игры на руках больше не нужен: по умолчанию руки - от неподвижного корпуса как есть (анимация рук игры
+     * относительно корпуса, плечи на месте). DC_FP_ARMS=1 - как было. */
+    if (arms < 0) { const char *e = getenv("DC_FP_ARMS"); arms = (e && *e == '1') ? 1 : 0;
+                    e = getenv("DC_FP_LEGS"); legs = (e && *e == '1') ? 1 : 0;
+                    fprintf(stderr, "first person: the torso is fixed in the camera's view; the arms %s; the pelvis %s (DC_FP_ARMS=%d, DC_FP_LEGS=%d)%c",
+                            arms ? "as the game places them around her, around the camera" : "from the fixed torso as they are",
+                            legs ? "where the game puts it" : "hangs from the waist as in the game", arms, legs, 10); }
+    float Mr[9], Mi[9]; sf_load((const int16_t *)(ram + 0xB928Cu), Mr);
+    if (!fp_inv3(Mr, Mi)) return;
+    const int32_t Mt[3] = { (int32_t)lad_u32(ram, 0xB92A0u), (int32_t)lad_u32(ram, 0xB92A4u), (int32_t)lad_u32(ram, 0xB92A8u) };
+    int16_t *N0 = (int16_t *)(ram + AP_NODES);
+    float R0[9]; sf_load(N0, R0);
+    const float t0[3] = { (float)N0[34], (float)N0[35], (float)N0[36] };
+    /* корпус: в нашем виде - поворот Rv и место от глаза. 14.12 вечер (игрок: «меньше наклоняй торс, больше наклоняй саму голову с
+     * шеей»): корпус наклонён на долю взгляда (memory.c dc_fp_lean), камера (голова) - на весь; в системе камеры корпус повёрнут
+     * вокруг оси «вправо» на rel = наклон корпуса - взгляд (dc_fp_rel_pitch, по базису камеры этой D): Rv = Rx(rel) - вектор
+     * системы корпуса (0, y, z) -> (0, y c + z s, -y s + z c). Пояс от глаза - минус (Rv n + e): n = (0, -NU, -NB) - основание шеи
+     * от пояса в системе корпуса, e = (0, -(U-NU), F+NB) - глаз от основания шеи в системе головы. При rel = 0 - прежние Rv = 1
+     * и (0, U, -F).
+     * 14.12 ночь (его рисунок: торс, шея, голова): пояс от глаза - по той же цепочке из трёх суставов, что ставит глаз камеры
+     * (memory.c dc_fp_eye_rel через dc_fp_waist_view); при цепочке из двух - ровно прежнее место. Корпус повёрнут как было (Rv). */
+    float rel = 0.f; { extern float dc_fp_rel_pitch(void); rel = dc_fp_rel_pitch(); }
+    const float rc = cosf(rel), rs = sinf(rel);
+    const float Rv[9] = { 1.f, 0.f, 0.f,  0.f, rc, rs,  0.f, -rs, rc };
+    float wc[3]; { extern void dc_fp_waist_view(float o[3]); dc_fp_waist_view(wc); }      /* пояс от глаза в нашем виде */
+    const float tv[3] = { wc[0] - T[0], wc[1] - T[1], wc[2] - T[2] };
+    float tg[3]; ao_mv(Di, tv, tg);                                            /* место в виде игры */
+    float MDi[9]; ao_mul(Mi, Di, MDi);
+    float R0n[9]; ao_mul(MDi, Rv, R0n);                                        /* M R0n = D^-1 Rv */
+    const float dt[3] = { tg[0] - (float)Mt[0], tg[1] - (float)Mt[1], tg[2] - (float)Mt[2] };
+    float t0n[3]; ao_mv(Mi, dt, t0n);
+    float R0ni[9]; if (!fp_inv3(R0n, R0ni)) return;
+    float A[9]; ao_mul(R0ni, R0, A);                                           /* поворот корпуса игры от неподвижного */
+    /* таз и ноги: мировой поворот игры; место - от пояса, как у игры (или на месте игры) */
+    int16_t *N8 = (int16_t *)(ram + AP_NODES + AP_NODE_STRIDE * 8u);
+    float R8[9], R8n[9], t8n[3]; sf_load(N8, R8); ao_mul(A, R8, R8n);
+    { float t8[3] = { (float)N8[34], (float)N8[35], (float)N8[36] };
+      if (legs) { float q[3], r8[3]; ao_mv(R0, t8, r8); for (int i = 0; i < 3; i++) q[i] = r8[i] + t0[i] - t0n[i]; ao_mv(R0ni, q, t8n); }
+      else ao_mv(A, t8, t8n); }
+    float Ra[2][9], ta[2][3];                                                  /* руки: поворот корпуса игры на них */
+    static const int an[2] = { 1, 4 };
+    /* 14.12: вне прицела руки - от корпуса её ходьбы, как его построила игра: ровный корпус стрейфа (sl_legs, среднее походки с
+     * оружием) держит только таз и ноги; в прицеле - от ровного (оружие не качается) */
+    float R0a[9]; memcpy(R0a, R0, sizeof R0a);
+    if (s_sf.t0applied && ram[0xB92C9] != 6 && !memcmp(N0, s_sf.t0wrote, sizeof s_sf.t0wrote)) sf_load(s_sf.t0saved, R0a);
+    if (arms) for (int k = 0; k < 2; k++) {
+        int16_t *Nk = (int16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)an[k]);
+        float Rk[9]; sf_load(Nk, Rk); ao_mul(R0a, Rk, Ra[k]);
+        const float tk[3] = { (float)Nk[34], (float)Nk[35], (float)Nk[36] }; ao_mv(R0a, tk, ta[k]);
+    }
+    if (aw > 0.f) {   /* 14.12 поздний вечер: к телу игры (прицел) и от него - в системе актёра M: повороты дугой, места по прямой */
+        float R0b[9], t0b[3], R0bi[9];
+        ft_slerp(R0n, R0, aw, R0b);
+        for (int i = 0; i < 3; i++) t0b[i] = t0n[i] + (t0[i] - t0n[i]) * aw;
+        if (!fp_inv3(R0b, R0bi)) return;
+        { float W8[9], o[3], pf[3], pg[3], q[3];                                /* таз: мировой поворот - игры в обоих */
+          const float t8g[3] = { (float)N8[34], (float)N8[35], (float)N8[36] };
+          ao_mul(R0, R8, W8);
+          ao_mv(R0n, t8n, o); for (int i = 0; i < 3; i++) pf[i] = t0n[i] + o[i];
+          ao_mv(R0, t8g, o);  for (int i = 0; i < 3; i++) pg[i] = t0[i] + o[i];
+          for (int i = 0; i < 3; i++) q[i] = pf[i] + (pg[i] - pf[i]) * aw - t0b[i];
+          ao_mul(R0bi, W8, R8n); ao_mv(R0bi, q, t8n); }
+        if (arms) for (int k = 0; k < 2; k++) {                                 /* руки: от первого лица -> как у игры */
+            int16_t *Nk = (int16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)an[k]);
+            float Rk[9], Wf[9], Wg[9], Wb[9], o[3], pf[3], pg[3], q[3]; sf_load(Nk, Rk);
+            const float tk[3] = { (float)Nk[34], (float)Nk[35], (float)Nk[36] };
+            ao_mul(R0n, Ra[k], Wf); ao_mul(R0, Rk, Wg); ft_slerp(Wf, Wg, aw, Wb);
+            ao_mv(R0n, ta[k], o); for (int i = 0; i < 3; i++) pf[i] = t0n[i] + o[i];
+            ao_mv(R0, tk, o);     for (int i = 0; i < 3; i++) pg[i] = t0[i] + o[i];
+            for (int i = 0; i < 3; i++) q[i] = pf[i] + (pg[i] - pf[i]) * aw - t0b[i];
+            ao_mul(R0bi, Wb, Ra[k]); ao_mv(R0bi, q, ta[k]);
+        }
+        memcpy(R0n, R0b, sizeof R0b); memcpy(t0n, t0b, sizeof t0b);
+    }
+    for (int i = 0; i < 9; i++) if (fabsf(R0n[i]) > 7.9f || fabsf(R8n[i]) > 7.9f) return;   /* вне 4.12 - не трогаем */
+    fp_node_put(ram, 0, R0n, t0n);
+    fp_node_put(ram, 8, R8n, t8n);
+    if (arms) for (int k = 0; k < 2; k++) fp_node_put(ram, an[k], Ra[k], ta[k]);
+    { static int dbg = -1; static long n = 0;
+      if (dbg < 0) { const char *e = getenv("DC_FP_DBG"); dbg = (e && *e == '1') ? 1 : 0; }
+      if (++n <= 3 || (dbg && (n % 15) == 0)) {
+          int qg[3], qa[3]; ao_decompose(R0, qg); ao_decompose(A, qa);
+          fprintf(stderr, "first person: draw #%ld torso local game (%d,%d,%d) -> drawn %.0f,%.0f,%.0f (game %.0f,%.0f,%.0f), "
+                          "torso of the game against the fixed one (%d,%d,%d), the torso %.3f against the view, the aim body %.2f, act %d sub %d%c",
+                  n, qg[0], qg[1], qg[2], t0n[0], t0n[1], t0n[2], t0[0], t0[1], t0[2], qa[0], qa[1], qa[2], rel, aw,
+                  ram[0xB92C9], ram[0xB92CA], 10);
+      } }
+}
+static void fp_draw_exit(void) {
+    if (!s_fpd.mask) return;
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) { s_fpd.mask = 0; return; }
+    for (int f = 0; f < 16; f++) {
+        if (!(s_fpd.mask & (1u << f))) continue;
+        int16_t *N = (int16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)f);
+        if (!memcmp(N, s_fpd.w[f], 9 * sizeof(int16_t))) memcpy(N, s_fpd.s[f], 9 * sizeof(int16_t));   /* не сцеплен - вернуть */
+        if (!memcmp(N + 34, s_fpd.w[f] + 9, 3 * sizeof(int16_t))) memcpy(N + 34, s_fpd.s[f] + 9, 3 * sizeof(int16_t));
+    }
+    s_fpd.mask = 0;
+}
+/* ⭐ 15.12.2026 (игрок: «когда Регина бежит, вот эта вот точка камеры с фиксированной головой у нее, да, она съезжает назад, то есть
+ * она расходится с анимацией... нужно немножечко сблендить с основной анимацией именно трансформ головы, именно локацию. А поворот
+ * оставить как есть... сделай это регулируемым параметром»): основание шеи (узел головы 7) нарисованной позы в системе Регины
+ * (x вправо, y вниз, z вперёд) - в конце входа отрисовки, после всех правок позы (стрейф, ступенька, лестница). Камера первого лица
+ * (memory.c) сдвигается на долю его отхода от места шеи в стойке, где стоит глаз. Замер 15.12 (walk_feet.py): её обычная ходьба -
+ * шея до ~3 см вперёд и до ~4 см вниз, бег - ~13-16 см вперёд и ~4-10 см вниз. */
+static struct { float p[3]; int act, sub; uint32_t f; int ok; float yaw; uint32_t mot; int fi, nf, bok; float bob[3];
+                float pg[3], dp[3]; int pg_ok, lyaw_q, dturn_q;
+                /* 16.12 (2): правка отрисовки - жёсткое преобразование узла 0 (Re, te), поза у камеры (pc - игры, pcf - с правкой),
+                 * шея камеры в мире (cn), сверка отрисовки с камерой того же такта (ck_*) */
+                float pgR[9], pgt[3], Re[9], te[3], pc[3], pcf[3], pc_yaw, cn[3], ck_g[3], ck_f[3], ck_w[3], ck_y;
+                int pc_new, cn_ok, ck_ok, ck_gok, ck_wok;
+                int vf, vf_dq, vq, vq_have; } s_fph;      /* 16.12 (3): отрисовка по курсу камеры, курс камеры этого такта */
+/* ⭐ 15.12.2026 ночь, общее правило головы (игрок: «общее правило для головы сделай, чтобы она не расходилась с телом вообще, в
+ * любых ситуациях»): своё покачивание зацикленного моушена - по его кадрам, как она его играет. Для каждого моушена (запись
+ * 0xB92FC, кадр 0xB92E0, заголовок ключей 0xB92E4 - как у ходьбы, sl_core_walk) - шея нарисованной позы на каждом его кадре; когда
+ * моушен дошёл до конца и пошёл заново (цикл; назад - тоже), покачивание кадра = шея этого кадра минус среднее по циклу. Разовые
+ * моушены (выстрел и отдача, вход в прицел, толкание с места) цикла не проходят - покачивания у них нет, глаз идёт за шеей целиком
+ * (memory.c). 16 моушенов, до 128 кадров; один и тот же адрес с другими данными (смена комнаты) - сумма первого кадра. */
+#define FPB_NM 16
+#define FPB_NF 128
+typedef struct { uint32_t mot, sum, use; int nf, nseen, loops, last_fi; uint8_t seen[FPB_NF]; float t[FPB_NF][3]; } fpb_t;
+static fpb_t s_fpb[FPB_NM];
+static uint32_t s_fpb_use = 0, s_fpb_prev = 0;
+static void fpb_note(uint8_t *ram) {
+    s_fph.mot = 0; s_fph.fi = -1; s_fph.nf = 0; s_fph.bok = 0; s_fph.bob[0] = s_fph.bob[1] = s_fph.bob[2] = 0.f;
+    const uint32_t dptr = lad_u32(ram, 0xB92FCu), data = dptr & 0x1FFFFFu, keys = lad_u32(ram, 0xB92E4u) & 0x1FFFFFu;
+    if (keys < 0x10008u || keys >= 0x200000u || data < 0x10000u || lad_u32(ram, keys - 8u) != dptr) { s_fpb_prev = 0; return; }
+    const uint32_t cnt = lad_u32(ram, keys - 4u);
+    if (cnt < 1u || cnt >= (uint32_t)FPB_NF) { s_fpb_prev = 0; return; }
+    const int nf = (int)cnt + 1;
+    const uint32_t cur = lad_u32(ram, 0xB92E0u) & 0x1FFFFFu;
+    if (data + 80u * (uint32_t)nf > 0x200000u || cur < data || (cur - data) % 80u != 0u || (cur - data) / 80u >= (uint32_t)nf) { s_fpb_prev = 0; return; }
+    const int fi = (int)((cur - data) / 80u);
+    const uint32_t sum = sl_core_sum(ram, data);
+    int k = -1;
+    for (int i = 0; i < FPB_NM; i++) if (s_fpb[i].use && s_fpb[i].mot == dptr && s_fpb[i].sum == sum && s_fpb[i].nf == nf) { k = i; break; }
+    if (k < 0) {
+        k = 0; for (int i = 1; i < FPB_NM; i++) if (s_fpb[i].use < s_fpb[k].use) k = i;
+        memset(&s_fpb[k], 0, sizeof s_fpb[k]); s_fpb[k].mot = dptr; s_fpb[k].sum = sum; s_fpb[k].nf = nf; s_fpb[k].last_fi = -1;
+    }
+    fpb_t *b = &s_fpb[k]; b->use = ++s_fpb_use;
+    if (s_fpb_prev == dptr && nf >= 8 && b->last_fi >= 0 &&
+        ((b->last_fi >= nf - 3 && fi <= 2 && fi < b->last_fi) || (b->last_fi <= 2 && fi >= nf - 3 && fi > b->last_fi))) b->loops++;
+    if (!b->seen[fi]) { b->seen[fi] = 1; b->nseen++; for (int c = 0; c < 3; c++) b->t[fi][c] = s_fph.p[c]; }
+    else for (int c = 0; c < 3; c++) b->t[fi][c] += (s_fph.p[c] - b->t[fi][c]) * 0.5f;
+    b->last_fi = fi; s_fpb_prev = dptr;
+    s_fph.mot = dptr; s_fph.fi = fi; s_fph.nf = nf;
+    if (b->loops >= 2 || (b->loops >= 1 && b->nseen >= nf)) {
+        float m[3] = { 0.f, 0.f, 0.f }; int n = 0;
+        for (int j = 0; j < nf; j++) if (b->seen[j]) { for (int c = 0; c < 3; c++) m[c] += b->t[j][c]; n++; }
+        if (n > 0) { for (int c = 0; c < 3; c++) s_fph.bob[c] = b->t[fi][c] - m[c] / (float)n; s_fph.bok = 1; }
+    }
+}
+/* ⭐ 16.12.2026 (прогон на exe 2A87308A, runs_h2_root_out.txt): камера первого лица считается ДО отрисовки Регины этого такта -
+ * поза fp_head_note (конец входа отрисовки) у камеры такта N - поза отрисовки N-1, на такт позже. На быстрых движениях глаз
+ * отставал от шеи: в начале толкания ящика шея падает на 6-9 см за такт - глаз был над ней на 9-12 см (такт опоздания и
+ * сглаживание), узел головы скелета игры (0xB9500 + 7*172) на камере уже этого такта. Теперь у камеры - поза игры этого такта
+ * (fp_head_pose, как fp_head_note), к ней - сдвиг правок самой отрисовки (стрейф, шаг назад, ступенька: поза после них минус поза
+ * до них, fp_head_pre в начале входа отрисовки) с прошлой отрисовки; курс - логики этого такта с доворотом прошлой отрисовки
+ * (скачок курса логики больше 256 за такт - разворот шага назад, его доворот приходит с отрисовкой - курс прошлой отрисовки);
+ * покачивание - кадра моушена этого такта (fpb_look, без обучения). memory.c dc_fp_head_live, DC_FP_HEAD_LIVE=0 - как было. */
+/* ⭐ 16.12.2026 (4) (игрок: «при получении урона, обычного урона, камера из Регины вылетать не должна. Она должна держаться.
+ * От первого лица оставаться. При захватах и нокдауне, да, камера переходит в режим захвата и нокдауна»): правило головы
+ * шло только в её обычном режиме (1). Обычный удар (режим 2, акты 0-2) первое лицо держит с 14.12 (DC_FP_HIT_KEEP),
+ * а глаз на нём отпускал шею и вставал на прежнее место над поясом, пока анимация удара гнула тело. Теперь
+ * правило головы - в любом её режиме, пока действует первое лицо (dc_fp_active: захват, нокдаун, сцены и смерть
+ * забирают камеру, как было). Покачивание шага (доля Head Motion Blend) - только в режиме 1 (memory.c). DC_FP_HEAD_HIT=0 -
+ * только режим 1, как exe 2FBCCE46 */
+static int fp_head_mode_ok(const uint8_t *ram) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("DC_FP_HEAD_HIT"); en = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "first person: the head rule holds %s (DC_FP_HEAD_HIT=%d, 0 - in her normal mode only)%c",
+                          en ? "in every state that keeps the view, an ordinary hit too" : "in her normal mode only", en, 10); }
+    if (ram[0xB92C8] == 1) return 1;
+    if (!en) return 0;
+    extern int dc_fp_view(void);
+    return dc_fp_view();                         /* 16.12 (8): и в сцене под нашей камерой (memory.c dc_fp_view) */
+}
+static int fp_head_pose(const uint8_t *ram, float *p, float *R, float *t) {   /* матрица узла 0 - только на входе отрисовки */
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu || !fp_head_mode_ok(ram)) return 0;   /* 16.12 (4) */
+    const int16_t *N0 = (const int16_t *)(ram + AP_NODES);
+    float R0[9], o[3]; sf_load(N0, R0); ao_mv(R0, AO_BONES[AO_HEAD].off, o);
+    for (int i = 0; i < 3; i++) p[i] = (float)N0[34 + i] + o[i];
+    if (R) memcpy(R, R0, sizeof R0);
+    if (t) for (int i = 0; i < 3; i++) t[i] = (float)N0[34 + i];
+    return 1;
+}
+/* ⭐ 16.12.2026 (2) (прогон на exe 12E3D720, runs_h2_live_out.txt): у камеры матрица узла 0 (+0) - НЕ локальная этого такта (её
+ * переписывает сцепка отрисовки игры, func_80073F10, на месте): стоя шея выходила (-61, -1465, -24) вместо (24, -1465, -61), в
+ * толкании глаз уходил от шеи на 18 см. Мировое место узла головы скелета игры (+20, int32) у камеры уже этого такта (сверка
+ * прогона 2A87308A: отход глаза от него = шаг позы за такт). Шея позы игры этого такта у камеры - этот узел в её системе: от её места
+ * (0xB92AC/AE/B0), повёрнут назад курсом логики (0xB92B6). Узел головы - дочерний узла 0 со смещением AO_HEAD, как в fp_head_pose */
+static int fp_head_pose_n7(const uint8_t *ram, float *p) {
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu || !fp_head_mode_ok(ram)) return 0;   /* 16.12 (4) */
+    int32_t n7[3]; memcpy(n7, ram + AP_NODES + 20u + 7u * AP_NODE_STRIDE, sizeof n7);
+    const float hx = (float)lad_s16(ram, 0xB92ACu), hy = (float)lad_s16(ram, 0xB92AEu), hz = (float)lad_s16(ram, 0xB92B0u);
+    const float a = (float)(*(const int16_t *)(ram + 0xB92B6u) & 4095) * AO_ANG, c = cosf(a), s = sinf(a);
+    const float vx = (float)n7[0] - hx, vz = (float)n7[2] - hz;
+    p[0] = c * vx - s * vz; p[1] = (float)n7[1] - hy; p[2] = s * vx + c * vz;
+    return 1;
+}
+static void fp_head_pre(void) {
+    extern int dc_fp_view(void);
+    s_fph.pg_ok = 0;
+    if (!dc_fp_view()) return;                   /* 16.12 (8): и в сцене под нашей камерой */
+    const uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
+    s_fph.pg_ok = fp_head_pose(ram, s_fph.pg, s_fph.pgR, s_fph.pgt);
+}
+/* 16.12 (2): в конце входа отрисовки (fp_head_note) - (1) сверка с камерой этого такта: поза игры на входе отрисовки (матрица узла 0)
+ * против позы камеры (узел головы), поза с правками, курс, шея в мире (её место + курс отрисовки x поза) против шеи, на которой
+ * камера поставила глаз (memory.c dc_fp_head_cam_neck); (2) правки отрисовки (стрейф корпуса, корень смены оружия, удар,
+ * лестница, ступенька) - как жёсткое преобразование узла 0: R0 после = Re R0 до, t0 после = Re t0 до + te; шея с правками
+ * = Re шея + te (поворот правки сдвиг не теряет). Не поворот (определитель не 1) - сдвиг, как было */
+static void fp_head_edit(const uint8_t *ram, const float *R0) {
+    if (s_fph.pc_new) {
+        s_fph.pc_new = 0;
+        for (int i = 0; i < 3; i++) { s_fph.ck_g[i] = s_fph.pg_ok ? s_fph.pg[i] - s_fph.pc[i] : 0.f; s_fph.ck_f[i] = s_fph.p[i] - s_fph.pcf[i]; }
+        float dy = s_fph.yaw - s_fph.pc_yaw;
+        while (dy > 3.14159265f) dy -= 6.2831853f; while (dy < -3.14159265f) dy += 6.2831853f;
+        s_fph.ck_y = dy / AO_ANG; s_fph.ck_gok = s_fph.pg_ok; s_fph.ck_wok = 0;
+        if (s_fph.cn_ok) {
+            const float hx = (float)lad_s16(ram, 0xB92ACu), hy = (float)lad_s16(ram, 0xB92AEu), hz = (float)lad_s16(ram, 0xB92B0u);
+            const float c = cosf(s_fph.yaw), s = sinf(s_fph.yaw);
+            const float w[3] = { hx + c * s_fph.p[0] + s * s_fph.p[2] - s_fph.cn[0], hy + s_fph.p[1] - s_fph.cn[1],
+                                 hz - s * s_fph.p[0] + c * s_fph.p[2] - s_fph.cn[2] };
+            s_fph.ck_w[0] = c * w[0] - s * w[2]; s_fph.ck_w[1] = w[1]; s_fph.ck_w[2] = s * w[0] + c * w[2]; s_fph.ck_wok = 1;
+        }
+        s_fph.ck_ok = 1;
+    }
+    s_fph.cn_ok = 0;
+    int ok = 0; float Ri[9];
+    if (s_fph.pg_ok && fp_inv3(s_fph.pgR, Ri)) {
+        float E[9]; ao_mul(R0, Ri, E);
+        const float det = E[0] * (E[4] * E[8] - E[5] * E[7]) - E[1] * (E[3] * E[8] - E[5] * E[6]) + E[2] * (E[3] * E[7] - E[4] * E[6]);
+        if (fabsf(det - 1.f) < 0.2f) {
+            const int16_t *N0 = (const int16_t *)(ram + AP_NODES);
+            float et[3]; ao_mv(E, s_fph.pgt, et);
+            memcpy(s_fph.Re, E, sizeof E);
+            for (int i = 0; i < 3; i++) s_fph.te[i] = (float)N0[34 + i] - et[i];
+            ok = 1;
+        }
+    }
+    if (!ok) { for (int i = 0; i < 9; i++) s_fph.Re[i] = (i % 4 == 0) ? 1.f : 0.f; for (int i = 0; i < 3; i++) s_fph.te[i] = s_fph.dp[i]; }
+}
+static void fpb_look(const uint8_t *ram, float *bob, int *bok, uint32_t *mot, int *fi, int *nf) {
+    *bok = 0; bob[0] = bob[1] = bob[2] = 0.f; *mot = 0; *fi = -1; *nf = 0;
+    const uint32_t dptr = lad_u32(ram, 0xB92FCu), data = dptr & 0x1FFFFFu, keys = lad_u32(ram, 0xB92E4u) & 0x1FFFFFu;
+    if (keys < 0x10008u || keys >= 0x200000u || data < 0x10000u || lad_u32(ram, keys - 8u) != dptr) return;
+    const uint32_t cnt = lad_u32(ram, keys - 4u);
+    if (cnt < 1u || cnt >= (uint32_t)FPB_NF) return;
+    const int n = (int)cnt + 1;
+    const uint32_t cur = lad_u32(ram, 0xB92E0u) & 0x1FFFFFu;
+    if (data + 80u * (uint32_t)n > 0x200000u || cur < data || (cur - data) % 80u != 0u || (cur - data) / 80u >= (uint32_t)n) return;
+    const int f = (int)((cur - data) / 80u);
+    *mot = dptr; *fi = f; *nf = n;
+    const uint32_t sum = sl_core_sum(ram, data);
+    for (int i = 0; i < FPB_NM; i++) if (s_fpb[i].use && s_fpb[i].mot == dptr && s_fpb[i].sum == sum && s_fpb[i].nf == n) {
+        const fpb_t *b = &s_fpb[i];
+        if (!(b->loops >= 2 || (b->loops >= 1 && b->nseen >= n)) || !b->seen[f]) return;
+        float m[3] = { 0.f, 0.f, 0.f }; int k = 0;
+        for (int j = 0; j < n; j++) if (b->seen[j]) { for (int c = 0; c < 3; c++) m[c] += b->t[j][c]; k++; }
+        if (k > 0) { for (int c = 0; c < 3; c++) bob[c] = b->t[f][c] - m[c] / (float)k; *bok = 1; }
+        return;
+    }
+}
+static void fp_head_note(void) {
+    extern int dc_fp_view(void); extern uint64_t s_frame_count;
+    if (!dc_fp_view()) { s_fph.ok = 0; return; } /* 16.12 (8): и в сцене под нашей камерой */
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return;       /* корень скелета - узел игрока */
+    if (!fp_head_mode_ok(ram)) { s_fph.ok = 0; return; }                         /* 16.12 (4): и обычный удар */
+    const int16_t *N0 = (const int16_t *)(ram + AP_NODES);
+    float R0[9], o[3]; sf_load(N0, R0); ao_mv(R0, AO_BONES[AO_HEAD].off, o);
+    for (int i = 0; i < 3; i++) s_fph.p[i] = (float)N0[34 + i] + o[i];
+    /* 15.12 ночь, общее правило: курс нарисованной модели - курс логики (0xB92B6) и доворот этой отрисовки (стрейф к перекрестию,
+     * смена оружия). Матрица 0xB928C для этого не годится - в ней ещё камера зоны игры (в толкании ящика в ST10D глаз от неё уходил
+     * на 16 см вбок) */
+    s_fph.yaw = (float)((*(const int16_t *)(ram + 0xB92B6u) + s_qsb.turn_now + s_qsb_dq_now) & 4095) * AO_ANG;
+    s_fph.act = ram[0xB92C9]; s_fph.sub = ram[0xB92CA]; s_fph.f = (uint32_t)s_frame_count; s_fph.ok = 1;
+    s_fph.lyaw_q = *(const int16_t *)(ram + 0xB92B6u) & 4095; s_fph.dturn_q = s_qsb.turn_now + s_qsb_dq_now;   /* 16.12 */
+    s_fph.vf = s_fp_vf; s_fph.vf_dq = s_qsb_dq_now;                                                            /* 16.12 (3) */
+    for (int i = 0; i < 3; i++) s_fph.dp[i] = s_fph.pg_ok ? s_fph.p[i] - s_fph.pg[i] : 0.f;
+    fp_head_edit(ram, R0);                                                     /* 16.12 (2) */
+    fpb_note(ram);
+}
+int dc_fp_head_anim(float *p, int *act) {
+    extern uint64_t s_frame_count;
+    if (!s_fph.ok || (uint32_t)s_frame_count - s_fph.f > 6u) return 0;
+    for (int i = 0; i < 3; i++) p[i] = s_fph.p[i];
+    if (act) *act = s_fph.act;
+    return 1;
+}
+/* 15.12.2026 ночь, общее правило: того же рисунка, что место шеи dc_fp_head_anim - курс нарисованной модели (радианы, как курс
+ * вида: из её системы, x вправо и z вперёд, в мир - x = c x + s z, z = -s x + c z), подсостояние, своё покачивание зацикленного
+ * моушена на этом кадре (её система; *bok = 1 - моушен уже прошёл цикл), моушен и кадр - для журнала (memory.c) */
+int dc_fp_head_frame(float *yaw, int *sub, float *bob, int *bok, uint32_t *mot, int *fi, int *nf) {
+    extern uint64_t s_frame_count;
+    if (!s_fph.ok || (uint32_t)s_frame_count - s_fph.f > 6u) return 0;
+    *yaw = s_fph.yaw; *sub = s_fph.sub; *bok = s_fph.bok; *mot = s_fph.mot; *fi = s_fph.fi; *nf = s_fph.nf;
+    for (int i = 0; i < 3; i++) bob[i] = s_fph.bob[i];
+    return 1;
+}
+/* 16.12.2026: то же у камеры этого такта (memory.c, DC_FP_HEAD_LIVE) - шея позы игры этого такта (16.12 (2): узел головы скелета
+ * игры, fp_head_pose_n7) с правкой прошлой отрисовки (жёсткое преобразование узла 0), курс логики этого такта с доворотом прошлой
+ * отрисовки, действие и подсостояние этого такта, покачивание кадра этого такта. 0 - нет позы (не первое лицо, сцена, прошлая
+ * отрисовка старше 6 кадров) */
+/* ⭐ 16.12.2026 (5) (прогон fph_hit.py на exe 4C2C0E61): на возврате первого лица после захвата или нокдауна (конец передачи
+ * камеры) отрисовка разом поворачивает её на курс камеры (fpv, 69-110 градусов), а прошлая отрисовка шла по курсу
+ * логики - глаз на этот такт брал курс логики: шея в мире расходилась с отрисовкой на 4.5-6.5 см. Курс камеры теперь
+ * берётся, если отрисовка этого прохода пойдёт по нему (то же условие, что fpv в strafe_draw_enter: просьба main.cpp
+ * этого такта идёт до камеры), а не только если шла прошлая. DC_FP_HEAD_VIEW_NOW=0 - по прошлой отрисовке, как exe 4C2C0E61 */
+static int fp_view_follow_now(const uint8_t *ram) {
+    extern uint64_t s_frame_count; extern int dc_fp_active(void);
+    const int a = ram[0xB92C9];
+    if (ram[0xB92C8] != 1 || !(a == 0 || a == 1 || a == 5)) return 0;
+    if ((uint32_t)s_frame_count - s_sf.frame > 3u || (uint32_t)s_frame_count - s_sf.fpv > 3u) return 0;
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return 0;
+    return dc_fp_active();
+}
+int dc_fp_head_live(float *p, int *act, float *yaw, int *sub, float *bob, int *bok, uint32_t *mot, int *fi, int *nf) {
+    extern uint64_t s_frame_count;
+    if (!s_fph.ok || (uint32_t)s_frame_count - s_fph.f > 6u) return 0;
+    const uint8_t *ram = memory_get_ram_ptr(); if (!ram) return 0;
+    float pl[3]; if (!fp_head_pose_n7(ram, pl)) return 0;
+    ao_mv(s_fph.Re, pl, p);
+    for (int i = 0; i < 3; i++) { p[i] += s_fph.te[i]; s_fph.pc[i] = pl[i]; s_fph.pcf[i] = p[i]; }
+    const int ly = *(const int16_t *)(ram + 0xB92B6u) & 4095;
+    int dl = (ly - s_fph.lyaw_q) & 4095; if (dl > 2048) dl -= 4096;
+    *yaw = (dl > 256 || dl < -256) ? s_fph.yaw : (float)((ly + s_fph.dturn_q) & 4095) * AO_ANG;
+    /* ⭐ 16.12.2026 (3) (прогон на exe 6294AA05, runs_h2_n7_out.txt): от первого лица вне прицела отрисовка поворачивает её ровно на
+     * курс камеры прохода (strafe_draw_enter, fpv: dc_nots_view_q), а курс логики догоняет его тактом позже - курс логики с доворотом
+     * прошлой отрисовки отставал на поворот камеры за такт: на рывке мышью на 180 градусов глаз на один такт стоял от шеи на 8 см.
+     * Если прошлая отрисовка шла по курсу камеры, а действие то же (стоит, идёт, бежит), курс - курс камеры этого такта, который
+     * опубликует солвер (memory.c dc_fp_head_view). DC_FP_HEAD_VIEW=0 - как exe 6294AA05 */
+    { static int hv = -1;
+      if (hv < 0) { const char *e = getenv("DC_FP_HEAD_VIEW"); hv = (e && *e == '0') ? 0 : 1;
+                    fprintf(stderr, "first person: the eye turns the neck by the course the draw takes - the camera's own course of this "
+                                    "pass while she follows it (DC_FP_HEAD_VIEW=%d, 0 - the logic course with the last draw's turn)%c", hv, 10); }
+      static int hn = -1;
+      if (hn < 0) { const char *e = getenv("DC_FP_HEAD_VIEW_NOW"); hn = (e && *e == '0') ? 0 : 1;
+                    fprintf(stderr, "first person: the eye takes the camera's course %s (DC_FP_HEAD_VIEW_NOW=%d, 0 - only after a draw "
+                                    "that followed it)%c", hn ? "when this pass's draw will follow it" : "only after a draw that followed it", hn, 10); }
+      const int a = ram[0xB92C9], vf = hn ? fp_view_follow_now(ram) : s_fph.vf;      /* 16.12 (5) */
+      if (hv && s_fph.vq_have && vf && ram[0xB92C8] == 1 && (a == 0 || a == 1 || a == 5)) *yaw = (float)((s_fph.vq + s_fph.vf_dq) & 4095) * AO_ANG; }
+    s_fph.vq_have = 0;
+    s_fph.pc_yaw = *yaw; s_fph.pc_new = 1; s_fph.cn_ok = 0;
+    if (act) *act = ram[0xB92C9];
+    *sub = ram[0xB92CA];
+    fpb_look(ram, bob, bok, mot, fi, nf);
+    return 1;
+}
+/* 16.12: для замера в журнале (memory.c) - правка прошлой отрисовки (жёсткое преобразование узла 0, её система) и курс логики этого
+ * такта (радианы) */
+void dc_fp_head_mods(float *Re, float *te, float *lyaw) {
+    const uint8_t *ram = memory_get_ram_ptr();
+    for (int i = 0; i < 9; i++) Re[i] = s_fph.ok ? s_fph.Re[i] : ((i % 4 == 0) ? 1.f : 0.f);
+    for (int i = 0; i < 3; i++) te[i] = s_fph.ok ? s_fph.te[i] : 0.f;
+    *lyaw = ram ? (float)(*(const int16_t *)(ram + 0xB92B6u) & 4095) * AO_ANG : 0.f;
+}
+/* 16.12 (3): курс камеры этого такта (кванты курса логики), как его опубликует солвер для отрисовки (dc_nots_view_q) */
+void dc_fp_head_view(int q) { s_fph.vq = q & 4095; s_fph.vq_have = 1; }
+/* 16.12 (2): шея в мире, на которой камера этого такта поставила глаз (memory.c), - для сверки с отрисовкой (fp_head_edit) */
+void dc_fp_head_cam_neck(const float *w) { for (int i = 0; i < 3; i++) s_fph.cn[i] = w[i]; s_fph.cn_ok = s_fph.pc_new; }
+/* 16.12 (2): сверка прошлой отрисовки с камерой того же такта (её система: вправо, вниз, вперёд): шея в мире, поза с правками,
+ * поза игры, курс (кванты 4096). 0 - сверки не было; прочитанная сверка гаснет */
+int dc_fp_head_check(float *dg, float *df, float *dw, float *dy, int *gok, int *wok) {
+    if (!s_fph.ck_ok) return 0;
+    s_fph.ck_ok = 0;
+    for (int i = 0; i < 3; i++) { dg[i] = s_fph.ck_g[i]; df[i] = s_fph.ck_f[i]; dw[i] = s_fph.ck_w[i]; }
+    *dy = s_fph.ck_y; *gok = s_fph.ck_gok; *wok = s_fph.ck_wok;
+    return 1;
+}
 static void lad_draw_enter_core(void);
 void dc_ladder_draw_enter(CPUState *cpu) {
     (void)cpu;
+    fp_head_pre();                             /* 16.12: от первого лица - поза игры до правок отрисовки (для глаза) */
     strafe_draw_enter();                       /* 12.10: стрейф в прицеле (выше) */
     qsb_draw_enter();                          /* 12.11 вечер (C2): после смены оружия - доворот и корень плавно */
+    kick_draw_enter();                         /* 14.11 (Dev_Kick): удар ногой - корень кадра удара */
     pose_log();                                /* 13.10 поздний вечер (3): DC_POSE_LOG - нарисованная поза */
     lad_draw_enter_core();                     /* лестница (сдвиг от лестницы) */
     step_draw_enter();                         /* 20.11 ночь: ступенька - последней, её выход первым */
+    fp_draw_enter();                           /* 14.12: от первого лица - поверх всего (корпус в системе камеры), выход первым */
+    fp_turn_log();                             /* 14.12 ночь: DC_FP_TURN_DBG - курс тела от первого лица против камеры прохода */
+    fp_head_note();                            /* 15.12: от первого лица - место шеи нарисованной позы для глаза (memory.c) */
 }
 /* 22.11.2026 (slot 28, ST408, the player: «Регина сейчас на левой стороне лестницы, а должна идти по правой... Она правой рукой
  * держится за вертикально вот этот бок лестницы, а левой рукой поднимается по ступенькам и ногами. Так же, как в слоте 29»).
@@ -3076,8 +3911,226 @@ static int lad_side_early_cfg(void) {
                                   "made for from that tick, not from the climb's first one - %s (DC_LADDER_SIDE_EARLY)%c", en ? "on" : "off, as before", 10); }
     return en;
 }
+/* ===== 23.12.2026 (DC_LADDER_FIT; the player, slot 15, ST408: "roll back the edits about this very ladder ... the original place and animation, and from
+ * that fit her climb ... her hands and feet about on the rungs ... on the way down in the last frames she jerks to a side") =================================
+ * The four ladder motions of the disc (up, down; a light, a heavy weapon - the same in all six rooms with ladders) carry their own ladder: the soles rest at
+ * 556, 890, 1220 above the floor she started from, one plane ahead of her (336 light, 478 heavy), the right foot by the right rail. Here the motion is run
+ * through her skeleton and the rests of the feet are read off it; the rails and rungs are read off the room table; the script's PLACE (op 36, pt_renderer.c)
+ * puts her where the two meet - under the cut of the way up, under the black of the way down. The few units between this ladder's rungs and the motion's come
+ * in while the first foot goes to its rung and go out before a foot is back on the floor. While the script leads her there she stays on that spot and the
+ * walls do not push (main.cpp dc_script_lead_nowall). DC_LADDER_FIT=0 - the drawn offsets above, as before. */
+typedef struct { int ok, up, seen, by_place; uint32_t frames, nf; float tx, tz, ty, dy, w0, w1; int yaw; } LadFit;
+static LadFit s_lft; static uint32_t s_lft_tried = 0;
+static int lad_fit_cfg(void) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("DC_LADDER_FIT"); en = (e && *e == '0') ? 0 : 1;
+                  fprintf(stderr, "ladder fit: a ladder the script leads her on - she is placed where her feet and hands come to rest on its rungs (the rests read off the "
+                                  "motion, the rungs off the room), stays there, ends there - %s (DC_LADDER_FIT)%c", en ? "on" : "off, the drawn offsets as before", 10); }
+    return en;
+}
+/* both feet over a motion of frames 80 bytes each, in her own frame (x her right, y down from where she stands, z ahead): the ball of the foot on the sole */
+static int lad_feet(const uint8_t *ram, uint32_t frames, uint32_t n, float (*o)[2][3]) {
+    static const int leg[2][4] = { { 8, 9, 10, 11 }, { 8, 12, 13, 14 } };             /* pelvis, thigh, shin, foot - right, left */
+    static const float ball[2][3] = { { 10.f, 111.f, 120.f }, { -10.f, 111.f, 120.f } };
+    float off[15][3];
+    for (uint32_t k = 0; k < 15u; k++) for (uint32_t c = 0; c < 3u; c++) off[k][c] = (float)lad_s16(ram, LAD_NODE0 + 172u * k + 68u + 2u * c);
+    for (int s = 0; s < 2; s++) for (int j = 0; j < 4; j++) {                        /* the skeleton is hers: foot - shin - thigh - pelvis - root */
+        const uint32_t want = LAD_NODE0 + 172u * (uint32_t)(j ? leg[s][j - 1] : 0);
+        if ((lad_u32(ram, LAD_NODE0 + 172u * (uint32_t)leg[s][j] + 56u) & 0x1FFFFFu) != want) return 0; }
+    for (uint32_t f = 0; f < n; f++) {
+        const uint32_t a = frames + 80u * f; int q[45]; float W0[9];
+        for (uint32_t i = 0; i < 45u; i++) { const uint32_t b = a + 12u + (12u * i >> 3); q[i] = (i & 1u) ? (ram[b] >> 4) | (ram[b + 1] << 4) : ram[b] | ((ram[b + 1] & 15) << 8); }
+        ao_euler(q[0], q[1], q[2], W0);
+        for (int s = 0; s < 2; s++) {
+            float P[3] = { (float)lad_s16(ram, a), (float)lad_s16(ram, a + 2u), (float)lad_s16(ram, a + 4u) }, W[9]; memcpy(W, W0, sizeof W);
+            for (int j = 0; j < 4; j++) {
+                const int k = leg[s][j]; float E[9], T[9];
+                for (int r = 0; r < 3; r++) P[r] += W[r * 3] * off[k][0] + W[r * 3 + 1] * off[k][1] + W[r * 3 + 2] * off[k][2];
+                ao_euler(q[3 * k], q[3 * k + 1], q[3 * k + 2], E); ao_mul(W, E, T); memcpy(W, T, sizeof W);
+            }
+            for (int r = 0; r < 3; r++) o[f][s][r] = P[r] + W[r * 3] * ball[s][0] + W[r * 3 + 1] * ball[s][1] + W[r * 3 + 2] * ball[s][2];
+        }
+    }
+    return 1;
+}
+/* the ladder by a spot: two rails across her in one plane, 300..800 apart, and the tops of the rungs between them (the room, y down) */
+typedef struct { float left, right, plane, top[64]; int n; uint32_t gp; float fx, fz, rx, rz; } LadGeo;
+static int lad_geo(const uint8_t *ram, int px, int pz, int yaw, LadGeo *g) {
+    typedef struct { float la, ah, lo, hi, tall; uint32_t gp; } Bar;
+    static Bar po[48], ru[400]; int np = 0, nr = 0;
+    const uint8_t *sp = memory_get_scratchpad_ptr(); if (!sp) return 0;
+    const uint32_t S = lad_u32(sp, 0) & 0x1FFFFFu;
+    if (S < 0x10000u || S + 0x7CDCu + 136u * 36u >= 0x200000u) return 0;
+    const float th = (float)yaw * (6.2831853f / 4096.f);
+    g->fx = sinf(th); g->fz = cosf(th); g->rx = cosf(th); g->rz = -sinf(th);
+    uint32_t dgp[36]; int dpl[36][6], nd = 0;
+    for (uint32_t k = 0; k < 36u; k++) {
+        const uint32_t e = S + 0x7CDCu + 136u * k, gp = lad_u32(ram, e + 60u) & 0x1FFFFFu, par = lad_u32(ram, e + 64u) & 0x1FFFFFFFu;
+        if (gp < 0x100000u || gp + 12u > 0x200000u || (par != 0u && par != ((S + 180u) & 0x1FFFFFFFu))) continue;
+        int pl[6]; for (int c = 0; c < 6; c++) pl[c] = lad_s16(ram, e + 32u + (uint32_t)c * 2u + (c >= 3 ? 2u : 0u));
+        int dup = 0; for (int i = 0; i < nd && !dup; i++) if (dgp[i] == gp && !memcmp(dpl[i], pl, sizeof pl)) dup = 1;
+        if (dup) continue;
+        dgp[nd] = gp; memcpy(dpl[nd], pl, sizeof pl); nd++;
+        float M[9]; ao_euler(pl[3], pl[4], pl[5], M);
+        const uint32_t tri = lad_u32(ram, gp) & 0x1FFFFFu, quad = lad_u32(ram, gp + 4u) & 0x1FFFFFu;
+        const int nt = ram[gp + 8u] | (ram[gp + 9u] << 8), nq = ram[gp + 10u] | (ram[gp + 11u] << 8);
+        for (int pass = 0; pass < 2; pass++) {
+            const uint32_t base = pass ? quad : tri, size = pass ? 52u : 40u; const int n = pass ? nq : nt, nv = pass ? 4 : 3;
+            if (n <= 0 || n > 8192 || base < 0x10000u || base + (uint32_t)n * size > 0x200000u) continue;
+            for (int i = 0; i < n; i++) {
+                float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+                for (int v = 0; v < nv; v++) {
+                    const uint32_t a = base + (uint32_t)i * size + (uint32_t)v * 8u;
+                    const float l0 = (float)lad_s16(ram, a), l1 = (float)lad_s16(ram, a + 2u), l2 = (float)lad_s16(ram, a + 4u);
+                    for (int r = 0; r < 3; r++) { const float w = M[r * 3] * l0 + M[r * 3 + 1] * l1 + M[r * 3 + 2] * l2 + (float)pl[r]; if (w < lo[r]) lo[r] = w; if (w > hi[r]) hi[r] = w; }
+                }
+                const float ox = 0.5f * (lo[0] + hi[0]) - (float)px, oz = 0.5f * (lo[2] + hi[2]) - (float)pz, dx = hi[0] - lo[0], dy = hi[1] - lo[1], dz = hi[2] - lo[2];
+                if (fabsf(ox) > 1000.f || fabsf(oz) > 1000.f) continue;
+                const float la = ox * g->rx + oz * g->rz, ah = ox * g->fx + oz * g->fz;
+                if (dy >= 200.f && dx <= 120.f && dz <= 120.f) {                           /* a length of a rail */
+                    int j = 0; for (; j < np; j++) if (fabsf(po[j].la - la) < 60.f && fabsf(po[j].ah - ah) < 60.f) break;
+                    if (j == np) { if (np >= 48) continue; np++; po[j].la = la; po[j].ah = ah; po[j].lo = lo[1]; po[j].hi = hi[1]; po[j].tall = 1.f; po[j].gp = gp; }
+                    else { po[j].la = (po[j].la * po[j].tall + la) / (po[j].tall + 1.f); po[j].ah = (po[j].ah * po[j].tall + ah) / (po[j].tall + 1.f); po[j].tall += 1.f;
+                           if (lo[1] < po[j].lo) po[j].lo = lo[1]; if (hi[1] > po[j].hi) po[j].hi = hi[1]; }
+                } else if (dy <= 90.f && (dx > dz ? dx : dz) >= 200.f && (dx > dz ? dx : dz) <= 900.f && (dx > dz ? dz : dx) <= 80.f && nr < 400) {
+                    ru[nr].la = la; ru[nr].ah = ah; ru[nr].lo = lo[1]; ru[nr].hi = hi[1]; ru[nr].tall = 0.f; ru[nr].gp = gp; nr++;   /* a side of a rung */
+                }
+            }
+        }
+    }
+    int bi = -1, bj = -1; float best = 1e9f;
+    for (int i = 0; i < np; i++) for (int j = 0; j < np; j++) {
+        const float sep = po[j].la - po[i].la, ahead = 0.5f * (po[i].ah + po[j].ah);
+        if (sep < 300.f || sep > 800.f || fabsf(po[i].ah - po[j].ah) > 60.f || ahead < -250.f || ahead > 800.f || po[i].hi - po[i].lo < 800.f || po[j].hi - po[j].lo < 800.f) continue;
+        const float sc = fabsf(0.5f * (po[i].la + po[j].la)) + 0.25f * fabsf(ahead);
+        if (sc < best) { best = sc; bi = i; bj = j; }
+    }
+    if (bi < 0) return 0;
+    g->left = po[bi].la; g->right = po[bj].la; g->plane = 0.5f * (po[bi].ah + po[bj].ah); g->gp = po[bj].gp; g->n = 0;
+    float at = -1e9f;                                                                     /* upward from the top of the ladder: each rung once, its upper side */
+    for (;;) {
+        float lo = 1e9f, hi = 0.f;
+        for (int i = 0; i < nr; i++) if (ru[i].lo > at && fabsf(ru[i].ah - g->plane) <= 45.f && ru[i].la > g->left - 40.f && ru[i].la < g->right + 40.f && ru[i].lo < lo) { lo = ru[i].lo; hi = ru[i].hi; }
+        if (lo > 1e8f || g->n >= 64) break;
+        for (int more = 1; more;) { more = 0;                                              /* the sides of one bar touch */
+            for (int i = 0; i < nr; i++) if (ru[i].lo >= lo && ru[i].lo <= hi + 6.f && ru[i].hi > hi && fabsf(ru[i].ah - g->plane) <= 45.f && ru[i].la > g->left - 40.f && ru[i].la < g->right + 40.f) { hi = ru[i].hi; more = 1; } }
+        g->top[g->n++] = lo; at = hi + 6.f;
+    }
+    return g->n >= 3;
+}
+/* where she has to stand on the ladder by px,pz (heading yaw) for the motion at `hdr`, on the floor base_y */
+static int lad_fit_make(const uint8_t *ram, int px, int pz, int yaw, int base_y, uint32_t hdr, LadFit *F) {
+    memset(F, 0, sizeof *F);
+    if (hdr < 0x10000u || hdr + 8u > 0x200000u) return 0;
+    const uint32_t frames = lad_u32(ram, hdr) & 0x1FFFFFu, n = lad_u32(ram, hdr + 4u) + 1u;
+    if (n < 16u || n > 160u || frames < 0x10000u || frames + 80u * n > 0x200000u) return 0;
+    int ymin = 32767, ymax = -32768, hmax = 0;                                           /* the ladder test of the drawn offset above */
+    for (uint32_t k = 0; k < n; k++) { const int x = lad_s16(ram, frames + 80u * k), y = lad_s16(ram, frames + 80u * k + 2u), z = lad_s16(ram, frames + 80u * k + 4u);
+        if (y < ymin) ymin = y; if (y > ymax) ymax = y; if (abs(x) > hmax) hmax = abs(x); if (abs(z) > hmax) hmax = abs(z); }
+    if (!(ymin <= -1179 - 500 && ymax - ymin >= 600 && hmax <= 250)) return 0;
+    F->up = lad_s16(ram, frames + 80u * (n - 1u) + 2u) < lad_s16(ram, frames + 2u) - 300;
+    static float pt[160][2][3];
+    if (!lad_feet(ram, frames, n, pt)) return 0;
+    float cy[16], cz = 0.f, rfx = -1e9f; int nc = 0, first = -1, ground = -1;            /* the rests: 4 frames and more under 9 a frame */
+    for (int s = 0; s < 2; s++) for (uint32_t f = 0; f < n; ) {
+        uint32_t e = f; float m[3] = { 0.f, 0.f, 0.f };
+        for (; e < n; e++) { const uint32_t a = e ? e - 1u : 0u, b = e + 1u < n ? e + 1u : n - 1u; float d2 = 0.f;
+            for (int c = 0; c < 3; c++) { const float d = 0.5f * (pt[b][s][c] - pt[a][s][c]); d2 += d * d; }
+            if (d2 >= 81.f) break;
+            for (int c = 0; c < 3; c++) m[c] += pt[e][s][c]; }
+        const uint32_t len = e - f;
+        if (len >= 4u) {
+            for (int c = 0; c < 3; c++) m[c] /= (float)len;
+            if (m[1] < -250.f && nc < 16) { cy[nc++] = m[1]; cz += m[2]; if (s == 0 && m[0] > rfx) rfx = m[0]; if (first < 0 || (int)f < first) first = (int)f; }
+            else if (fabsf(m[1]) < 60.f && !F->up && f > 0u && (ground < 0 || (int)f < ground)) ground = (int)f;
+        }
+        f = len ? e : f + 1u;
+    }
+    LadGeo g;
+    if (nc < 2 || rfx < -1e8f || !lad_geo(ram, px, pz, yaw, &g)) return 0;
+    cz /= (float)nc;
+    /* up or down by how much: the shift that brings all the rests to rungs, the least of them over the rungs about */
+    float bd = 0.f, bs = 1e18f;
+    for (int k = 0; k < g.n; k++) {
+        float d = g.top[k] - ((float)base_y + cy[0]), s2 = 0.f; if (fabsf(d) > 170.f) continue;
+        for (int it = 0; it < 2; it++) { float sum = 0.f; s2 = 0.f;
+            for (int c = 0; c < nc; c++) { float r = 1e9f; for (int j = 0; j < g.n; j++) { const float q = g.top[j] - ((float)base_y + cy[c] + d); if (fabsf(q) < fabsf(r)) r = q; } sum += r; s2 += r * r; }
+            if (!it) d += sum / (float)nc; }
+        s2 = s2 / (float)nc + 0.02f * d * d;
+        if (s2 < bs) { bs = s2; bd = d; }
+    }
+    if (bs > 1e17f || bs > 60.f * 60.f + 0.02f * 170.f * 170.f) return 0;
+    const float mr = g.right - (rfx + 58.f), mf = g.plane - (cz - 18.f);                  /* the right foot inside the right rail; a rung just behind the ball of the foot */
+    if (mr * mr + mf * mf > 500.f * 500.f) return 0;
+    F->tx = (float)px + g.rx * mr + g.fx * mf; F->tz = (float)pz + g.rz * mr + g.fz * mf; F->ty = (float)base_y; F->dy = bd; F->yaw = yaw; F->frames = frames; F->nf = n;
+    if (F->up) { F->w0 = (float)(first - 4); F->w1 = (float)(first + 4); }                /* in: as the first foot comes to its rung */
+    else { if (ground < 0) ground = (int)n - 1; F->w0 = (float)(ground - 7); F->w1 = (float)(ground + 1); }   /* out: before a foot is on the floor */
+    F->ok = 1;
+    { static int nl = 0; if (++nl <= 30)
+        fprintf(stderr, "ladder fit: the way %s %06X (%u frames, %d rests of the feet on rungs, %.0f ahead) on the ladder %06X (rails %.0f and %.0f to her right, %.0f ahead of %d,%d; "
+                        "%d rungs, the lowest %.0f): she stands at %.0f,%.0f,%.0f, the body %+.0f lower for the rungs over frames %.0f..%.0f%c", F->up ? "up" : "down", frames, n, nc, cz,
+                g.gp, g.left, g.right, g.plane, px, pz, g.n, g.top[g.n - 1], F->tx, F->ty, F->tz, bd, F->w0, F->w1, 10); }
+    return 1;
+}
+/* the script's PLACE of her (pt_renderer.c, op 36) before a ladder motion it leads her through: where to put her instead. q - x, y, z of the script, in and out */
+int dc_ladder_place(int16_t *q, int yaw, uint32_t hdr) {
+    s_lft.ok = 0;
+    if (!lad_fit_cfg()) return 0;
+    const uint8_t *ram = memory_get_ram_ptr(); if (!ram) return 0;
+    const int y0 = lad_s16(ram, 0xB92AEu), base = (ram[0xB92C8] == 1 && abs(y0 - q[1]) <= 330) ? y0 : q[1];   /* the way up: the floor she walked in on */
+    LadFit F;
+    if (!lad_fit_make(ram, q[0], q[2], yaw & 4095, base, hdr, &F)) return 0;
+    s_lft = F; s_lft.by_place = 1;
+    q[0] = (int16_t)lroundf(F.tx); q[1] = (int16_t)lroundf(F.ty); q[2] = (int16_t)lroundf(F.tz);
+    return 1;
+}
+/* her update (main.cpp dc_script_lead_nowall): while the script leads her on the ladder she stays on the fitted spot. 1 - she is held, no walls */
+int dc_ladder_hold(void) {
+    if (!s_lft.ok || !s_lft.by_place) return 0;
+    uint8_t *ram = memory_get_ram_ptr(); if (!ram) return 0;
+    const int lead = lad_s16(ram, 0xB93DEu), mode = ram[0xB92C8];
+    if (lead != 2 || (mode != 1 && mode != 4)) { if (s_lft.seen || ++s_lft.by_place > 4) s_lft.ok = 0; return 0; }
+    s_lft.seen = 1;
+    const int16_t x = (int16_t)lroundf(s_lft.tx), z = (int16_t)lroundf(s_lft.tz);
+    *(int16_t *)(ram + 0xB92ACu) = x; *(int16_t *)(ram + 0xB92B0u) = z; *(int16_t *)(ram + 0xB92C0u) = x; *(int16_t *)(ram + 0xB92C4u) = z;
+    return 1;
+}
+/* the way down is over: this tick has another motion than the last one (the pose of the stance comes over a few ticks - ao_qs_blend_post) */
+static int lad_fit_down_ended(const uint8_t *ram) {
+    static uint32_t was = 0;
+    const uint32_t m = lad_u32(ram, 0xB92FCu) & 0x1FFFFFu, w = was; was = m;
+    return s_lft.ok && !s_lft.up && w == s_lft.frames && m != w;
+}
+static int lad_fit_draw(uint8_t *ram) {
+    if (lad_s16(ram, 0xB93DEu) != 2) { s_lft_tried = 0; if (!s_lft.by_place) s_lft.ok = 0; return 0; }
+    const int mode = ram[0xB92C8]; if (mode != 1 && mode != 4) return 0;
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return 0;                /* the root of the skeleton is the player's node */
+    const uint32_t frames = lad_u32(ram, 0xB92FCu) & 0x1FFFFFu, hp8 = lad_u32(ram, 0xB9300u) & 0x1FFFFFu;
+    const int px = lad_s16(ram, 0xB92ACu), py = lad_s16(ram, 0xB92AEu), pz = lad_s16(ram, 0xB92B0u);
+    if (!s_lft.ok && mode == 4 && hp8 >= 0x10008u && frames != s_lft_tried) {             /* no PLACE seen (a save loaded on the ladder): from where she is */
+        s_lft_tried = frames;
+        LadFit F; if (lad_fit_make(ram, px, pz, lad_s16(ram, 0xB92B6u) & 4095, py, hp8 - 8u, &F)) s_lft = F;
+    }
+    if (!s_lft.ok) return 0;
+    float s = 0.f;
+    if (frames == s_lft.frames) {
+        const uint32_t cur = lad_u32(ram, 0xB92E0u) & 0x1FFFFFu; const float f = (cur >= frames && cur < frames + 80u * s_lft.nf) ? (float)((cur - frames) / 80u) : 0.f;
+        float t = (f - s_lft.w0) / (s_lft.w1 - s_lft.w0); if (t < 0.f) t = 0.f; if (t > 1.f) t = 1.f; t = t * t * (3.f - 2.f * t);
+        s = s_lft.up ? t : 1.f - t;
+    }
+    const float th = (float)s_lft.yaw * (6.2831853f / 4096.f), ox = s_lft.tx - (float)px, oz = s_lft.tz - (float)pz;
+    const int mr = (int)lroundf(ox * cosf(th) - oz * sinf(th)), mf = (int)lroundf(ox * sinf(th) + oz * cosf(th)), md = (int)lroundf(s_lft.ty - (float)py + s_lft.dy * s);
+    if (!mr && !mf && !md) return 1;
+    int16_t *p = (int16_t *)(ram + LAD_NODE0 + 68u);
+    for (int i = 0; i < 3; i++) s_lad_saved[i] = p[i];
+    p[0] = (int16_t)(p[0] + mr); p[1] = (int16_t)(p[1] + md); p[2] = (int16_t)(p[2] + mf);
+    for (int i = 0; i < 3; i++) s_lad_wrote[i] = p[i];
+    s_lad_applied = 1;
+    return 1;
+}
 static void lad_draw_enter_core(void) {
     s_lad_applied = 0;
+    if (lad_fit_cfg()) { uint8_t *rf = memory_get_ram_ptr(); if (rf && lad_fit_draw(rf)) return; }   /* 23.12: the fitted ladder; none - the offsets below */
     const int d = lad_shift_cfg(); if (!d) return;
     uint8_t *ram = memory_get_ram_ptr(); if (!ram) return;
     if (ram[0xB92C8] == 1 && lad_s16(ram, 0xB93DE) == 2 && lad_side_cfg(0) && lad_side_early_cfg()
@@ -3145,7 +4198,9 @@ static void lad_draw_enter_core(void) {
 }
 void dc_ladder_draw_exit(CPUState *cpu) {
     (void)cpu;
+    fp_draw_exit();                            /* 14.12: от первого лица (вход последним - выход первым) */
     step_draw_exit();                          /* 20.11 ночь: ступенька (вход последним - выход первым) */
+    kick_draw_exit();                          /* 14.11 (Dev_Kick): корень удара ногой - до смены оружия (обратный порядок) */
     qsb_draw_exit();                         /* 12.11 вечер (C2): корень после смены оружия - до стрейфа (обратный порядок) */
     strafe_draw_exit();                        /* 12.10: стрейф в прицеле */
     if (!s_lad_applied) return;
@@ -3630,4 +4685,138 @@ static void ft_draw_exit(uint8_t *ram) {
         }
     }
     s_ft_sv.n = 0;
+}
+
+/* ⭐ 14.12.2026 - ШАГ ИЗ УДАРА (игрок: «Регина из окончания своей анимации интерполейтится в дефолтную стойку... делает это
+ * криво, у нее ноги едут сейчас»). Со смесью поворотов по кратчайшей дуге (DC_KICK_SLERP) размах стоп вбок ушёл (замер f0 -> f1:
+ * ~300 -> 30..70 ед.), но стопы всё ещё ехали по полу от места конца удара к месту стойки: левая 108 ед., правая 67 за 15 тактов
+ * выхода. Теперь на выходе (только картинка: вход func_80072C84 после позы удара, углы вернёт pt_anim_aimoff_exit) стопы стоят,
+ * где их поставил конец удара, и переступают к местам стойки по очереди (дальняя первой), с подъёмом; колено и бедро - IK ноги
+ * (ft_leg, как стопы кат-сцен, без мягкого предела колена), стопа поворачивается от поворота конца удара к повороту стойки;
+ * таз и всё выше - как смесь удара и стойки. Корень скелета - как поставит kick_draw_enter. Стопа, которой идти меньше
+ * DC_KICK_FEET_MIN (30), не шагает - доезжает за вторую половину выхода. Шаг - DC_KICK_FEET_STEP (0.43 выхода), подъём -
+ * DC_KICK_FEET_LIFT (0.3 пути, 10..50). К концу выхода (последняя десятая) правка сходит на нет - стойка без рывка. Она пошла
+ * (корень сдвинулся или повернулся - управление вернулось) - стопы за 4 такта отдаются анимации. DC_KICK_FEET=0 - как было
+ * (стопы едут с позой); DC_KICK_FEET_DBG=1 - строка на каждый такт выхода. */
+float dc_kick_exit_u(void);                                         /* dc_kick.c: доля выхода (0..1), -1 - не выход */
+static const int8_t KF_REF[15] = { -1, 0, 1, 2, 0, 4, 5, 0, 0, 8, 9, 10, 8, 12, 13 };
+static int kf_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DC_KICK_FEET"); v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "kick: on the way out of the kick her feet stay where the kick put them and step to the stance's places one "
+                                 "by one, lifted (two-bone IK of the leg); the pelvis and all above as the blend: %s (DC_KICK_FEET)%c",
+                         v ? "on" : "off - the feet slide with the pose, as before", 10); }
+    return v;
+}
+static float kf_cfg(const char *n, float d) { const char *e = getenv(n); return (e && *e) ? (float)atof(e) : d; }
+static int kf_dbg(void) { static int v = -1; if (v < 0) { const char *e = getenv("DC_KICK_FEET_DBG"); v = (e && *e == '1') ? 1 : 0; } return v; }
+static int16_t kf_s16(const uint8_t *r, uint32_t a) { return (int16_t)(r[a] | (r[a + 1] << 8)); }
+static int kf_ang(const uint8_t *r, uint32_t a) { return (r[a] | (r[a + 1] << 8)) & 0xFFF; }
+static float kf_smooth(float u) { u = u < 0.f ? 0.f : u > 1.f ? 1.f : u; return u * u * (3.f - 2.f * u); }
+/* FK ног Регины (поворот X*Y*Z, как RotMatrix игры): углы ang (45, 12 бит), смещение корня off0 (узел 0, в её системе) */
+static void kf_fk(const uint8_t *ram, const int *ang, const float *off0, float Rl[15][9], float Rw[15][9], float Tw[15][3], float off[15][3]) {
+    const uint32_t a = 0xB928Cu;
+    float Ra[9], Ta[3];
+    for (int c = 0; c < 3; c++) Ta[c] = (float)kf_s16(ram, a + 32u + 2u * (uint32_t)c);
+    ao_euler(kf_ang(ram, a + 40u), kf_ang(ram, a + 42u), kf_ang(ram, a + 44u), Ra);
+    static const int need[8] = { 0, 8, 9, 10, 11, 12, 13, 14 };
+    for (int q = 0; q < 8; q++) {
+        const int j = need[q], p = KF_REF[j];
+        ao_euler(ang[3 * j], ang[3 * j + 1], ang[3 * j + 2], Rl[j]);
+        for (int c = 0; c < 3; c++) off[j][c] = j == 0 ? off0[c] : (float)kf_s16(ram, AP_NODES + AP_NODE_STRIDE * (uint32_t)j + 68u + 2u * (uint32_t)c);
+        const float *Rp = p < 0 ? Ra : Rw[p], *Tp = p < 0 ? Ta : Tw[p];
+        float v[3]; ao_mul(Rp, Rl[j], Rw[j]); ao_mv(Rp, off[j], v);
+        for (int c = 0; c < 3; c++) Tw[j][c] = Tp[c] + v[c];
+    }
+}
+static struct { int end_ok, planned, rel; float relw, P0[2][3], R0[2][9], D[2], lift[2], ua[2], ub[2];
+                int16_t pos[3]; int yaw; float mshort[2], mknee[2]; long nkick; } s_kfs;
+static void kick_feet_draw(uint8_t *ram) {
+    const int live_ok = s_kk_live_ok; s_kk_live_ok = 0;
+    if (!ram || !kf_on()) return;
+    int ang[45], root[3];
+    const float w = dc_kick_pose(ang, root);
+    if (w <= 0.f || !live_ok) {
+        if (s_kfs.planned && (s_kfs.nkick <= 20 || kf_dbg()))
+            fprintf(stderr, "kick feet: out of the kick - the right foot short of its place up to %.1f, the knee off the blend up to %.1f deg; "
+                            "the left %.1f, %.1f deg%c", s_kfs.mshort[0], s_kfs.mknee[0], s_kfs.mshort[1], s_kfs.mknee[1], 10);
+        s_kfs.end_ok = 0; s_kfs.planned = 0; return;
+    }
+    if ((lad_u32(ram, LAD_NODE0 + 56u) & 0x1FFFFFu) != 0xB928Cu) return;       /* корень скелета - узел игрока */
+    const float u = dc_kick_exit_u();
+    int cur[45];
+    for (int i = 0; i < 45; i++) cur[i] = kf_ang(ram, AP_NODES + AP_NODE_STRIDE * (uint32_t)(i / 3) + AP_NODE_ANG + 2u * (uint32_t)(i % 3));
+    float rp[3], off0[3];
+    for (int c = 0; c < 3; c++) { rp[c] = (float)kf_s16(ram, LAD_NODE0 + 68u + 2u * (uint32_t)c);
+                                  off0[c] = (float)(int16_t)lroundf(rp[c] + ((float)root[c] - rp[c]) * w); }   /* как поставит kick_draw_enter */
+    float Rl[15][9], Rw[15][9], Tw[15][3], off[15][3];
+    kf_fk(ram, cur, off0, Rl, Rw, Tw, off);
+    int16_t pos[3]; for (int c = 0; c < 3; c++) pos[c] = kf_s16(ram, 0xB928Cu + 32u + 2u * (uint32_t)c);
+    const int yaw = kf_ang(ram, 0xB928Cu + 42u);
+    if (u < 0.f) {                                                      /* сам удар: где стоят лодыжки в его конце */
+        for (int s = 0; s < 2; s++) { memcpy(s_kfs.P0[s], Tw[11 + 3 * s], sizeof s_kfs.P0[s]); memcpy(s_kfs.R0[s], Rw[11 + 3 * s], sizeof s_kfs.R0[s]); }
+        memcpy(s_kfs.pos, pos, sizeof pos); s_kfs.yaw = yaw;
+        s_kfs.end_ok = 1; s_kfs.planned = 0; s_kfs.rel = 0; s_kfs.relw = 1.f;
+        return;
+    }
+    if (!s_kfs.end_ok) return;                                          /* выход без конца удара (загрузка посреди) - как анимация */
+    {   /* пошла: корень сдвинулся или повернулся - стопы отдаются анимации за 4 такта */
+        int dy = abs(yaw - s_kfs.yaw); if (dy > 2048) dy = 4096 - dy;
+        const float mx = (float)(pos[0] - s_kfs.pos[0]), mz = (float)(pos[2] - s_kfs.pos[2]);
+        if (!s_kfs.rel && (mx * mx + mz * mz > 4.f || dy > 4)) {
+            s_kfs.rel = 1;
+            if (s_kfs.nkick <= 20 || kf_dbg()) fprintf(stderr, "kick feet: she moves at %.2f of the way out (root %.0f, turned %d) - the feet go "
+                                                       "back to the animation in 4 ticks%c", u, sqrtf(mx * mx + mz * mz), dy, 10);
+        }
+        if (s_kfs.rel) { s_kfs.relw -= 0.25f; if (s_kfs.relw <= 0.f) { s_kfs.end_ok = 0; return; } }
+    }
+    float Rl1[15][9], Rw1[15][9], Tw1[15][3], off1[15][3];             /* её стойка: куда встанут лодыжки */
+    kf_fk(ram, s_kk_live, rp, Rl1, Rw1, Tw1, off1);
+    static float MIN = -1.f, LEN, LK, LMIN, LMAX;
+    if (MIN < 0.f) { MIN = kf_cfg("DC_KICK_FEET_MIN", 30.f); LEN = kf_cfg("DC_KICK_FEET_STEP", 0.43f); LK = kf_cfg("DC_KICK_FEET_LIFT", 0.3f);
+                     LMIN = 10.f; LMAX = 50.f; if (LEN < 0.05f) LEN = 0.05f; if (LEN > 0.45f) LEN = 0.45f; }
+    if (!s_kfs.planned) {
+        for (int s = 0; s < 2; s++) { const float dx = Tw1[11 + 3 * s][0] - s_kfs.P0[s][0], dz = Tw1[11 + 3 * s][2] - s_kfs.P0[s][2];
+                                      s_kfs.D[s] = sqrtf(dx * dx + dz * dz); s_kfs.mshort[s] = 0.f; s_kfs.mknee[s] = 0.f; }
+        const int first = s_kfs.D[1] > s_kfs.D[0] ? 1 : 0;
+        int k = 0;
+        for (int q = 0; q < 2; q++) {
+            const int s = q == 0 ? first : 1 - first;
+            if (s_kfs.D[s] < MIN) { s_kfs.ua[s] = 0.2f; s_kfs.ub[s] = 0.9f; s_kfs.lift[s] = 0.f; continue; }
+            s_kfs.ua[s] = 0.05f + LEN * (float)k; s_kfs.ub[s] = s_kfs.ua[s] + LEN; k++;
+            float l = s_kfs.D[s] * LK; if (l < LMIN) l = LMIN; if (l > LMAX) l = LMAX; s_kfs.lift[s] = l;
+        }
+        s_kfs.planned = 1; s_kfs.nkick++;
+        if (s_kfs.nkick <= 20 || kf_dbg())
+            fprintf(stderr, "kick feet: out of the kick (%.2f) - the right foot goes %.0f to its place (%s, lifted %.0f, %.2f..%.2f of the way), "
+                            "the left %.0f (%s, lifted %.0f, %.2f..%.2f)%c", u, s_kfs.D[0], s_kfs.lift[0] > 0.f ? "a step" : "slides in", s_kfs.lift[0],
+                    s_kfs.ua[0], s_kfs.ub[0], s_kfs.D[1], s_kfs.lift[1] > 0.f ? "a step" : "slides in", s_kfs.lift[1], s_kfs.ua[1], s_kfs.ub[1], 10);
+    }
+    const float g = (u > 0.9f ? 1.f - kf_smooth((u - 0.9f) / 0.1f) : 1.f) * s_kfs.relw;   /* к концу и при отпуске - к анимации */
+    for (int s = 0; s < 2; s++) {
+        const int jh = 9 + 3 * s, jk = 10 + 3 * s, ja = 11 + 3 * s;
+        const float e = kf_smooth((u - s_kfs.ua[s]) / (s_kfs.ub[s] - s_kfs.ua[s]));
+        float T[3], Rt[9];
+        for (int c = 0; c < 3; c++) T[c] = s_kfs.P0[s][c] + (Tw1[ja][c] - s_kfs.P0[s][c]) * e;
+        T[1] -= s_kfs.lift[s] * sinf(3.14159265f * e);                  /* y вниз: подъём стопы в шаге */
+        ft_slerp(s_kfs.R0[s], Rw1[ja], e, Rt);
+        if (g < 1.f) { for (int c = 0; c < 3; c++) T[c] = Tw[ja][c] + (T[c] - Tw[ja][c]) * g;
+                       float R2[9]; ft_slerp(Rw[ja], Rt, g, R2); memcpy(Rt, R2, sizeof Rt); }
+        float L9n[9], L10n[9], L11n[9], dl = 0.f, sh = 0.f;
+        if (!ft_leg(Rw[8], Tw[jh], Rl[jh], Rl[jk], off[jk], off[ja], T, Rt, 0.f, 0.f, L9n, L10n, L11n, &dl, &sh)) continue;
+        if (sh > s_kfs.mshort[s]) s_kfs.mshort[s] = sh;
+        if (fabsf(dl) * 57.29578f > s_kfs.mknee[s]) s_kfs.mknee[s] = fabsf(dl) * 57.29578f;
+        const float *Ls[3] = { L9n, L10n, L11n }; const int js[3] = { jh, jk, ja };
+        for (int t2 = 0; t2 < 3; t2++) {
+            float e3[3]; sl_decf(Ls[t2], e3);
+            for (int c = 0; c < 3; c++) {
+                uint16_t *pp = (uint16_t *)(ram + AP_NODES + AP_NODE_STRIDE * (uint32_t)js[t2] + AP_NODE_ANG + 2u * (uint32_t)c);
+                *pp = (uint16_t)((*pp & ~0xFFFu) | ((unsigned)(int)lroundf(e3[c]) & 0xFFFu));
+            }
+        }
+        if (kf_dbg()) fprintf(stderr, "kick feet: u %.3f w %.3f %s e %.2f g %.2f - the blend's ankle (%.0f, %.0f, %.0f) put at (%.0f, %.0f, %.0f), "
+                                      "the stance's (%.0f, %.0f, %.0f), short %.1f, knee %+.1f deg%c", u, w, s ? "left" : "right", e, g,
+                              Tw[ja][0], Tw[ja][1], Tw[ja][2], T[0], T[1], T[2], Tw1[ja][0], Tw1[ja][1], Tw1[ja][2], sh, dl * 57.29578f, 10);
+    }
+    s_ao.saved_all_valid = 1; s_ao.active = 1;                          /* углы ног вернёт выход (снимок входа - углы игры) */
 }

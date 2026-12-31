@@ -1,0 +1,107 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    32,
+    40,
+    52
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "aim": [
+    -0.8069294691085815,
+    88.0
+   ],
+   "color": [
+    29,
+    32,
+    35
+   ],
+   "dir": [
+    0,
+    -499,
+    -17
+   ],
+   "game": "dir1",
+   "on": true,
+   "pos": [
+    1200,
+    -2800,
+    0
+   ],
+   "type": "directional"
+  },
+  {
+   "color": [
+    140,
+    120,
+    92
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    0,
+    -7200,
+    -18600
+   ],
+   "radius": 15000,
+   "ride": {
+    "at": [
+     0,
+     -2550,
+     -25800
+    ],
+    "gp": "10016C"
+   },
+   "shape": "sphere",
+   "size": 450,
+   "strength": 1640,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    98,
+    116,
+    142
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    0,
+    -6800,
+    -30500
+   ],
+   "radius": 20000,
+   "ride": {
+    "at": [
+     0,
+     -2550,
+     -25800
+    ],
+    "gp": "10016C"
+   },
+   "shape": "sphere",
+   "size": 450,
+   "strength": 1140,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST60C"
+}

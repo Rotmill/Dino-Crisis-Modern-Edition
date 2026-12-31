@@ -1,0 +1,248 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+// 23.12.2026: FULL - the light of the room on points laid over its polygons (dc_rt_full.glsl). pc.a.x - what is done:
+//  0 the light of the lamps at every point;
+//  1 paths: every point looks around over its half of the sphere - what it meets throws its light back in the colour of its texture, and that light has come there the
+//    same way before: run after run all the bounces add up. The ways are one fixed even spread, turned a little between neighbour points, and each run takes the next
+//    part of it: the mean goes to the exact light and then stands still;
+//  2 the points inside other things take the light of their neighbours, a small filter within the polygon; the sums of the materials for the tone;
+//  3, 4 the fill and the tone: of every group of polygons (a picture, a side, a paint) - his mean light / this one; at the corners - the mean of the flat neighbours. His light is taken as his picture
+//    shows it - with the baked shade of the corners (pc.b.w, the mean over the room): the rays have the corners in themselves;
+//  5 the whole light with the tone, as a map like his (what the reflections and the bodies read);
+//  7, 8, 9 WHILE SOMETHING MOVES the ways are few and always the same ones, and they tell only what has CHANGED: 9 - what they give at rest is kept; 7 - at the start of a move: the exact light, the mean of many ways, less
+//    that; 8 - in every tick of it: what they give now and what was held, less of it where the light went down. Without this the walls stepped a little at every door and crept back;
+//  6 the steps of the tone where polygons meet flat, by the channels, as his map has them: the texture seams the game's paint hides are hidden there too
+layout(local_size_x = 64) in;
+#define DC_RT_FRAME
+#define DC_RT_LAMPS
+#define DC_RT_TONE_W
+#include "dc_rt_common.glsl"
+#include "dc_rt_lamps.glsl"
+#include "dc_rt_full.glsl"
+layout(binding = 5, std430) readonly buffer TX { uvec2 texl[]; };    // the points: x | y << 16, the polygon
+layout(binding = 9) uniform sampler2D lmTex;                         // his map
+layout(binding = 10, std430) buffer SU { uint su[]; };               // the sums of the groups, 20 numbers: his light, the lamps', the thrown one (r, g, b each), how open; then the last three with the tone of the corners on them; after the groups - the five of the least squares
+const uint SN = 20u;
+const float AMB[8] = float[8](0.0, 0.04, 0.1, 0.2, 0.4, 0.7, 1.2, 2.0);      // the shares of the ambient that are tried
+layout(binding = 11, rgba16f) uniform image2D aD;
+layout(binding = 13, rgba16f) uniform image2D aI;                    // the thrown light, the mean of all the runs; a - how open the point is, below 0 - it is inside other things
+layout(binding = 14, rgba16f) uniform image2D aX;                    // ... after the filter
+layout(binding = 15, rgba16f) uniform image2D aT;                    // the whole light with the tone, as his map
+layout(binding = 26, rgba16f) uniform image2D aB;                    // the few fixed ways at rest: the thrown light; a - how open, below 0 (-1 - that) - inside other things
+layout(binding = 27, rgba16f) uniform image2D aK;                    // the exact light less that, held while something moves
+layout(binding = 28, rgba16f) uniform image2D aR;                    // the few fixed ways now
+layout(binding = 44, rgba16f) uniform image2D aF;                    // 27.12.2026: the thrown light the picture showed before new polygons came, less the one now (dc_rt_fullc.comp lays a part of it on, less and less)
+layout(binding = 25, std430) readonly buffer GX { uint gx[]; };      // x 4: groups, where the corners' lists begin, polygons; then the groups, x 8: from, to (the same picture and side), the paint, 1 - its tone is known, that tone (r, g, b), how bright its paint is; the lists of the corners; the fourth - where the lists of the flat neighbours begin (polygons, their areas), 0 - none
+// a: x what, y points (groups, polygons), z how many ways (rays to a lamp; sums or not; the tone: 1 - by the points, 2 - the strength of the thrown light stays), w polygons; b: x the strength of the shadows, y the weight of this run, z the first way of it, w how
+// much of the light a thing without a patch throws back; c: rgb the ambient of the look, w - how strong the glowing textures light the room; d: x - 1: the lamps as they are baked, y, z - how far a tone the file does not know may go from the room's, w - groups
+
+void tone(uint g) {                                                  // 3: a group
+    const uint G = gx[0], o = 4u + g * 8u, tb = uint(pc.a.w) * 4u;
+    if (lin_()) {                                                    // without the map: the tone of the material, as the game shows its picture; the exposure - one number for the room, with it the room is on the whole as bright as his
+        vec3 Hs = vec3(0.0), Ms = vec3(0.0), Ls_ = vec3(0.0), Kt = vec3(0.0); float ar = 0.0;
+        for (uint k = 0u; k < G; k++) {
+            const uint q = 4u + k * 8u, i = k * SN; const float w = float(su[i + 9u]); const vec3 t = gx[q + 3u] != 0u ? uintBitsToFloat(uvec3(gx[q + 4u], gx[q + 5u], gx[q + 6u])) : vec3(1.0);
+            Hs += vec3(su[i], su[i + 1u], su[i + 2u]); Ms += (pc.a.z & 1) != 0 ? vec3(su[i + 10u], su[i + 11u], su[i + 12u]) : vec3(su[i + 3u], su[i + 4u], su[i + 5u]) * t;
+            Ls_ += vec3(su[i + 6u], su[i + 7u], su[i + 8u]); if (gx[q + 3u] != 0u) { Kt += t * w; ar += w; }
+        }
+        float all_ = 0.0; for (uint k = 0u; k < G; k++) all_ += float(su[k * SN + 9u]);
+        if (g == 0u && (pc.a.z & 2) == 0) {
+            float a = tn[FILL_AT + 1u].w;
+            if ((pc.a.z & 4) != 0) {                                  // the share of the ambient: with it the room is as bright as his by an exposure of pc.b.x
+                const uint l = G * SN + 5u; const float want = lum3(Hs) * pc.b.w / max(pc.b.x, 0.1); a = 0.0;
+                if (float(su[l]) < want) { a = AMB[7]; for (uint j = 1u; j < 8u; j++) if (float(su[l + j]) >= want) { const float p = float(su[l + j - 1u]), q = float(su[l + j]); a = mix(AMB[j - 1u], AMB[j], (want - p) / max(q - p, 1.0)); break; } }
+            }
+            tn[FILL_AT] = vec4(vec3(clamp(lum3(Hs) * pc.b.w / max(lum3(Ms), 1.0), pc.b.y, pc.b.z)), 1.0); tn[FILL_AT + 1u] = vec4(Ls_ / max(all_, 1.0), a);
+        }
+        tn[tb + g] = vec4(gx[o + 3u] != 0u ? uintBitsToFloat(uvec3(gx[o + 4u], gx[o + 5u], gx[o + 6u])) : ar > 0.0 ? Kt / max(ar, 1.0) : vec3(1.0), 1.0);      // 27.12.2026: a room without a file of tones (the boat) - 1, as the studio bakes it; it was 0 and the room was black
+        return;
+    }
+    const vec3 f = v3c(gx[o + 2u]) / 255.0;
+    vec3 H = vec3(0.0), M = vec3(0.0), Ha = vec3(0.0), Ma = vec3(0.0), Hk = vec3(0.0), Mk = vec3(0.0), Fk = vec3(0.0), Ok = vec3(0.0);
+    for (uint k = 0u; k < G; k++) {                                  // the fill: with it the mean of the room is his
+        const uint q = 4u + k * 8u, i = k * SN; if (gx[q + 3u] == 0u) continue;
+        const vec3 t = uintBitsToFloat(uvec3(gx[q + 4u], gx[q + 5u], gx[q + 6u]));
+        Hk += vec3(su[i], su[i + 1u], su[i + 2u]);
+        if ((pc.a.z & 1) != 0) { Mk += vec3(su[i + 10u], su[i + 11u], su[i + 12u]); Fk += vec3(su[i + 13u], su[i + 14u], su[i + 15u]); Ok += vec3(su[i + 16u], su[i + 17u], su[i + 18u]); }
+        else { Mk += vec3(su[i + 3u], su[i + 4u], su[i + 5u]) * t; Fk += vec3(su[i + 6u], su[i + 7u], su[i + 8u]) * t; Ok += float(su[i + 9u]) * t; }
+    }
+    Hk *= pc.b.w;
+    float f1 = 1.0;                                                  // how the thrown light lies in his map: least squares over the points no lamp is hidden from
+    if ((pc.a.z & 1) != 0) {
+        const uint i = G * SN; const float oo = float(su[i]), ox = float(su[i + 1u]), xx = float(su[i + 2u]), oy = float(int(su[i + 3u])), xy = float(int(su[i + 4u])), det = xx * oo - ox * ox;
+        if (det > 1e-4 * xx * oo) f1 = (xy * oo - oy * ox) / det;
+    }
+    f1 = clamp(f1, pc.b.y, pc.b.z);
+    vec3 lv = max((Hk - Mk - Fk * f1) / max(Ok, vec3(1.0)), vec3(0.0));      // the rest of his mean, by the colours - a level all over the room
+    if (lum3(lv) < 1e-4) f1 = clamp(lum3(Hk - Mk) / max(lum3(Fk), 1.0), min(0.2, f1), f1);
+    vec3 fl = vec3(f1);
+    if ((pc.a.z & 2) != 0) { fl = fillOf(); lv = levelOf(); }          // it stays as it was on entering the room
+    else if (g == 0u) { const vec3 a = Mk + Fk * f1 + Ok * lv; tn[FILL_AT] = vec4(fl, lum3(Hk) / max(lum3(a), 1.0)); tn[FILL_AT + 1u] = vec4(lv, 1.0); }
+    for (uint k = 0u; k < G; k++) {
+        const uint i = k * SN; const vec3 h = vec3(su[i], su[i + 1u], su[i + 2u]) * pc.b.w, m = vec3(su[i + 3u], su[i + 4u], su[i + 5u]) + vec3(su[i + 6u], su[i + 7u], su[i + 8u]) * fl + lv * float(su[i + 9u]);
+        const uint q = 4u + k * 8u;
+        Ha += h; Ma += m;
+        if (k < gx[o] || k >= gx[o + 1u]) continue;
+        const vec3 d = v3c(gx[q + 2u]) / 255.0 - f; const float w = exp(-dot(d, d) / 0.09);
+        H += h * w; M += m * w;
+    }
+    if (gx[o + 3u] != 0u) {                                          // the tone of his map for this material
+        tn[tb + g] = vec4(uintBitsToFloat(uvec3(gx[o + 4u], gx[o + 5u], gx[o + 6u])), 1.0);
+        return;
+    }
+    const vec3 Kr = Ha / max(Ma, vec3(1.0));                         // the room's own
+    const float s = 0.04 * lum3(Ma) / max(float(G), 1.0);            // a tiny group leans on it
+    const vec3 K = (H + Kr * s) / max(M + s, vec3(1.0));
+    tn[tb + g] = vec4(clamp(K, Kr * pc.d.y, Kr * pc.d.z), 1.0);
+}
+void corners(uint id) {                                              // 4: a polygon
+    const uint tb = uint(pc.a.w) * 4u, at = gx[1] + id * 4u;
+    for (uint c = 0u; c < 4u; c++) {
+        const uint e = gx[at + c], n = e >> 24, o = e & 0xFFFFFFu;
+        vec3 K = vec3(0.0); float w = 0.0, gm = 0.0;
+        for (uint k = 0u; k < n; k++) { const uint q = gx[o + k * 2u]; const float a = uintBitsToFloat(gx[o + k * 2u + 1u]); K += tn[tb + q].rgb * a; gm += uintBitsToFloat(gx[4u + q * 8u + 7u]) * a; w += a; }
+        if (w > 0.0) { K /= w; gm /= w; } else { K = tn[tb + pl[id].m.x].rgb; gm = uintBitsToFloat(gx[4u + pl[id].m.x * 8u + 7u]); }
+        if (pc.d.x > 0.0 && gm > 1e-4) {                               // his look "painted": the light and shade the game paints in the corners, over the light of the lamps (the studio's rl_finish)
+            const vec2 p = unpackHalf2x16(c < 2u ? pl[id].m.y : pl[id].m.z); K *= pow(clamp(((c & 1u) == 0u ? p.x : p.y) / gm, 0.0625, 8.0), pc.d.x);
+        }
+        tn[id * 4u + c] = vec4(K, 1.0); tn[COMB_AT + id * 4u + c] = vec4(K, 1.0);
+    }
+}
+bool off(uint id, vec3 x, out vec3 o, out float h) {                 // his map over the tone of the material at the place x of a polygon, ln, by the channels; h - how bright his map is; false - the game paints it black
+    const vec3 r = x - pl[id].o.xyz, U = pl[id].du.xyz, V = pl[id].dv.xyz;
+    const vec2 q = clamp(vec2(dot(r, U) / max(dot(U, U), 1e-9), dot(r, V) / max(dot(V, V), 1e-9)) / max(vec2(pl[id].o.w, pl[id].v[2].w), vec2(1.0)), vec2(0.0), vec2(1.0));
+    const vec3 m = max(textureLod(lmTex, (pl[id].h.xy + q * pl[id].h.zw) / vec2(textureSize(lmTex, 0)), 0.0).rgb, vec3(0.0)), t = toneOf(id, cornersAt(id, x)); h = lum3(m);
+    o = log(m + 0.01) - log(max(t, vec3(0.01))); return lum3(t) > 0.01;
+}
+vec3 inside(uint id, vec3 x) {                                       // a little into the polygon from its edge, 2 cm over it
+    const vec3 m = pl[id].v[0].w < 3.5 ? (pl[id].v[0].xyz + pl[id].v[1].xyz + pl[id].v[2].xyz) / 3.0 : 0.25 * (pl[id].v[0].xyz + pl[id].v[1].xyz + pl[id].v[2].xyz + pl[id].v[3].xyz);
+    return x + (m - x) * min(12.0 / max(length(m - x), 1e-3), 0.5) + pl[id].n.xyz * 20.0 + moveOf(id);
+}
+void steps(uint id) {                                                // 6: a polygon. His light runs on over an edge where polygons meet flat (the studio stitches it), so a step of his map there is his tone: how far each of those
+    if (gx[3] == 0u) return;                                         // that meet at the corner is off the tone of its material, against their mean by the areas - a strip takes the step, the big floor around it hardly moves
+    for (uint c = 0u; c < 4u; c++) {
+        const uint e = gx[gx[3] + id * 4u + c], n = e >> 24, o = e & 0xFFFFFFu; if (n < 2u) continue;
+        const vec3 x = pl[id].v[c].xyz, a = inside(id, x); float top, h; vec3 me, f; if (!off(id, x, me, top)) continue;
+        float w = max(uintBitsToFloat(gx[o + 1u]), 1e-4); vec3 s = me * w;
+        for (uint k = 1u; k < n; k++) {
+            const uint j = gx[o + k * 2u];
+            if (!off(j, x, f, h) || hidden(a, inside(j, x) - a, 1.0, M_ROOM)) continue;      // black in the game, or a wall stands on the edge
+            const float ar = max(uintBitsToFloat(gx[o + k * 2u + 1u]), 1e-4); s += f * ar; w += ar; top = max(top, h);
+        }
+        tn[COMB_AT + id * 4u + c].rgb = tn[id * 4u + c].rgb * exp(clamp((me - s / w) * min(top / 0.05, 1.0), vec3(-3.0), vec3(2.0)));
+    }
+}
+void main() {
+    const uint i = gl_GlobalInvocationID.x + (pc.a.x <= 1 ? uint(pc.d.y + 0.5) : 0u);      // 29.12.2026: d.y - the first of the points that are done now (gpu_vk_rt_full.inl rtl_ways)
+    if (int(i) >= pc.a.y) return;
+    if (pc.a.x == 3) { tone(i); return; }
+    if (pc.a.x == 4) { if (pl[i].o.w > 0.5) corners(i); return; }
+    if (pc.a.x == 6) { if (pl[i].o.w > 0.5) steps(i); return; }
+    const ivec2 at = ivec2(int(texl[i].x & 65535u), int(texl[i].x >> 16)); const uint id = texl[i].y;
+    const ivec2 p0 = ivec2(pl[id].du.w, pl[id].dv.w), st = at - p0;
+    const vec3 X0 = pl[id].o.xyz + pl[id].du.xyz * float(st.x) + pl[id].dv.xyz * float(st.y);
+    if (pc.a.x == 2) {
+        const ivec2 hi = ivec2(int(pl[id].o.w + 0.5), int(pl[id].v[2].w + 0.5));
+        const vec4 me = imageLoad(aI, at);
+        vec4 s = vec4(0.0), sl = vec4(0.0); float w = 0.0;
+        if (me.a >= 0.0 && roundOf(id)) { s = me; w = 1.0; }               // 27.12.2026: the light runs on over the edges of a round thing - its points as they are
+        for (int r = me.a >= 0.0 ? 1 : 2; r <= 8 && w <= 0.0; r *= 2)
+            for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) {
+                const ivec2 q = st + ivec2(x, y);
+                if (q.x < 0 || q.y < 0 || q.x > hi.x || q.y > hi.y) continue;
+                const vec4 c = imageLoad(aI, p0 + q); if (c.a < 0.0) continue;
+                const float k = (r == 1 ? (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0) : 1.0 / (1.0 + float(x * x + y * y)));
+                s += c * k; w += k; if (me.a < 0.0) sl += imageLoad(aD, p0 + q) * k;
+            }
+        if (me.a < 0.0 && w > 0.0) imageStore(aD, at, sl / w);
+        const vec4 I = w > 0.0 ? s / w : vec4(me.rgb, 0.5);
+        imageStore(aX, at, I);
+        const float ar = pl[id].v[1].w * 1024.0;
+        if (pc.a.z > 0 && ar > 0.0 && lin_()) {
+            const vec3 L0 = imageLoad(aD, at).rgb + I.rgb, L = min(L0 + ambOf(I.a), vec3(8.0)), E = min(toGame(L), vec3(1.2)), k = toneAt(id, cornersAt(id, X0));
+            const vec2 q = vec2(st) / max(vec2(hi), vec2(1.0)); const vec3 H = clamp(textureLod(lmTex, (pl[id].h.xy + q * pl[id].h.zw) / vec2(textureSize(lmTex, 0)), 0.0).rgb, vec3(0.0), vec3(1.2));
+            const uint g = pl[id].m.x * SN; const uvec3 a = uvec3(H * ar + 0.5), b = uvec3(E * ar + 0.5), c = uvec3(L * ar + 0.5), d = uvec3(E * k * ar + 0.5);
+            atomicAdd(su[g], a.x); atomicAdd(su[g + 1u], a.y); atomicAdd(su[g + 2u], a.z); atomicAdd(su[g + 3u], b.x); atomicAdd(su[g + 4u], b.y); atomicAdd(su[g + 5u], b.z);
+            atomicAdd(su[g + 6u], c.x); atomicAdd(su[g + 7u], c.y); atomicAdd(su[g + 8u], c.z); atomicAdd(su[g + 9u], uint(ar + 0.5)); atomicAdd(su[g + 10u], d.x); atomicAdd(su[g + 11u], d.y); atomicAdd(su[g + 12u], d.z);
+            if ((pc.a.z & 2) != 0) {                                  // how bright the room is with one share of the ambient or another (its own bounces - about a half more)
+                const uint l = gx[0] * SN + 5u; const vec3 A = litCol(pc.c.rgb) * (I.a * 1.5);
+                for (uint j = 0u; j < 8u; j++) atomicAdd(su[l + j], uint(lum3(min(toGame(L0 + A * AMB[j]), vec3(1.2)) * k) * ar + 0.5));
+            }
+        } else if (pc.a.z > 0 && ar > 0.0) {
+            const vec4 D = imageLoad(aD, at); const vec3 Ef = toGame(I.rgb), Eb = D.rgb + vec3(max(1.0 - pc.b.x, 0.0) * D.a); const float sh_ = shadowOf(lum3(D.rgb + levelOf() * I.a + Ef * fillOf()), D.a);
+            const vec2 q = vec2(st) / max(vec2(hi), vec2(1.0)); const vec3 H = clamp(textureLod(lmTex, (pl[id].h.xy + q * pl[id].h.zw) / vec2(textureSize(lmTex, 0)), 0.0).rgb, vec3(0.0), vec3(4.0));
+            const vec3 k = toneAt(id, cornersAt(id, X0));
+            const uint g = pl[id].m.x * SN; const uvec3 a = uvec3(H * ar + 0.5), b = uvec3(min(Eb, vec3(4.0)) * ar + 0.5), c = uvec3(min(Ef * sh_, vec3(4.0)) * ar + 0.5); const float o = clamp(I.a, 0.0, 1.0) * sh_ * ar;
+            atomicAdd(su[g], a.x); atomicAdd(su[g + 1u], a.y); atomicAdd(su[g + 2u], a.z); atomicAdd(su[g + 3u], b.x); atomicAdd(su[g + 4u], b.y); atomicAdd(su[g + 5u], b.z);
+            atomicAdd(su[g + 6u], c.x); atomicAdd(su[g + 7u], c.y); atomicAdd(su[g + 8u], c.z); atomicAdd(su[g + 9u], uint(o + 0.5));
+            const uvec3 bk = uvec3(vec3(b) * k + 0.5), ck = uvec3(vec3(c) * k + 0.5), ok = uvec3(o * k + 0.5);
+            atomicAdd(su[g + 10u], bk.x); atomicAdd(su[g + 11u], bk.y); atomicAdd(su[g + 12u], bk.z); atomicAdd(su[g + 13u], ck.x); atomicAdd(su[g + 14u], ck.y); atomicAdd(su[g + 15u], ck.z);
+            atomicAdd(su[g + 16u], ok.x); atomicAdd(su[g + 17u], ok.y); atomicAdd(su[g + 18u], ok.z);
+            const float t = lum3(k);
+            if (D.a < 0.01 && me.a >= 0.0 && t > 0.05) {                // what of his light here is not the lamps': y = o x level + x x f1
+                const float O = clamp(I.a, 0.0, 1.0), x = min(lum3(Ef), 2.0), y = clamp(lum3(H) / t - lum3(D.rgb), -2.0, 2.0), w2 = ar * 0.25; const uint l = gx[0] * SN;
+                atomicAdd(su[l], uint(O * O * w2 + 0.5)); atomicAdd(su[l + 1u], uint(O * x * w2 + 0.5)); atomicAdd(su[l + 2u], uint(x * x * w2 + 0.5)); atomicAdd(su[l + 3u], uint(int(round(O * y * w2)))); atomicAdd(su[l + 4u], uint(int(round(x * y * w2))));
+            }
+        }
+        return;
+    }
+    if (pc.a.x == 7) {
+        const vec4 i = imageLoad(aI, at), b = imageLoad(aB, at);
+        imageStore(aK, at, vec4(i.rgb - b.rgb, i.a < 0.0 || b.a < 0.0 ? 0.0 : i.a - b.a));
+        return;
+    }
+    if (pc.a.x == 8) {
+        const vec4 r = imageLoad(aR, at), k = imageLoad(aK, at), was = imageLoad(aI, at); const ivec2 hi = ivec2(int(pl[id].o.w + 0.5), int(pl[id].v[2].w + 0.5)); float sn = 0.0, so = 0.0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            const ivec2 q = st + ivec2(x, y); if (q.x < 0 || q.y < 0 || q.x > hi.x || q.y > hi.y) continue;
+            const vec4 a = imageLoad(aR, p0 + q), b = imageLoad(aB, p0 + q); if (a.a >= 0.0 && b.a >= 0.0) { sn += lum3(a.rgb); so += lum3(b.rgb); }
+        }
+        vec4 I = vec4(max(r.rgb + k.rgb * min((sn + 0.002) / (so + 0.002), 1.0), vec3(0.0)), clamp((r.a < 0.0 ? -1.0 - r.a : r.a) + k.a, 0.0, 1.0));
+        if (was.a >= 0.0) I = mix(was, I, pc.b.y);
+        imageStore(aI, at, r.a < 0.0 ? vec4(I.rgb, -1.0) : I);
+        return;
+    }
+    if (pc.a.x == 9) {
+        const vec4 r = imageLoad(aR, at), i = imageLoad(aI, at);
+        imageStore(aB, at, r);
+        if ((r.a < 0.0) != (i.a < 0.0)) imageStore(aI, at, vec4(i.rgb, r.a < 0.0 ? -1.0 : r.a));      // the same ways say now and later whether the point is inside of something
+        return;
+    }
+    if (pc.a.x == 10) {                                               // what is shown is kept (b.z - how much of the kept one before is still in it); a point without a light yet - none
+        const vec4 x = imageLoad(aX, at), f = imageLoad(aF, at);
+        imageStore(aF, at, x.a > 0.0 || max(x.r, max(x.g, x.b)) > 0.0 ? vec4(max(x.rgb + f.rgb * pc.b.z, vec3(0.0)), 1.0 + clamp(x.a + f.a * pc.b.z, 0.0, 1.0)) : vec4(0.0));
+        return;
+    }
+    if (pc.a.x == 11) {
+        const vec4 o = imageLoad(aF, at), x = imageLoad(aX, at);
+        imageStore(aF, at, o.a > 0.5 ? vec4(o.rgb - x.rgb, o.a - 1.0 - x.a) : vec4(0.0));
+        return;
+    }
+    if (pc.a.x == 5) {
+        const vec4 D = imageLoad(aD, at);
+        imageStore(aT, at, vec4(min(whole(D.rgb, D.a, imageLoad(aX, at), 1.0) * toneAt(id, cornersAt(id, X0)), vec3(255.0 / 128.0)), 1.0));
+        return;
+    }
+    // the point: the nearest place of the polygon to its texel, a little inside of the edges
+    const vec4 w0 = cornersAt(id, X0); vec3 X = placeAt(id, w0);
+    const bool rnd = roundOf(id); if (rnd) X += roundAt(id, w0, X); else
+    { const vec3 m = pl[id].v[0].w < 3.5 ? (pl[id].v[0].xyz + pl[id].v[1].xyz + pl[id].v[2].xyz) / 3.0 : 0.25 * (pl[id].v[0].xyz + pl[id].v[1].xyz + pl[id].v[2].xyz + pl[id].v[3].xyz);
+      const float l = length(m - X); X += (m - X) * min(16.0 / max(l, 1e-3), 0.3); }
+    const vec3 N = normAt(id, w0), F = rnd ? N : pl[id].n.xyz; const bool two = pl[id].n.w > 0.5;
+    X += moveOf(id);
+    if (pc.a.x == 0) {
+        float hid; const vec3 E = lampsAt(X, N, F, two, pc.a.z, 0, pc.a.z >= 16 ? 1 : 4, M_ROOM, hid);
+        imageStore(aD, at, vec4(E, hid));
+        return;
+    }
+    float bad; vec4 I = around(X, F, two, pc.a.z, int(pc.b.z), 1, rnd ? vec2(0.0) : r2At(((at.x & 3) + 4 * (at.y & 3)) * 37 + 11), pc.b.w, bad);      // a round thing: the same ways at every point, no step from face to face
+   
+    bool good = bad < 0.3;
+    if (pc.d.x > 1.5) { imageStore(aR, at, good ? I : vec4(I.rgb, -1.0 - I.a)); return; }
+    if (pc.b.y < 0.999) {
+        const vec4 was = imageLoad(aI, at); I = mix(vec4(was.rgb, max(was.a, 0.0)), I, pc.b.y);
+        if (pc.d.x > 0.5) good = was.a >= 0.0;                         // a few ways more: they do not say anew whether the point is inside of something - on the brink they would say this now and that then
+    }
+    imageStore(aI, at, good ? I : vec4(I.rgb, -1.0));
+}

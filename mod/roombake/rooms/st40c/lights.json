@@ -1,0 +1,205 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    35,
+    36,
+    46
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    0,
+    -500,
+    -1930
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    -50,
+    -500,
+    2040
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    1870,
+    -500,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    -2010,
+    -500,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    90,
+    -4560,
+    -1930
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    40,
+    -4560,
+    2040
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    1960,
+    -4560,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    -1920,
+    -4560,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST40C"
+}

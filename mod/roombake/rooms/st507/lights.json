@@ -1,0 +1,337 @@
+{
+ "emissive": [
+  {
+   "clut": 32368,
+   "power": 0.4,
+   "rect": [
+    102,
+    61,
+    123,
+    102
+   ],
+   "round": 0.22,
+   "soft": 2.99,
+   "tpage": 133
+  },
+  {
+   "clut": 32496,
+   "power": 0.94,
+   "rect": [
+    138,
+    136,
+    150,
+    154
+   ],
+   "round": 0,
+   "soft": 0.64,
+   "tpage": 151
+  },
+  {
+   "clut": 32496,
+   "power": 1,
+   "rect": [
+    157,
+    136,
+    169,
+    154
+   ],
+   "round": 0,
+   "soft": 1.23,
+   "tpage": 151
+  },
+  {
+   "clut": 32496,
+   "power": 1,
+   "rect": [
+    177,
+    135,
+    189,
+    154
+   ],
+   "round": 0,
+   "soft": 2.11,
+   "tpage": 151
+  },
+  {
+   "clut": 32496,
+   "power": 1,
+   "rect": [
+    196,
+    136,
+    208,
+    154
+   ],
+   "round": 0,
+   "soft": 1.55,
+   "tpage": 151
+  },
+  {
+   "clut": 32496,
+   "power": 1,
+   "rect": [
+    217,
+    136,
+    228,
+    154
+   ],
+   "round": 0,
+   "soft": 1.01,
+   "tpage": 151
+  },
+  {
+   "clut": 32496,
+   "power": 1,
+   "rect": [
+    235,
+    136,
+    247,
+    154
+   ],
+   "round": 0,
+   "soft": 1.86,
+   "tpage": 151
+  },
+  {
+   "clut": 32496,
+   "power": 0.82,
+   "rect": [
+    165,
+    191,
+    192,
+    219
+   ],
+   "round": 1,
+   "soft": 3.45,
+   "tpage": 151
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    79,
+    84,
+    82
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    120,
+    120,
+    120
+   ],
+   "length": 3964,
+   "on": true,
+   "pos": [
+    2700,
+    -2700,
+    7318
+   ],
+   "radius": 5630,
+   "shape": "capsule",
+   "size": 200,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    120,
+    120,
+    120
+   ],
+   "length": 3884,
+   "on": true,
+   "pos": [
+    2700,
+    -2660,
+    3382
+   ],
+   "radius": 5630,
+   "shape": "capsule",
+   "size": 200,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    78.0,
+    79.0
+   ],
+   "area": [
+    10362,
+    1616
+   ],
+   "beam": "rect",
+   "color": [
+    129,
+    129,
+    129
+   ],
+   "on": true,
+   "pos": [
+    -6025,
+    -2790,
+    3619
+   ],
+   "radius": 8000,
+   "rot": [
+    90.0,
+    90.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 1280,
+   "turn": [
+    0.0,
+    -90.0,
+    90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    78.0,
+    79.0
+   ],
+   "area": [
+    11290,
+    1616
+   ],
+   "beam": "rect",
+   "color": [
+    129,
+    129,
+    129
+   ],
+   "on": true,
+   "pos": [
+    1450,
+    -2790,
+    -1140
+   ],
+   "radius": 8610,
+   "rot": [
+    90.0,
+    180.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 1280,
+   "turn": [
+    0.0,
+    -90.0,
+    180.0
+   ],
+   "type": "spot"
+  },
+  {
+   "color": [
+    117,
+    128,
+    122
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    -6000,
+    -2510,
+    -5998
+   ],
+   "radius": 1680,
+   "shape": "sphere",
+   "size": 201,
+   "strength": 728,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    117,
+    128,
+    122
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    -6000,
+    20,
+    -5998
+   ],
+   "radius": 1680,
+   "shape": "sphere",
+   "size": 201,
+   "strength": 728,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    131,
+    127
+   ],
+   "length": 7579,
+   "on": true,
+   "pos": [
+    -5030,
+    -1130,
+    -6128
+   ],
+   "radius": 4030,
+   "shape": "capsule",
+   "size": 86,
+   "strength": 511,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    131,
+    127
+   ],
+   "length": 7579,
+   "on": true,
+   "pos": [
+    -7010,
+    -1130,
+    -6128
+   ],
+   "radius": 4030,
+   "shape": "capsule",
+   "size": 86,
+   "strength": 511,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST507"
+}

@@ -1,0 +1,223 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+// 23.12.2026: THE SHADOWS BY RAYS. For a point of the room and every lamp whose shadow of a body can lie there: which part of the lamp's source is hidden from the
+// point by the bodies as they stand in this very frame. For a point of a character: which part of the light of all the room's lamps is hidden from it by its own
+// body, by another one and by the walls. No noise by design: the places on the source are not random and do not change from frame to frame - one fixed spread of
+// 16 x n places, shared out between the 16 pixels of a 4 x 4 square; dc_rt_filter.comp then gives every pixel all of them back (interleaved sampling, Keller and
+// Heidrich 2001). Nothing is kept from frame to frame: a shadow does not lag and leaves no trail.
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#define DC_RT_LAMPS
+#include "dc_rt_common.glsl"
+layout(binding = 0) uniform accelerationStructureEXT tlas;
+layout(binding = 8, rgba8) writeonly uniform image2D raw0;
+layout(binding = 9, rgba8) writeonly uniform image2D raw1;
+layout(binding = 10, std430) writeonly buffer TL { uint tl[]; };     // a square of 8 x 8: is there anything in it
+layout(binding = 11, std430) readonly buffer RA { uint ra[]; };      // what the triangles of the room carry (pt_rt_room.inl DcRtTri.a)
+layout(binding = 13) uniform sampler2D gFill;                        // a: how far the smooth body stands off its flat face at this point (mm), < 0 - not a character
+shared uint gAny;
+
+const int BAY[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+const uint M_ROOM = 1u, M_BODY = 2u;
+
+bool cone(int i, vec3 A) {                         // can the shadow of lamp i lie at the point A (the view of frame A) at all: dc_raster.frag shCastCone
+    if (sh.u[U_SCNC].x < 0.0) return true;
+    const vec4 r = sh.u[U_SCNL + i], P1 = vec4(A, 1.0);
+    if (r.z > 0.5) return true;
+    const int k1 = min(int(r.y + 0.5), 24);
+    for (int k = int(r.x + 0.5); k < k1; k++) {
+        const int b = U_SCNP + k * 4;
+        const vec4 s = sh.u[b] * P1.x + sh.u[b + 1] * P1.y + sh.u[b + 2] * P1.z + sh.u[b + 3];
+        if (min(min(s.x, s.y), min(min(s.z, s.w), dot(sh.u[U_SCNZ + k], P1))) >= 0.0) return true;
+    }
+    return false;
+}
+bool hidden(vec3 o, vec3 d, float t1, uint mask) { // what stands on the way o + t d, t < t1; a fence and the like - not (as the baking of the room's light)
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, mask, o, 0.0, d, t1);
+    while (rayQueryProceedEXT(q)) { }
+    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+// a point of the room on its own polygon of the model (the picture and the model differ by some mm with a slight tilt, dc_rt_refl.comp surf), clear of it
+vec3 onRoom(vec3 P, vec3 N, float z) {
+    float ct[8]; int nc = 0;
+    rayQueryEXT s;
+    rayQueryInitializeEXT(s, tlas, gl_RayFlagsNoOpaqueEXT, M_ROOM, P + N * 40.0, 0.0, -N, 80.0);
+    while (rayQueryProceedEXT(s)) {
+        if (rayQueryGetIntersectionTypeEXT(s, false) != gl_RayQueryCandidateIntersectionTriangleEXT || rayQueryGetIntersectionGeometryIndexEXT(s, false) == 1 || nc >= 8) continue;
+        ct[nc++] = rayQueryGetIntersectionTEXT(s, false);
+    }
+    float t0 = 1e9; for (int k = 0; k < nc; k++) if (abs(ct[k] - 40.0) < abs(t0 - 40.0)) t0 = ct[k];              // the nearest one, then the uppermost of those that lie within a few mm of it (a plate on the floor)
+    if (t0 > 1e8) return P + N * (6.0 + z * 0.002);
+    float t1 = t0; for (int k = 0; k < nc; k++) if (ct[k] < t1 && t0 - ct[k] < 6.0) t1 = ct[k];
+    return P + N * (42.0 - t1);
+}
+// ---------------- the flash of a shot, of a blast: one source for all, its near things (the gun, the hand) do not hide it ----------------
+float flashHid(vec3 O, vec3 P, int ph, int K) {
+    const vec4 F = sh.u[U_FLP];
+    if (!(F.w > 0.0)) return 0.0;
+    const vec3 C = v2room(F.xyz), d = C - P;
+    const float l = length(d);
+    if (l >= F.w || l < 200.0) return 0.0;
+    const vec3 w = d / l, a = normalize(abs(w.y) < 0.9 ? cross(w, vec3(0.0, 1.0, 0.0)) : cross(w, vec3(1.0, 0.0, 0.0))), b = cross(w, a);
+    float n = 0.0;
+    for (int k = 0; k < K; k++) {
+        const vec2 u = r2At(ph * K + k);
+        const float rr = sqrt(u.x) * 60.0, an = u.y * 6.2831853;
+        if (hidden(O, C + a * (rr * cos(an)) + b * (rr * sin(an)) - O, max(1.0 - 160.0 / l, 0.0), M_ROOM | M_BODY)) n += 1.0;
+    }
+    return n / float(K);
+}
+#include "dc_rt_lamps.glsl"
+// a directional light: how much of it her whole body is in (rlDirGate); far - the way to its place
+float dirGate(int d, vec3 P, vec3 L, out float far) {
+    far = 60000.0;
+    const vec4 a0 = T.da[d * 3], a1 = T.da[d * 3 + 1], a2 = T.da[d * 3 + 2];
+    if (a0.x > 0.5) { far = dot(a0.yzw - P, L); }
+    const int nc = int(sh.u[U_CHVH].x + 0.5);
+    vec3 Q = P; float W = 1.0;
+    if (nc > 0) {
+        int c = 0; float bd = 1e30;
+        for (int i = 0; i < min(nc, 4); i++) {
+            const vec4 B = sh.u[U_CHVB + i];
+            const vec2 dv = max(max(B.xy - P.xz, P.xz - B.zw), vec2(0.0));
+            const float q = dot(dv, dv);
+            if (q < bd) { bd = q; c = i; }
+        }
+        const vec4 A = sh.u[U_CHVA + c];
+        Q = vec3(A.x, 0.5 * (A.z + A.w), A.y); W = 300.0;
+    }
+    float g = 1.0;
+    if (a0.x > 0.5) g *= smoothstep(-W, W, dot(a0.yzw - Q, L));
+    if (a1.x > 0.5) {
+        const float o = (a1.x < 1.5) ? length(max(max(a1.yzw - Q, Q - a2.xyz), vec3(0.0))) : max(length(Q - a1.yzw) - a2.x, 0.0);
+        g *= 1.0 - smoothstep(0.0, W, o);
+    }
+    return g;
+}
+const vec3 LUM = vec3(0.299, 0.587, 0.114);
+// what of the light of the room's lamps is hidden from the point P of a body: x y z - of the light by its colours, w - of the highlights
+vec4 character(vec3 P, vec3 O, vec3 N, int ph) {
+    const int nb = int(rt.chr.x + 0.5), nd = int(rt.chr.y + 0.5), K = max(int(rt.chr.z + 0.5), 1);
+    const vec3 V = normalize(rt.eye.xyz - P);
+    uvec2 on = uvec2(0u); float W = 0.0;
+    for (int b = 0; b < nb; b++) {                                    // first all of it: a strong lamp gets more rays than a weak one
+        if (((uint(sh.u[rt.chr.w > 0.5 ? U_CHP : U_LMDP][b >> 4] + 0.5) >> uint(b & 15)) & 1u) == 0u) continue;
+        const vec4 mv = b < 32 ? sh.u[U_LMLM + b] : vec4(0.0, 0.0, 0.0, 1.0);
+        Lit q;
+        if (!(mv.w > 0.0) || !cLamp(b, P, mv, q)) continue;
+        const float ndl = dot(N, q.L), w = dot(cCol(T.cl[b].col.rgb), LUM) * q.att * cDif(q.sinA2 > 0.0 ? cWrap(ndl, q.sinA2) : ndl);
+        if (!(w > 1e-5)) continue;
+        W += w; on[b >> 5] |= 1u << uint(b & 31);
+    }
+    float gd[2] = float[2](0.0, 0.0), fd[2] = float[2](0.0, 0.0);
+    for (int d = 0; d < min(nd, 2); d++) {
+        const float ls = length(T.dl[d].xyz);
+        if (!(ls > 1e-6)) continue;
+        const vec3 L = T.dl[d].xyz / ls;
+        gd[d] = dirGate(d, P, L, fd[d]) * ls;
+        W += dot(cCol(T.dc[d].rgb * gd[d]), LUM) * cDif(dot(N, L));
+    }
+    vec3 D = vec3(0.0), Dh = vec3(0.0); float S = 0.0, Sh = 0.0;
+    for (int w32 = 0; w32 < 2; w32++)
+        for (uint m = on[w32]; m != 0u; m &= m - 1u) {
+            const int b = w32 * 32 + findLSB(m);
+            const vec4 mv = b < 32 ? sh.u[U_LMLM + b] : vec4(0.0, 0.0, 0.0, 1.0);
+            Lit q; cLamp(b, P, mv, q);
+            const float ndl = dot(N, q.L), dif = cDif(q.sinA2 > 0.0 ? cWrap(ndl, q.sinA2) : ndl);
+            const vec3 c = cCol(T.cl[b].col.rgb) * q.att;
+            const float share = dot(c, LUM) * dif / max(W, 1e-6);
+            const int n = share > 0.12 ? K : share > 0.03 ? max(K / 2, 1) : 1;
+            float hid = 0.0;
+            const vec3 lo = T.cl[b].lo.xyz + mv.xyz, hi = T.cl[b].hi.xyz + mv.xyz;
+            if (!(all(greaterThan(O, lo)) && all(lessThan(O, hi)))) {
+                for (int k = 0; k < n; k++) {
+                    vec2 u = r2At(ph * n + k);
+                    if (q.rect) u = u * 2.0 - 1.0;
+                    else { const float rr = sqrt(u.x), an = u.y * 6.2831853; u = vec2(rr * cos(an), rr * sin(an)); }
+                    const vec3 d = q.S + q.E1 * u.x + q.E2 * u.y - O;
+                    if (hidden(O, d, boxIn(O, d, lo, hi), M_ROOM | M_BODY)) hid += 1.0;
+                }
+                hid /= float(n);
+            }
+            const float sp = ndl > 0.0 ? dot(c, LUM) * pow(max(dot(N, normalize(q.L + V)), 0.0), 16.0) * min(ndl * 4.0, 1.0) : 0.0;
+            D += c * dif; Dh += c * (dif * hid); S += sp; Sh += sp * hid;
+        }
+    for (int d = 0; d < min(nd, 2); d++) {
+        if (!(gd[d] > 0.0)) continue;
+        const vec3 L = normalize(T.dl[d].xyz), a = normalize(abs(L.y) < 0.9 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0))), e = cross(L, a);
+        const float ndl = dot(N, L), dif = cDif(ndl);
+        const vec3 c = cCol(T.dc[d].rgb * gd[d]);
+        if (!(dif > 0.0)) continue;
+        const int n = dot(c, LUM) * dif > 0.03 * W ? K : 1;
+        float hid = 0.0;
+        for (int k = 0; k < n && fd[d] > 1.0; k++) {
+            const vec2 u = r2At(ph * n + k); const float rr = sqrt(u.x) * 0.02, an = u.y * 6.2831853;
+            const vec3 w = L + a * (rr * cos(an)) + e * (rr * sin(an)); if (hidden(O, w, fd[d], M_ROOM | M_BODY)) hid += 1.0;
+        }
+        hid /= float(n);
+        const float sp = ndl > 0.0 ? dot(c, LUM) * pow(max(dot(N, normalize(L + V)), 0.0), 16.0) * min(ndl * 4.0, 1.0) : 0.0;
+        D += c * dif; Dh += c * (dif * hid); S += sp; Sh += sp * hid;
+    }
+    return vec4(Dh / max(D, vec3(1e-5)), Sh / max(S, 1e-5));
+}
+void main() {
+    if (gl_LocalInvocationIndex == 0u) gAny = 0u;
+    barrier();
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0);
+    if (px.x < int(rt.size.x) && px.y < int(rt.size.y)) {
+        const uvec2 g = texelFetch(gBuf, px, 0).xy;
+        const uint bits = g.y >> 24;
+        if ((bits & G_ON) != 0u) {
+            const float z = uintBitsToFloat(g.x);
+            const vec3 P = gRoom(px, z), N = gDec(g.y);
+            const int ph = BAY[(px.y & 3) * 4 + (px.x & 3)], K = max(int(rt.info.y + 0.5), 1);
+            const bool flash = (int(rt.info.w + 0.5) & 1) != 0;
+            if ((bits & G_CHAR) != 0u) {
+                const float h = texelFetch(gFill, px, 0).a;
+                if (h >= 0.0) {
+                    const vec3 O = P + N * (h + 3.0 + z * 0.0006);
+                    if (rt.chr.x > 0.5) o0 = character(P, O, N, ph);
+                    if (flash) o1.w = flashHid(O, P, ph, K);
+                }
+            } else {
+                const vec3 A = room2v(P), O = P + N * (1.0 + z * 0.0004);
+                const int nL = (int(rt.info.w + 0.5) & 2) != 0 ? 0 : int(rt.info.x + 0.5);      // Full: the light of the lamps at the point has these shadows already (dc_rt_full.comp)
+                for (int i = 0; i < nL; i++) {
+                    const vec4 L = rt.lc[i];
+                    if (L.w < 0.5) continue;
+                    const vec3 toL = L.xyz - P;
+                    const float d2 = dot(toL, toL), nt = dot(N, toL);
+                    if (d2 >= rt.la[i].w * rt.la[i].w || (nt < 0.0 && nt * nt >= 0.09 * d2) || !cone(i, A)) continue;
+                    const float d = sqrt(max(d2, 1.0)), r = rt.lb[i].w;
+                    const vec3 w = toL / d;
+                    vec3 E1, E2;                                          // the source as the point sees it: two half axes
+                    if (L.w > 2.5) { E1 = rt.la[i].xyz; E2 = rt.lb[i].xyz; }
+                    else {
+                        vec3 h = (L.w > 1.5) ? rt.la[i].xyz - w * dot(rt.la[i].xyz, w) : vec3(0.0);
+                        const float hl = length(h);
+                        const vec3 a = hl > 1e-3 ? h / hl : normalize(abs(w.y) < 0.9 ? cross(w, vec3(0.0, 1.0, 0.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
+                        E1 = a * (hl + r); E2 = cross(w, a) * r;
+                    }
+                    float n = 0.0;
+                    for (int k = 0; k < K; k++) {
+                        const vec2 u = r2At(ph * K + k);
+                        const float rr = sqrt(u.x), an = u.y * 6.2831853;
+                        if (hidden(O, L.xyz + E1 * (rr * cos(an)) + E2 * (rr * sin(an)) - O, 1.0, M_BODY)) n += 1.0;
+                    }
+                    n /= float(K);
+                    if (i < 4) o0[i] = n; else o1[i - 4] = n;
+                }
+                if (flash) o1.w = flashHid(onRoom(P, N, z), P, ph, K);      // here the room itself may hide the flash: the start stands clear of its own wall (the picture and the model of the room differ by a few mm)
+            }
+            if (any(greaterThan(o0, vec4(0.0))) || any(greaterThan(o1, vec4(0.0)))) atomicOr(gAny, 1u);
+        }
+    }
+    imageStore(raw0, px, o0);
+    imageStore(raw1, px, o1);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) tl[gl_WorkGroupID.y * ((uint(rt.size.x) + 7u) / 8u) + gl_WorkGroupID.x] = gAny;
+}

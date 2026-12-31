@@ -21,11 +21,15 @@ layout(binding = 2) uniform sampler2DMS colorMS;
 layout(location = 0) out float out_z;
 layout(location = 1) out float out_m;
 
+// 22.12.2026 (fork): THE BAKED PIXEL IS TOLD BY THE LOWEST BIT OF ITS DEPTH. The mask 127 of the frame's alpha (dc_raster.frag aoMaskOut: the still
+// part of the room with its shade from the baked map) used to give the depth a minus, like the pixels under the interface - and the haze and
+// the dust in the lamps' light, which skip those, skipped the walls and the floor too. The minus is again "something flat is over it" only.
 void main() {
     ivec2 ip = ivec2(gl_FragCoord.xy);
     float d = texelFetch(depthTex, ip, 0).r;
     float m = texelFetch(colorTex, ip, 0).a;
     float w = (d > 0.0) ? DC_DEPTH_K / d : 0.0;
+    const bool bk = abs(m * 255.0 - 127.0) < 0.5 && w > 0.0, it = abs(m * 255.0 - 128.0) < 0.5 && w > 0.0;      // 26.12.2026: it - a thing to pick up: the second bit, it throws no shade
     if (DC_TWZ_AO_K > 1.0) {                       // ⭐ 01.12: метка twin_lose (dc_raster.frag aoMaskOut)
         float c = m * 255.0;
 #if defined(DC_MS) && defined(DC_TWZ)
@@ -38,6 +42,7 @@ void main() {
         if (abs(c - 254.0) < 0.5) m = 1.0;
         else if (tc && c > 63.5 && c < 126.5) m = 0.5 + 0.5 * ((c - 64.0) / 62.0);
     }
-    out_z = (m >= 0.5) ? w : -w;
+    w = uintBitsToFloat((floatBitsToUint(w) & ~3u) | (bk ? 1u : 0u) | (it ? 2u : 0u));
+    out_z = (m >= 0.5 || bk) ? w : -w;
     out_m = m;
 }

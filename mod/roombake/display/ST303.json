@@ -745,6 +745,19 @@
    ],
    "t": "q",
    "value": 2.0
+  },
+  {
+   "by": {
+    "gp": "105D60",
+    "i": 0,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "105D60",
+   "i": 19,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
   }
  ],
  "one_sided_tex": [

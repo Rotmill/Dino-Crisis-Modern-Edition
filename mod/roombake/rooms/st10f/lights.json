@@ -1,0 +1,168 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    65,
+    65,
+    65
+   ],
+   "game": 0,
+   "length": 690,
+   "on": true,
+   "pos": [
+    -3000,
+    -2940,
+    -2250
+   ],
+   "radius": 2500,
+   "shape": "capsule",
+   "size": 60,
+   "strength": 3078,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    65,
+    65,
+    65
+   ],
+   "game": 1,
+   "length": 820,
+   "on": true,
+   "pos": [
+    3000,
+    -2980,
+    -2250
+   ],
+   "radius": 2500,
+   "shape": "capsule",
+   "size": 60,
+   "strength": 3078,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    65,
+    65,
+    65
+   ],
+   "game": 2,
+   "length": 670,
+   "on": true,
+   "pos": [
+    3000,
+    -3000,
+    2250
+   ],
+   "radius": 2500,
+   "shape": "capsule",
+   "size": 70,
+   "strength": 3078,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    65,
+    65,
+    65
+   ],
+   "game": 3,
+   "length": 720,
+   "on": true,
+   "pos": [
+    -3000,
+    -2940,
+    2250
+   ],
+   "radius": 2500,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 3078,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    89,
+    88,
+    85
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    464,
+    -2200,
+    664
+   ],
+   "type": "ambient"
+  },
+  {
+   "aim": [
+    0.0,
+    90.0
+   ],
+   "color": [
+    30,
+    45,
+    61
+   ],
+   "dir": [
+    0,
+    -1250,
+    0
+   ],
+   "game": "dir1",
+   "on": false,
+   "pos": [
+    1664,
+    -2800,
+    664
+   ],
+   "type": "directional"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 690,
+   "on": true,
+   "pos": [
+    -2790,
+    -1500,
+    -3710
+   ],
+   "radius": 1460,
+   "shape": "capsule",
+   "size": 60,
+   "strength": 3078,
+   "turn": [
+    -90.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "look": {
+  "shadow": 1.05,
+  "v": 2
+ },
+ "room": "ST10F"
+}

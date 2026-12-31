@@ -1,0 +1,207 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    128,
+    128,
+    59
+   ],
+   "game": 0,
+   "length": 0,
+   "on": true,
+   "pos": [
+    3667,
+    -1900,
+    2083
+   ],
+   "radius": 2500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 353,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    36,
+    37
+   ],
+   "game": 1,
+   "length": 0,
+   "on": true,
+   "pos": [
+    4333,
+    -1300,
+    -2083
+   ],
+   "radius": 2500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 482,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "game": 2,
+   "length": 0,
+   "on": true,
+   "pos": [
+    333,
+    -1900,
+    -1917
+   ],
+   "radius": 2500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 298,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    52,
+    53,
+    56
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    0,
+    0,
+    0
+   ],
+   "dir": [
+    0,
+    -5000,
+    0
+   ],
+   "game": "dir1",
+   "on": true,
+   "pos": [
+    1200,
+    -2800,
+    0
+   ],
+   "type": "directional"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    667,
+    -1900,
+    1917
+   ],
+   "radius": 2500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 292,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    59
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    4400,
+    -325,
+    3025
+   ],
+   "radius": 2500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 264,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    123,
+    123,
+    77
+   ],
+   "length": 270,
+   "on": true,
+   "pos": [
+    4880,
+    -1450,
+    988
+   ],
+   "radius": 2120,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    123,
+    77,
+    77
+   ],
+   "length": 270,
+   "on": true,
+   "pos": [
+    4880,
+    -1450,
+    -1014
+   ],
+   "radius": 2120,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "made": "2026-12-16 15:40:54",
+ "made_by": "DinoCrisisME Studio",
+ "room": "ST910"
+}

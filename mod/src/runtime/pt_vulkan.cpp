@@ -2,16 +2,30 @@
 // buffer helpers, the 1x VRAM image and its upload, the GPU lock. Ported from KF2_PT; until 18.10.2026 the file
 // also held the hardware path tracer (F5), removed together with it. API is extern "C" (ptvk_core.h).
 #define _CRT_SECURE_NO_WARNINGS
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+/* 13.12.2026 (Linux, PR 27 by ariusxi): the few Win32 calls of this file over POSIX and the C++ library - the GPU lock
+ * (SRWLOCK) as a std::mutex, the lost flag through InterlockedExchange of dc_win32_posix.h. Windows keeps its own. */
+#include "dc_platform.h"
+#include <mutex>
+typedef std::mutex SRWLOCK;
+#define SRWLOCK_INIT {}
+static inline void AcquireSRWLockExclusive(SRWLOCK* l) { l->lock(); }
+static inline void ReleaseSRWLockExclusive(SRWLOCK* l) { l->unlock(); }
+#endif
 #include <vulkan/vulkan.h>
+#include "dc_dlss.h"
+#include "dc_fsr.h"
 
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
 #include <cstdlib>
 #include <vector>
+#include <atomic>
 /* 10.10.2026: math.h явно - для Clang (libc++ не тянет его сам, как заголовки MSVC) */
 #include <math.h>
 
@@ -21,6 +35,7 @@ static bool             s_vkTried = false;
 static VkInstance       s_instance = VK_NULL_HANDLE;
 extern "C" { int g_vk_conservative = 0; }
 extern "C" { int g_vk_nonuniform_tex = 0; }   /* 05.10: массив текстур с номером из вершины (подмена текстур из mods) */
+extern "C" { int g_vk_layer_out = 0; }        /* 20.12: VK_EXT_shader_viewport_index_layer - слой массива из вершинного шейдера */
 extern "C" { int g_vk_d3d11_share = 0; }      /* 09.10: общая с Direct3D 11 текстура (VK_KHR_external_memory_win32 + keyed mutex) */
 static VkPhysicalDevice s_phys     = VK_NULL_HANDLE;
 static VkDevice         s_device   = VK_NULL_HANDLE;
@@ -89,6 +104,132 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL dbgCb(
     return VK_FALSE;
 }
 
+/* 22.12.2026 (fork, speed; a player's log, i3-7100U + HD 620): the depth test, the depth write and its comparison are set by the command buffer,
+ * not baked into the pipeline (gpu_vk_raster.cpp rp_few_on): the raster's pipelines that differ only in them are one. Core in Vulkan 1.3,
+ * VK_EXT_extended_dynamic_state on 1.2 and older. Without it the pipelines stay as they were. */
+int g_vk_dyndepth = 0;
+PFN_vkCmdSetDepthTestEnable  g_vkSetDepthTest  = nullptr;
+PFN_vkCmdSetDepthWriteEnable g_vkSetDepthWrite = nullptr;
+PFN_vkCmdSetDepthCompareOp   g_vkSetDepthOp    = nullptr;
+
+/* 23.12.2026 (the player: "is it possible now to add path tracing as an option? ... clean, without the noise"): rays for what is alive (gpu_vk_rt.inl).
+ * 1 - the device came up with acceleration structures and ray queries. A card without them, or DC_RT=0 - the device as before */
+extern "C" { int g_vk_rt = 0; }
+#ifndef DCME_RELEASE
+/* 28.12.2026: WHAT THE CARD WAS LOST ON (dev only). The bot lost it once in about 450 windows of an item, and nothing told on what. The driver keeps the address a shader faulted at (VK_EXT_device_fault) and tells the
+ * address of every picture and buffer when it gets memory and when it gives it back (VK_EXT_device_address_binding_report): the journal names whose memory it is - a picture of now, or one that is gone and how long ago.
+ * And the last passes the card began and ended (VK_AMD_buffer_marker: the card writes the number of a pass into a small buffer when it comes to it and when all before it is done). Measured: no difference in speed (ST503, Full + DLSS: 444..453
+ * pictures a second with it and without). DC_VK_FAULT=1 - without the passes, 0 - none of it */
+static int s_ftWant = -1, s_ftInst = 0, s_ftHave = 0;
+static PFN_vkGetDeviceFaultInfoEXT s_ftInfo = nullptr;
+static PFN_vkSetDebugUtilsObjectNameEXT s_ftName = nullptr;
+static PFN_vkCmdWriteBufferMarkerAMD s_ftMark = nullptr;
+static VkBuf s_ftMb; static const char* s_ftMk[4096]; static std::atomic<uint32_t> s_ftMn{ 1 };
+static bool createBuf(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuf& out);
+struct FtAt { uint64_t at, size; unsigned long long t; int gone; char name[92]; };
+static FtAt s_ft[16384];
+static std::atomic<uint32_t> s_ftN{ 0 };
+static int ft_want(void) { if (s_ftWant < 0) { const char* e = getenv("DC_VK_FAULT"); s_ftWant = e && *e ? atoi(e) : 2; } return s_ftWant; }
+static VKAPI_ATTR VkBool32 VKAPI_CALL ft_cb(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* d, void*) {
+    for (const VkBaseInStructure* p = (const VkBaseInStructure*)d->pNext; p; p = p->pNext) {
+        if (p->sType != VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) continue;
+        const VkDeviceAddressBindingCallbackDataEXT* b = (const VkDeviceAddressBindingCallbackDataEXT*)p;
+        const VkDebugUtilsObjectNameInfoEXT* o = d->objectCount ? d->pObjects : nullptr;
+        if (o && o->objectType == VK_OBJECT_TYPE_DEVICE_MEMORY) continue;      /* the memory under them: told twice more */
+        FtAt& r = s_ft[s_ftN.fetch_add(1) & 16383u];
+        r.at = b->baseAddress; r.size = b->size; r.t = GetTickCount64(); r.gone = b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT;
+        if (o && o->pObjectName) snprintf(r.name, sizeof r.name, "%s", o->pObjectName);
+        else snprintf(r.name, sizeof r.name, "%s without a name, number %llX (of DLSS or of the driver)", !o ? "something" : o->objectType == VK_OBJECT_TYPE_IMAGE ? "a picture" : o->objectType == VK_OBJECT_TYPE_BUFFER ? "a buffer" : "something", o ? (unsigned long long)o->objectHandle : 0ull);
+    }
+    return VK_FALSE;
+}
+static VkDebugUtilsMessengerEXT s_ftMsgr = VK_NULL_HANDLE;
+static void ft_instance(void) {
+    if (!s_ftInst) return;
+    PFN_vkCreateDebugUtilsMessengerEXT mk = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(s_instance, "vkCreateDebugUtilsMessengerEXT");
+    VkDebugUtilsMessengerCreateInfoEXT ci{ VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
+    ci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT; ci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT; ci.pfnUserCallback = ft_cb;
+    if (!mk || mk(s_instance, &ci, nullptr, &s_ftMsgr) != VK_SUCCESS) s_ftMsgr = VK_NULL_HANDLE;
+}
+/* the extensions of the device and their features; 1 - the address of a fault, 2 - the addresses of what is in memory, 4 - the marks between the passes */
+static int ft_device(std::vector<const char*>& X, VkPhysicalDeviceFaultFeaturesEXT* f, VkPhysicalDeviceAddressBindingReportFeaturesEXT* a) {
+    if (ft_want() <= 0) return 0;
+    uint32_t n = 0; vkEnumerateDeviceExtensionProperties(s_phys, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> P(n); vkEnumerateDeviceExtensionProperties(s_phys, nullptr, &n, P.data());
+    int have = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!strcmp(P[i].extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) have |= 1;
+        if (s_ftMsgr && !strcmp(P[i].extensionName, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME)) have |= 2;
+        if (ft_want() >= 2 && !strcmp(P[i].extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) have |= 4;
+    }
+    if (!(have & 1)) return s_ftHave = 0;
+    VkPhysicalDeviceFeatures2 q{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 }; q.pNext = f; if (have & 2) f->pNext = a;
+    vkGetPhysicalDeviceFeatures2(s_phys, &q); f->pNext = nullptr; a->pNext = nullptr; f->deviceFaultVendorBinary = VK_FALSE;
+    if (!f->deviceFault) return s_ftHave = 0;
+    if (!a->reportAddressBinding) have &= ~2;
+    const char* nm[3] = { VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME, VK_AMD_BUFFER_MARKER_EXTENSION_NAME };
+    for (int i = 0; i < 3; i++) { bool in = !(have >> i & 1); for (const char* d : X) in = in || !strcmp(d, nm[i]); if (!in) X.push_back(nm[i]); }
+    return s_ftHave = have;
+}
+static void ft_ready(void) {
+    if (s_ftHave & 1) s_ftInfo = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(s_device, "vkGetDeviceFaultInfoEXT");
+    if (s_ftHave & 2) s_ftName = (PFN_vkSetDebugUtilsObjectNameEXT)vkGetInstanceProcAddr(s_instance, "vkSetDebugUtilsObjectNameEXT");
+    if ((s_ftHave & 4) && createBuf(64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, s_ftMb) && s_ftMb.map) { memset(s_ftMb.map, 0, 64); s_ftMark = (PFN_vkCmdWriteBufferMarkerAMD)vkGetDeviceProcAddr(s_device, "vkCmdWriteBufferMarkerAMD"); }
+    fprintf(stderr, "render: if the card is lost, the journal names the address %s, whose memory it is %s, the last passes %s (DC_VK_FAULT=%d)\n",
+            s_ftInfo ? "yes" : "no", s_ftName ? "yes" : "no", s_ftMark ? "yes" : "no", ft_want());
+}
+static void ft_name(VkObjectType t, uint64_t h, const char* s) {
+    if (!s_ftName) return;
+    VkDebugUtilsObjectNameInfoEXT n{ VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT }; n.objectType = t; n.objectHandle = h; n.pObjectName = s;
+    s_ftName(s_device, &n);
+}
+extern "C" VkResult ptvk_named_image(VkResult r, const VkImageCreateInfo* ci, const VkImage* o, int line) {
+    if (r != VK_SUCCESS || !s_ftName) return r;
+    char s[92]; snprintf(s, sizeof s, "picture %ux%u x%u, format %d, %dx, use %X, line %d", ci->extent.width, ci->extent.height, ci->arrayLayers, (int)ci->format, (int)ci->samples, (unsigned)ci->usage, line);
+    ft_name(VK_OBJECT_TYPE_IMAGE, (uint64_t)*o, s); return r;
+}
+extern "C" VkResult ptvk_named_buffer(VkResult r, const VkBufferCreateInfo* ci, const VkBuffer* o, int line) {
+    if (r != VK_SUCCESS || !s_ftName) return r;
+    char s[92]; snprintf(s, sizeof s, "buffer of %llu bytes, use %X, line %d", (unsigned long long)ci->size, (unsigned)ci->usage, line);
+    ft_name(VK_OBJECT_TYPE_BUFFER, (uint64_t)*o, s); return r;
+}
+extern "C" void ptvk_mark(VkCommandBuffer cb, const char* what) {
+    if (!s_ftMark) return;
+    uint32_t n = s_ftMn.fetch_add(1); if (!n) n = s_ftMn.fetch_add(1); s_ftMk[n & 4095u] = what;
+    s_ftMark(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_ftMb.buf, 0, n); s_ftMark(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_ftMb.buf, 4, n);
+}
+static void ft_report(void) {
+    if (!s_ftInfo || !s_device) return;
+    if (s_ftMark) {                                      /* the number stands at the beginning of a pass: written at the top - the card has come to it, at the bottom - all before it is done */
+        const uint32_t* m = (const uint32_t*)s_ftMb.map, up = m[0], lo = m[1], last = s_ftMn.load() - 1u;
+        fprintf(stderr, "lost: done is all before \"%s\", the card has come as far as \"%s\"; %u passes were written after that\n", lo && s_ftMk[lo & 4095u] ? s_ftMk[lo & 4095u] : "?", up && s_ftMk[up & 4095u] ? s_ftMk[up & 4095u] : "?", last - up);
+        for (uint32_t k = lo, i = 0; lo && k != up + 1u && i < 16u; k++, i++) fprintf(stderr, "lost:    not done: %s\n", s_ftMk[k & 4095u] ? s_ftMk[k & 4095u] : "?");
+    }
+    VkDeviceFaultCountsEXT c{ VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+    const VkResult r0 = s_ftInfo(s_device, &c, nullptr);
+    if (r0 != VK_SUCCESS && r0 != VK_INCOMPLETE) { fprintf(stderr, "lost: the driver tells nothing of the fault (%d)\n", (int)r0); fflush(stderr); return; }
+    std::vector<VkDeviceFaultAddressInfoEXT> A(c.addressInfoCount + 1u); std::vector<VkDeviceFaultVendorInfoEXT> V(c.vendorInfoCount + 1u);
+    VkDeviceFaultInfoEXT f{ VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT }; f.pAddressInfos = A.data(); f.pVendorInfos = V.data(); c.vendorBinarySize = 0;
+    const VkResult r1 = s_ftInfo(s_device, &c, &f);
+    const uint32_t n = s_ftN.load(), from = n > 16384u ? n - 16384u : 0u; const unsigned long long now = GetTickCount64();
+    fprintf(stderr, "lost: the driver's own words: \"%s\" (%d); addresses %u, notes %u; %u gifts and returns of memory are known\n", f.description, (int)r1, c.addressInfoCount, c.vendorInfoCount, n);
+    static const char* const K[7] = { "no address", "a READ of memory that is not there", "a WRITE to memory that is not there", "code run where it must not", "the shader stood at (unknown)", "the shader stood at (wrong place)", "the shader stood at" };
+    for (uint32_t i = 0; i < c.addressInfoCount && i < 24u; i++) {
+        const VkDeviceFaultAddressInfoEXT& a = A[i]; const uint64_t p = a.addressPrecision ? a.addressPrecision : 1u, lo = a.reportedAddress & ~(p - 1u), hi = lo + p;
+        fprintf(stderr, "lost: %s: 0x%llX, to within %llu bytes\n", (unsigned)a.addressType < 7u ? K[(int)a.addressType] : "?", (unsigned long long)a.reportedAddress, (unsigned long long)p);
+        int said = 0;
+        for (uint32_t k = n; k > from && said < 8; k--) {
+            const FtAt& e = s_ft[(k - 1u) & 16383u];
+            if (e.at >= hi || e.at + e.size <= lo) continue;
+            said++; fprintf(stderr, "lost:    %s %llu ms before: %s; %lld bytes from its beginning, of %llu\n", e.gone ? "GONE" : "came", now - e.t, e.name, (long long)(a.reportedAddress - e.at), (unsigned long long)e.size);
+        }
+        if (!said) fprintf(stderr, "lost:    nobody's memory that is known here\n");
+    }
+    for (uint32_t i = 0; i < c.vendorInfoCount && i < 24u; i++) fprintf(stderr, "lost: a note of the driver: %s, code %llX, data %llX\n", V[i].description, (unsigned long long)V[i].vendorFaultCode, (unsigned long long)V[i].vendorFaultData);
+    for (uint32_t k = n, said = 0; k > from && said < 14u; k--, said++) { const FtAt& e = s_ft[(k - 1u) & 16383u]; fprintf(stderr, "lost: the last in memory: %llu ms before, %s, 0x%llX, %llu bytes, %s\n", now - e.t, e.gone ? "gone" : "came", (unsigned long long)e.at, (unsigned long long)e.size, e.name); }
+    fflush(stderr);
+}
+#endif
 extern "C" int ptvk_init(void)
 {
     if (s_vkTried) return s_vkReady ? 1 : 0;
@@ -114,10 +255,21 @@ extern "C" int ptvk_init(void)
         ici.enabledExtensionCount = 1; ici.ppEnabledExtensionNames = &dbgExt;
         vlog("[VK] validation ON (PSX_VK_VALIDATION)\n");
     }
+#ifndef DCME_RELEASE
+    if (ft_want() > 0) {                                 /* 28.12.2026: the addresses of what is in memory come by its messages */
+        uint32_t n = 0; vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> P(n); vkEnumerateInstanceExtensionProperties(nullptr, &n, P.data());
+        for (uint32_t i = 0; i < n; i++) if (!strcmp(P[i].extensionName, dbgExt)) s_ftInst = 1;
+        if (s_ftInst) { ici.enabledExtensionCount = 1; ici.ppEnabledExtensionNames = &dbgExt; }
+    }
+#endif
     if (vkCreateInstance(&ici, nullptr, &s_instance) != VK_SUCCESS) {
         snprintf(s_vkErr, sizeof s_vkErr, "no Vulkan driver (vkCreateInstance failed)");
         vlog("[VK] vkCreateInstance FAILED\n"); return 0;
     }
+#ifndef DCME_RELEASE
+    ft_instance();
+#endif
     if (haveValidation) {
         auto fp = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(s_instance, "vkCreateDebugUtilsMessengerEXT");
         if (fp) {
@@ -224,6 +376,7 @@ extern "C" int ptvk_init(void)
         std::vector<VkExtensionProperties> xprops(nx);
         vkEnumerateDeviceExtensionProperties(s_phys, nullptr, &nx, xprops.data());
         bool hm = false, hk = false;
+#ifdef _WIN32   /* 13.12.2026 (Linux): no D3D11 to share a texture with - the frame is read back */
         for (uint32_t i = 0; i < nx; i++) {
             if (!strcmp(xprops[i].extensionName, "VK_KHR_external_memory_win32")) hm = true;
             if (!strcmp(xprops[i].extensionName, "VK_KHR_win32_keyed_mutex")) hk = true;
@@ -233,6 +386,7 @@ extern "C" int ptvk_init(void)
             devExts.push_back("VK_KHR_win32_keyed_mutex");
             g_vk_d3d11_share = 1;
         }
+#endif
         vlog("[VK] D3D11 shared texture (external memory win32 %d, keyed mutex %d): %s%c", hm ? 1 : 0, hk ? 1 : 0,
              g_vk_d3d11_share ? "available" : "no", 10);
         /* 24.10.2026: сколько видеопамяти занято и сколько её даёт система (ptvk_vram_usage, строки vram: журнала) */
@@ -243,6 +397,91 @@ extern "C" int ptvk_init(void)
                 s_vkBudget = 1;
                 break;
             }
+        /* 20.12.2026: пирамида теней всех ламп одним проходом на уровень (gpu_vk_raster.cpp spf_run_all) - слой массива
+         * пишет вершинный шейдер. Есть у всех карт с Vulkan 1.2; нет - пирамида строится прежним путём. */
+        g_vk_layer_out = 0;
+        for (uint32_t i = 0; i < nx; i++)
+            if (!strcmp(xprops[i].extensionName, "VK_EXT_shader_viewport_index_layer")) {
+                devExts.push_back("VK_EXT_shader_viewport_index_layer");
+                g_vk_layer_out = 1;
+                break;
+            }
+        vlog("[VK] layer from the vertex shader (VK_EXT_shader_viewport_index_layer): %s%c", g_vk_layer_out ? "yes" : "no", 10);
+    }
+
+    /* 22.12.2026: dynamic depth state (g_vk_dyndepth above) */
+    bool edsCore = false, edsExt = false;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT edsf{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+    {
+        VkPhysicalDeviceProperties pr0; vkGetPhysicalDeviceProperties(s_phys, &pr0);
+        edsCore = pr0.apiVersion >= VK_API_VERSION_1_3;
+        if (!edsCore) {
+            uint32_t nx = 0;
+            vkEnumerateDeviceExtensionProperties(s_phys, nullptr, &nx, nullptr);
+            std::vector<VkExtensionProperties> xprops(nx);
+            vkEnumerateDeviceExtensionProperties(s_phys, nullptr, &nx, xprops.data());
+            for (uint32_t i = 0; i < nx && !edsExt; i++) edsExt = !strcmp(xprops[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+            if (edsExt) {
+                VkPhysicalDeviceFeatures2 f2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+                f2.pNext = &edsf;
+                vkGetPhysicalDeviceFeatures2(s_phys, &f2);
+                edsExt = edsf.extendedDynamicState == VK_TRUE;
+                edsf.pNext = nullptr;
+            }
+            if (edsExt) devExts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        }
+    }
+
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR rtAs{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+    VkPhysicalDeviceRayQueryFeaturesKHR rtRq{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+    VkPhysicalDeviceBufferDeviceAddressFeatures rtBda{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+    g_vk_rt = 0;
+    {
+        const char* e = getenv("DC_RT");
+        VkPhysicalDeviceProperties pr0; vkGetPhysicalDeviceProperties(s_phys, &pr0);
+        uint32_t nx = 0;
+        vkEnumerateDeviceExtensionProperties(s_phys, nullptr, &nx, nullptr);
+        std::vector<VkExtensionProperties> xprops(nx);
+        vkEnumerateDeviceExtensionProperties(s_phys, nullptr, &nx, xprops.data());
+        int have = 0;
+        for (uint32_t i = 0; i < nx; i++) {
+            if (!strcmp(xprops[i].extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) have |= 1;
+            if (!strcmp(xprops[i].extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME)) have |= 2;
+            if (!strcmp(xprops[i].extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) have |= 4;
+        }
+        if (!(e && *e == '0') && have == 7 && pr0.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceFeatures2 f2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+            f2.pNext = &rtAs; rtAs.pNext = &rtRq; rtRq.pNext = &rtBda;
+            vkGetPhysicalDeviceFeatures2(s_phys, &f2);
+            g_vk_rt = rtAs.accelerationStructure && rtRq.rayQuery && rtBda.bufferDeviceAddress ? 1 : 0;
+        }
+        if (g_vk_rt) {
+            devExts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+            devExts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            devExts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+            rtAs = VkPhysicalDeviceAccelerationStructureFeaturesKHR{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+            rtRq = VkPhysicalDeviceRayQueryFeaturesKHR{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+            rtBda = VkPhysicalDeviceBufferDeviceAddressFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+            rtAs.accelerationStructure = VK_TRUE; rtRq.rayQuery = VK_TRUE; rtBda.bufferDeviceAddress = VK_TRUE;
+            rtAs.pNext = &rtRq; rtRq.pNext = &rtBda;
+        }
+        fprintf(stderr, "render: ray tracing %s\n", g_vk_rt ? "possible (acceleration structures, ray queries)" : (e && *e == '0') ? "off (DC_RT=0)" : "not on this card - its option stays hidden");
+    }
+
+    /* 24.12.2026: NVIDIA DLSS (dc_dlss.cpp) - the extensions it asks for; none without its file, on another card or an old driver */
+    int dlssExts = 0;
+    {
+        const char* x[24]; const int n = dc_dlss_device_exts(s_instance, s_phys, x, 24);
+        for (int i = 0; i < n; i++) {
+            bool in = false;
+            for (const char* d : devExts) in = in || !strcmp(d, x[i]);
+            if (!in) devExts.push_back(x[i]);
+        }
+        dlssExts = n;
+        if (n && !g_vk_rt) {                                          /* the rays bring this one with them */
+            rtBda = VkPhysicalDeviceBufferDeviceAddressFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+            rtBda.bufferDeviceAddress = VK_TRUE;
+        }
     }
 
     uint32_t qCount = 0;
@@ -274,6 +513,8 @@ extern "C" int ptvk_init(void)
     want.wideLines        = avail.wideLines;
     /* 25.09: MSAA «по выборкам» (dc_raster_ss.frag.spv, квалификатор sample) — только если устройство умеет */
     want.sampleRateShading = avail.sampleRateShading;
+    /* 23.12.2026 (r83): pictures of two numbers of 32 bits written by the shaders of the rays (dc_rt_full.comp oG); every card with ray queries has it */
+    want.shaderStorageImageExtendedFormats = avail.shaderStorageImageExtendedFormats;
 
     /* 05.10.2026: текстуры PNG из mods (gpu_vk_raster.cpp TEXREP) — массив картинок в шейдере растра с номером из вершины
      * (nonuniformEXT). Есть у всех устройств с трассировкой лучей; если вдруг нет — устройство поднимается как раньше,
@@ -291,16 +532,59 @@ extern "C" int ptvk_init(void)
 
     VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &dif;
+    if (edsExt) dif.pNext = &edsf;
+    if (g_vk_rt) { rtBda.pNext = dif.pNext; dif.pNext = &rtAs; }
+    else if (dlssExts) { rtBda.pNext = dif.pNext; dif.pNext = &rtBda; }
+    /* 28.12.2026: AMD FSR (dc_fsr.cpp). With its files beside the game the device is made with all the card has of Vulkan 1.1 and 1.2, as AMD's own sample makes it: which of it FSR 4 takes is not written
+     * down anywhere. Those two structures hold the single features above. Without the files - not a line of this */
+    const VkPhysicalDeviceFeatures want0 = want; const size_t exts0 = devExts.size(); const void* const next0 = dci.pNext; void* const rq0 = rtRq.pNext; int fsr = 0;
+    {   const char* x[16]; int n = 0; void* first = nullptr; VkBaseOutStructure* last = nullptr;
+        fsr = dc_fsr_device(s_phys, x, 16, &n, &want, &first, &last);
+        if (fsr) {
+            for (int i = 0; i < n; i++) { bool in = false; for (const char* d : devExts) in = in || !strcmp(d, x[i]); if (!in) devExts.push_back(x[i]); }
+            void* rest = edsExt ? (void*)&edsf : nullptr;
+            if (g_vk_rt) { rtRq.pNext = rest; rest = &rtAs; }
+            last->pNext = (VkBaseOutStructure*)rest; dci.pNext = first;
+        } }
+    const void* const own = dci.pNext;
+#ifndef DCME_RELEASE
+    VkPhysicalDeviceFaultFeaturesEXT ftF{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT ftA{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT };
+    {   const int ft = ft_device(devExts, &ftF, &ftA);
+        if (ft & 1) { ftF.pNext = (void*)dci.pNext; dci.pNext = &ftF; }
+        if (ft & 2) { ftA.pNext = (void*)dci.pNext; dci.pNext = &ftA; } }
+#endif
     dci.pEnabledFeatures = &want;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = (uint32_t)devExts.size();
     dci.ppEnabledExtensionNames = devExts.data();
-    if (vkCreateDevice(s_phys, &dci, nullptr, &s_device) != VK_SUCCESS) {
+    VkResult made = vkCreateDevice(s_phys, &dci, nullptr, &s_device);
+    if (made != VK_SUCCESS && fsr) {                      /* the driver does not give together what it has named: the device without AMD's part, as it always was */
+        fprintf(stderr, "render: no device with what FSR takes (%d) - made without it\n", (int)made);
+        fsr = -1; want = want0; devExts.resize(exts0); rtRq.pNext = rq0;
+        if (dci.pNext == own) dci.pNext = next0; else for (VkBaseOutStructure* s = (VkBaseOutStructure*)dci.pNext; s; s = s->pNext) if (s->pNext == (const VkBaseOutStructure*)own) { s->pNext = (VkBaseOutStructure*)next0; break; }
+        dci.enabledExtensionCount = (uint32_t)devExts.size(); dci.ppEnabledExtensionNames = devExts.data();
+        made = vkCreateDevice(s_phys, &dci, nullptr, &s_device);
+    }
+    if (made != VK_SUCCESS) {
         snprintf(s_vkErr, sizeof s_vkErr, "the Vulkan device could not be created (vkCreateDevice failed)");
         vlog("[VK] vkCreateDevice FAILED\n"); return 0;
     }
     vkGetDeviceQueue(s_device, s_queueFamily, 0, &s_queue);
-
+#ifndef DCME_RELEASE
+    ft_ready();
+#endif
+    dc_dlss_init(s_instance, s_phys, s_device);
+    fprintf(stderr, "render: DLSS - %s\n", dc_dlss_why());
+    if (fsr >= 0) dc_fsr_init(s_phys, s_device);
+    fprintf(stderr, "render: FSR - %s\n", fsr >= 0 ? dc_fsr_why() : "the driver gives no device for it");
+    if (edsCore || edsExt) {
+        g_vkSetDepthTest  = (PFN_vkCmdSetDepthTestEnable)vkGetDeviceProcAddr(s_device, edsCore ? "vkCmdSetDepthTestEnable" : "vkCmdSetDepthTestEnableEXT");
+        g_vkSetDepthWrite = (PFN_vkCmdSetDepthWriteEnable)vkGetDeviceProcAddr(s_device, edsCore ? "vkCmdSetDepthWriteEnable" : "vkCmdSetDepthWriteEnableEXT");
+        g_vkSetDepthOp    = (PFN_vkCmdSetDepthCompareOp)vkGetDeviceProcAddr(s_device, edsCore ? "vkCmdSetDepthCompareOp" : "vkCmdSetDepthCompareOpEXT");
+        g_vk_dyndepth = g_vkSetDepthTest && g_vkSetDepthWrite && g_vkSetDepthOp;
+    }
+    vlog("[VK] depth state set by commands: %s%c", g_vk_dyndepth ? (edsCore ? "yes (Vulkan 1.3)" : "yes (VK_EXT_extended_dynamic_state)") : "no", 10);
 
     VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(s_phys, &props);
     vlog("[VK] device ready: %s\n", props.deviceName);
@@ -357,7 +641,11 @@ static volatile LONG s_vkLost = 0;
 extern "C" int ptvk_lost(void) { return s_vkLost ? 1 : 0; }
 extern "C" void ptvk_mark_lost(int vkresult) {
     if (InterlockedExchange(&s_vkLost, 1) == 0)
-        fprintf(stderr, "render: Vulkan device lost (VkResult %d) - Vulkan graphics are off until the game restarts\n", vkresult);
+    {   fprintf(stderr, "render: Vulkan device lost (VkResult %d) - Vulkan graphics are off until the game restarts\n", vkresult);
+#ifndef DCME_RELEASE
+        if (vkresult == (int)VK_ERROR_DEVICE_LOST) ft_report();      /* 28.12.2026 */
+#endif
+    }
 }
 /* 29.10.2026: долгое ожидание забора - кто ждёт и чего (gpu_vk_raster.cpp: номера отправок, поток задания показа, замки) */
 static void (*s_waitNote)(VkFence) = nullptr;

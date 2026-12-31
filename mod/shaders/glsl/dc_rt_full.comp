@@ -1,0 +1,146 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+// 23.12.2026: FULL - the light of every lamp of the room at every point of the picture that is not a body (dc_rt_full.glsl). What stands on the way - the room, its doors, the bodies
+// in this very frame - hides it: the shadow of a chair is sharp at its foot and soft at its end. And how much of the light thrown by the walls the bodies near by keep off. No noise:
+// fixed places of one even spread, shared out between the 16 pixels of a 4 x 4 square; dc_rt_fullc.comp gives every pixel all of them back
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#define DC_RT_LAMPS
+#include "dc_rt_common.glsl"
+#include "dc_rt_lamps.glsl"
+#include "dc_rt_full.glsl"
+#include "dc_rt_scale.glsl"
+layout(binding = 18, rgba16f) writeonly uniform image2D raw0;        // the light of the lamps (the numbers of the game); a - the part of the half sphere the bodies leave open
+layout(binding = 19, rgba32ui) writeonly uniform uimage2D raw1;      // x - its triangle of the room + 1; y - how much of the lamps' light is hidden (float bits); z, w - a thing without a patch in the map: what comes to it from the room (halves: r, g | b, 1 + how open it is), else 0
+layout(binding = 36, std430) readonly buffer LI { uint n, gx, gy, gz; uint at[]; } li;      // dc_rt_scale.comp 3
+// a: x rays to a lamp, y ways round for the bodies, z - of a thing without a patch, w polygons; b: y 0 - every point, 1 - one of every 2 x 2, 2 - those of the list, w how far a body dims the thrown light, mm; d: y how much
+// of the light a thing throws back
+const int BAY[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+layout(binding = 37, rg32ui) writeonly uniform uimage2D oG;          // the counted points once more, side by side (dc_rt_scale.glsl): their gBuf, raw0, raw1
+layout(binding = 39, rgba16f) writeonly uniform image2D o0;
+layout(binding = 41, rgba32ui) writeonly uniform uimage2D o1;
+// its own triangle of the room (dc_rt_refl.comp surf): the nearest one of the material the picture has here, then the uppermost of those within a few mm of it
+// 27.12.2026. His words (slot 11, ST309): "the leaves flicker when the dinosaur appears". Two ticks of the swing the leaf lies in the very plane of the ceiling: of the two triangles at one place the one of the ceiling was taken, with its number in the map - and with it
+// its tone, a quarter brighter than the leaf's own. The picture tells what a point is of: one without a number is of a thing, and its own triangle is that of the thing, if there is any at this place. DC_RT_OWN_THING=0 - the nearest one, as before
+bool thing(int t) { const uint i = ra[uint(t) * 8u + 7u] & 65535u; return i == 0u || i >= 61440u; }
+// 27.12.2026 (ST201): one with a number that has no patch in the map - the triangle of that very number, not the one that lies on the same place
+bool its(int t, uint raw) { return (pc.a.x & 256) != 0 && (raw != 0u ? (ra[uint(t) * 8u + 7u] & 65535u) == raw : thing(t)); }
+int own(vec3 P, vec3 N, int mat, uint raw, out float up, out vec2 bc) {
+    const float H = 40.0; int ci[8]; float ct[8]; vec2 cb[8]; int nc = 0; up = 0.0; bc = vec2(0.0);
+    const vec3 sa = normalize(abs(N.y) < 0.9 ? cross(N, vec3(0.3, 1.0, 0.2)) : cross(N, vec3(1.0, 0.0, 0.3))) * 4.0, sb = cross(N, sa);
+    rayQueryEXT s;
+    for (int tr = 0; tr < 6 && nc == 0; tr++) {                         // past an edge - 4 mm aside, on the four sides; the last time - any of them
+        const vec3 sd = tr == 0 || tr == 5 ? vec3(0.0) : tr == 1 ? sa : tr == 2 ? sb : tr == 3 ? -sa : -sb;
+        rayQueryInitializeEXT(s, tlas, gl_RayFlagsNoOpaqueEXT, M_ROOM, P + sd + N * H, 0.0, -N, 2.0 * H);
+        while (rayQueryProceedEXT(s)) {
+            if (rayQueryGetIntersectionTypeEXT(s, false) != gl_RayQueryCandidateIntersectionTriangleEXT || nc >= 8) continue;
+            const bool holed = rayQueryGetIntersectionGeometryIndexEXT(s, false) == 1;
+            const uint i = uint(rayQueryGetIntersectionPrimitiveIndexEXT(s, false)) + (holed ? uint(rt.info.z + 0.5) : 0u);
+            if (((ra[i * 8u + 7u] >> 16) & 8u) != 0u || (tr < 5 && away(i, -N))) continue;
+            const uint r = i * 9u; const vec3 a = rAt(r); vec3 n = cross(rAt(r + 3u) - a, rAt(r + 6u) - a); n /= max(length(n), 1e-6);
+            if (abs(dot(n, N)) < 0.8) continue;
+            const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(s, false);
+            if (holed && roomTx(i * 8u, roomUv(i * 8u, vec3(1.0 - b2.x - b2.y, b2))) == 0u) continue;
+            ci[nc] = int(i); ct[nc] = rayQueryGetIntersectionTEXT(s, false); cb[nc] = b2; nc++;
+        }
+    }
+    int k0 = -1; float best = 1e9; bool th = false;
+    for (int k = 0; k < nc; k++) th = th || (abs(ct[k] - H) < 12.0 && its(ci[k], raw));
+    for (int k = 0; k < nc; k++) { if (th && !its(ci[k], raw)) continue; const float e = abs(ct[k] - H) + (int((ra[ci[k] * 8 + 7] >> 24) & 7u) == mat ? 0.0 : 1000.0); if (e < best) { best = e; k0 = k; } }
+    if (k0 < 0) return -1;
+    const uint m0 = (ra[ci[k0] * 8 + 7] >> 24) & 7u; const float t0 = ct[k0]; int k1 = k0;
+    for (int k = 0; k < nc; k++) if (((ra[ci[k] * 8 + 7] >> 24) & 7u) == m0 && ct[k] < ct[k1] && t0 - ct[k] < 6.0 && !(th && !its(ci[k], raw))) k1 = k;
+    up = H - ct[k1]; bc = cb[k1];
+    return ci[k1];
+}
+// the picture and the model of the room differ by a few mm: at a corner the point may lie behind the next wall, and no lamp would reach it. The eye sees the point - what stands between them
+// within 3 cm is that wall: the point comes out in front of it
+vec3 clear_(vec3 X, float L) {
+    const vec3 V = normalize(rt.eye.xyz - X);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsCullNoOpaqueEXT, M_ROOM, X + V * L, 0.0, -V, L);
+    while (rayQueryProceedEXT(q)) { }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return X;
+    const uint r = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) * 9u; const vec3 a = rAt(r); vec3 n = cross(rAt(r + 3u) - a, rAt(r + 6u) - a); n /= max(length(n), 1e-6);
+    if (dot(n, V) < 0.0) n = -n;
+    return X + n * (dot(a - X, n) + 2.0);
+}
+// 27.12.2026: the turn of a thing from its home to where it is - by two sides of a triangle there and here
+mat3 axesOf(vec3 a, vec3 b) { const vec3 x = a / max(length(a), 1e-6), c = cross(a, b), z = c / max(length(c), 1e-6); return mat3(x, cross(z, x), z); }
+void point(ivec2 px, ivec2 cell) {
+    const uvec2 g = texelFetch(gBuf, px, 0).xy; const uint bits = g.y >> 24;
+    vec4 o = vec4(0.0); uvec4 w = uvec4(0u);
+    if ((bits & G_ON) != 0u && (bits & G_CHAR) == 0u) {
+        const float z = uintBitsToFloat(g.x);
+        vec3 P = gRoom(px, z), F = gDec(g.y); if (dot(F, P - rt.eye.xyz) > 0.0) F = -F;       // to the eye
+        vec3 N = F, mv; bool two = false; uint id = idAt(px, mv);
+        bool rnd = false; vec3 R = vec3(0.0), hX = vec3(0.0), hN = vec3(0.0); float nr = 0.0;      // 27.12.2026: a round thing, how far its round surface is from the face; away from its home - its place and normal there, how near it is
+        if (id != 0u) {                                               // its polygon is known: the point of it nearest to the one of the picture, the face of that half of it
+            const vec4 wc = cornersAt(id, P - mv); const vec3 Q = placeAt(id, wc) + mv;
+            if (dot(Q - P, Q - P) < 1600.0) {
+                const vec3 v0 = pl[id].v[0].xyz, v1 = pl[id].v[1].xyz, v2 = pl[id].v[2].xyz; vec3 n = wc.w > 0.0 ? cross(pl[id].v[3].xyz - v1, v2 - v1) : cross(v1 - v0, v2 - v0);
+                const float l = length(n); n = l > 1e-3 ? n / l : pl[id].n.xyz; P = Q; F = dot(n, F) < 0.0 ? -n : n; N = F; two = (pl[id].m.w & 1u) != 0u;
+                if (pl[id].vn.x != 0u) { N = normAt(id, wc); if (dot(N, F) < 0.0) N = -N; }
+                if (roundOf(id)) { rnd = true; R = roundAt(id, wc, Q - mv); }
+            } else id = 0u;
+        }
+        float up; vec2 bc; const int ti = id != 0u ? -2 : own(P, F, int((bits >> 3) & 7u), rawAt(px), up, bc);
+        if (ti >= 0) {
+            P += F * up; w.x = uint(ti) + 1u;
+            const uint r = uint(ti) * 9u; const vec3 a = rAt(r); vec3 n = cross(rAt(r + 3u) - a, rAt(r + 6u) - a); n /= max(length(n), 1e-6); F = dot(n, F) < 0.0 ? -n : n; N = F;
+            two = ((ra[uint(ti) * 8u + 7u] >> 16) & 1u) != 0u;
+            id = polyOf(ra[uint(ti) * 8u + 7u] & 65535u, mv);
+            if (id != 0u && pl[id].vn.x != 0u) { const vec4 wc = cornersAt(id, P - mv); N = normAt(id, wc); if (dot(N, F) < 0.0) N = -N; if (roundOf(id)) { rnd = true; R = roundAt(id, wc, P - mv); } }
+            const uint k = id == 0u ? knownOf(ra[uint(ti) * 8u + 7u] & 65535u) : 0u;
+            // 27.12.2026. His words (slot 0, ST10F): "when I press a button they change their shading". A round thing on its way keeps the light of its home while it is near it (all of it within 1 m, none from 2 m on): its place and its normal there for the lamps -
+            // a battery swung round another one goes behind the lamp that lights it, and its face went dark for half a second; the rays go from where it is
+            if (k != 0u && (pl[k].m.w & 6u) != 0u) {
+                const bool h2 = ((ra[uint(ti) * 8u + 7u] >> 28) & 1u) != 0u; const vec3 b = vec3(1.0 - bc.x - bc.y, bc), h0 = pl[k].v[h2 ? 1 : 0].xyz, h1 = pl[k].v[h2 ? 3 : 1].xyz; const vec4 wq = h2 ? vec4(0.0, b.x, b.z, b.y) : vec4(b, 0.0);
+                const mat3 M = axesOf(rAt(r + 3u) - a, rAt(r + 6u) - a) * transpose(axesOf(h1 - h0, pl[k].v[2].xyz - h0)); const vec3 h = placeAt(k, wq);
+                hN = normAt(k, wq); N = M * hN; if (dot(N, F) < 0.0) { N = -N; hN = -hN; }
+                const vec3 l = roundOf(k) ? roundAt(k, wq, h) : vec3(0.0); hX = h + l; R = M * l; rnd = roundOf(k); nr = keepsOf(k) ? 1.0 - smoothstep(1000.0, 2000.0, distance(P, h)) : 0.0;
+            }
+        } else if (ti == -1) P += F * (6.0 + z * 0.002);
+        P = clear_(P + F * 4.0, (pc.a.x & 256) != 0 && ti >= 0 && thing(ti) ? 90.0 : 30.0) - F * 4.0;      // 27.12.2026: a thing the picture shows though it goes some cm into a wall (that leaf in the ceiling) - in front of the wall too
+        if (rnd) { P += R; F = N; }
+        if (id != 0u && keepsOf(id) && dot(mv, mv) > 1.0) { hX = P - mv; hN = N; nr = 1.0 - smoothstep(1000.0, 2000.0, length(mv)); }      // on its way without a turn
+        const int k = BAY[(px.x & 3) + 4 * (px.y & 3)];
+        float hid;
+        if (nr > 0.0) {
+            g_from = P + F * 4.0 - hX - hN * 4.0; o.rgb = lampsAt(hX, hN, hN, two, pc.a.x & 255, k, 16, M_ROOM | M_BODY, hid); g_from = vec3(0.0);
+            if (nr < 1.0) { float h1; const vec3 e = lampsAt(P, N, F, two, pc.a.x & 255, k, 16, M_ROOM | M_BODY, h1); o.rgb = mix(e, o.rgb, nr); hid = mix(h1, hid, nr); }
+        } else o.rgb = lampsAt(P, N, F, two, pc.a.x & 255, k, 16, M_ROOM | M_BODY, hid);
+        w.y = floatBitsToUint(hid);
+        o.a = 1.0;
+        if (pc.a.y > 0) {
+            const vec3 t = normalize(abs(F.y) < 0.9 ? cross(F, vec3(0.0, 1.0, 0.0)) : cross(F, vec3(1.0, 0.0, 0.0))), e = cross(F, t); float s = 0.0;
+            for (int j = 0; j < pc.a.y; j++) {
+                const vec2 u = r2At(k + 16 * j); const float r = sqrt(u.x), an = u.y * 6.2831853;
+                rayQueryEXT q;
+                rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, M_BODY, P + F * 4.0, 0.0, t * (r * cos(an)) + e * (r * sin(an)) + F * sqrt(max(1.0 - u.x, 0.0)), pc.b.w);
+                while (rayQueryProceedEXT(q)) { }
+                if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT) s += 0.85 * (1.0 - smoothstep(0.3, 1.0, rayQueryGetIntersectionTEXT(q, true) / pc.b.w));
+            }
+            o.a = 1.0 - s / float(pc.a.y);
+        }
+        if (id == 0u) {                                               // a door, a lift, a crate: it is not in the map of the room
+            float bad; const vec4 I = around(P, F, two, pc.a.z, k, 16, vec2(0.0), pc.d.y, bad);
+            w.z = packHalf2x16(I.rg); w.w = packHalf2x16(vec2(I.b, 1.0 + I.a));
+        }
+    }
+    if (pc.b.y > 0.5) w.y = stamp();                                  // counted in this picture
+    imageStore(raw0, px, o);
+    imageStore(raw1, px, w);
+    if (cell.x >= 0) { imageStore(oG, cell, uvec4((bits & (G_ON | G_CHAR)) == G_ON ? g : uvec2(0u), 0u, 0u)); imageStore(o0, cell, o); imageStore(o1, cell, w); }
+}
+void main() {
+    const int how = int(pc.b.y + 0.5); const ivec2 px = ivec2(gl_GlobalInvocationID.xy), sz = ivec2(rt.size.xy);
+    if (how == 2) { const uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex; if (i < li.n) { const uint q = li.at[i]; point(ivec2(q & 65535u, q >> 16), ivec2(-1)); } return; }
+    if (how == 1) {
+        if (all(lessThan(px, cellN()))) point(cellPx(px), px);
+        return;
+    }
+    if (all(lessThan(px, sz))) point(px, ivec2(-1));
+}

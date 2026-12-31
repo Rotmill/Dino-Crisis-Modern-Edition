@@ -1,0 +1,314 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+// 23.12.2026: WHAT A SHINY SURFACE SHOWS (tile, metal, a wet or glossy one - the materials of the game's list). The floor showed the characters and the lamps from a
+// second picture taken from under one plane (dc_fx); the lamps stay with it. Here every point of a shiny surface - at any height, a wall too - sends one ray of the
+// mirror and takes what it meets: the room with its baked light, Regina and the creatures with the light of the lamps on them. One ray, its way is exact: no noise;
+// dc_rt_blur.comp then softens it by the surface and by how far the thing is from it.
+// HOW MUCH a surface shows and how clearly - the surface itself (surf): the texels of its own texture round the point - rust, dirt, grooves and bright paint show
+// nothing, clean metal softly, bare polished steel clearly, a tile and water by the angle; everything else (concrete, paper, plaster) - nothing at all.
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#define DC_RT_LAMPS
+#define DC_RT_LSET 1
+#include "dc_rt_common.glsl"
+#include "dc_rt_lamps.glsl"
+layout(binding = 8) uniform usampler2D vram;
+layout(binding = 9, rgba16f) writeonly uniform image2D outR;         // what is met, in linear light; a - d / (z + d), how far it is against the way to the eye; -1 - no ray here
+layout(binding = 10, rgba16f) writeonly uniform image2D outD;        // x, y - how wide the surface spreads a far thing, in its own points along the rows and the columns; z - how much of its own light goes, w - how much of what is met comes back (times its texel); below 0 - the same, without the relief
+layout(binding = 11, std430) readonly buffer RP { float rp[]; };     // the room's triangles
+layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 1, binding = 1, std430) readonly buffer LP { float lp[]; };
+layout(set = 1, binding = 2, std430) readonly buffer LT { uint lt[]; };
+layout(set = 1, binding = 3, std430) readonly buffer RA { uint ra[]; };
+layout(set = 1, binding = 5, std430) readonly buffer FO { vec4 fo[]; };
+layout(set = 1, binding = 9) uniform sampler2D lmTex;
+layout(set = 1, binding = 11) uniform sampler2D lmPoly;
+layout(set = 1, binding = 14, std430) readonly buffer PLW { float pw[]; };      // Full (par2.w): where a polygon lies in the map of the rays (dc_rt_full.glsl Poly)
+layout(set = 2, binding = 0, std430) readonly buffer VB { float vb[]; };
+layout(push_constant) uniform PC { vec4 par; vec4 par2; } pc;        // x, y - the light clean metal gives back looked at straight: painted or satin, bare polished steel; z - the width of the spread; w - rays to the lamps for what is met (0, 1); par2: x, y - of a tile, of water; z - a check: 1 how much, 2 how rough, 3 a clean mirror, bodies without light, 4 the same with it
+
+uint vr(int x, int y) { return texelFetch(vram, ivec2(x & 1023, y & 511), 0).r; }
+uint tx(int pg, int cx, int cy, vec2 uv) {                           // a texel (dc_raster.frag sampleTexel)
+    const int u = int(uv.x) & 255, v = int(uv.y) & 255, mode = (pg >> 7) & 3, sh_ = (mode == 0) ? 2 : (mode == 1) ? 1 : 0;
+    const uint w = vr((pg & 15) * 64 + (u >> sh_), ((pg >> 4) & 1) * 256 + v);
+    if (mode >= 2) return w;
+    return vr(cx + int((mode == 0) ? (w >> ((u & 3) * 4)) & 15u : (w >> ((u & 1) * 8)) & 255u), cy);
+}
+vec3 rgb5(uint t) { return vec3(float(t & 31u), float((t >> 5) & 31u), float((t >> 10) & 31u)) * (8.0 / 255.0); }
+vec3 v3(uint c) { return vec3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)); }
+vec2 roomUv(uint a, vec3 b) {
+    const uint x = ra[a], y = ra[a + 1u], z = ra[a + 2u];
+    return vec2(float(x & 255u), float((x >> 8) & 255u)) * b.x + vec2(float(y & 255u), float((y >> 8) & 255u)) * b.y + vec2(float(z & 255u), float((z >> 8) & 255u)) * b.z;
+}
+uint roomTx(uint a, vec2 uv) { const uint tc = ra[a + 3u], cl = tc >> 16; return tx(int(tc & 65535u), int(cl & 63u) * 16, int((cl >> 6) & 511u), uv); }
+vec3 rAt(uint o) { return vec3(rp[o], rp[o + 1u], rp[o + 2u]); }
+vec3 lAt(uint o) { return vec3(lp[o], lp[o + 1u], lp[o + 2u]); }
+// the game draws a face of the room from one side only, by the order of its corners (but the sheets of two sides, flag 1): is it seen along d from its back. Two faces of one sheet lie in one
+// plane - the top and the underside of a table - and a ray meets any of them: the one that looks at it is meant (faceAt - it, or -1)
+bool away(uint ti, vec3 d) { if (((ra[ti * 8u + 7u] >> 16) & 1u) != 0u) return false; const uint o = ti * 9u; const vec3 a = rAt(o); return dot(cross(rAt(o + 3u) - a, rAt(o + 6u) - a), d) < 0.0; }
+int faceAt(vec3 X, vec3 d, out vec2 bc) {
+    rayQueryEXT q; int r = -1; float tb = 1e9; bc = vec2(0.0);
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoOpaqueEXT, 1u, X - d * 6.0, 0.0, d, 12.0);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const bool holed = rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1; const float t = rayQueryGetIntersectionTEXT(q, false);
+        const uint i = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + (holed ? uint(rt.info.z + 0.5) : 0u);
+        if (t >= tb || ((ra[i * 8u + 7u] >> 16) & 8u) != 0u || away(i, d)) continue;
+        const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(q, false);
+        if (holed && roomTx(i * 8u, roomUv(i * 8u, vec3(1.0 - b2.x - b2.y, b2))) == 0u) continue;
+        tb = t; r = int(i); bc = b2;
+    }
+    return r;
+}
+bool relit() { return sh.u[U_LMC].x > 0.5 && floatBitsToUint(sh.u[U_LMB].y) != 0u; }
+// the light of the room's lamps on a point that has no map (what moves, a body); rays - 1: what stands between them is asked with one ray each
+vec3 live(vec3 P, vec3 N, vec3 base, bool body) {
+    const bool ln = cLin(); vec3 E = ln ? vec3(0.0) : base;
+    const int nb = int(rt.chr.x + 0.5), nd = int(rt.chr.y + 0.5);
+    for (int b = 0; b < nb; b++) {
+        const vec4 mv = b < 32 ? sh.u[U_LMLM + b] : vec4(0.0, 0.0, 0.0, 1.0);
+        Lit q;
+        if (!(mv.w > 0.0) || !cLamp(b, P, mv, q)) continue;
+        const float ndl = dot(N, q.L), dif = body ? cDif(q.sinA2 > 0.0 ? cWrap(ndl, q.sinA2) : ndl) : max(ndl, 0.0);
+        const vec3 c = cCol(T.cl[b].col.rgb) * (q.att * dif);
+        if (!(dot(c, vec3(1.0)) > (ln ? 0.0005 : 0.004))) continue;
+        if (pc.par.w > 0.5) {
+            const vec3 O = P + N * 12.0, d = q.S - O, lo = T.cl[b].lo.xyz + mv.xyz, hi = T.cl[b].hi.xyz + mv.xyz;
+            if (!(all(greaterThan(O, lo)) && all(lessThan(O, hi)))) {
+                rayQueryEXT s;
+                rayQueryInitializeEXT(s, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, 3u, O, 0.0, d, boxIn(O, d, lo, hi));
+                while (rayQueryProceedEXT(s)) { }
+                if (rayQueryGetIntersectionTypeEXT(s, true) != gl_RayQueryCommittedIntersectionNoneEXT) continue;
+            }
+        }
+        E += c;
+    }
+    for (int d = 0; d < min(nd, 2); d++) { const float ls = length(T.dl[d].xyz); if (ls > 1e-6) { const float nl = max(dot(N, T.dl[d].xyz / ls), 0.0); E += ln ? cCol(T.dc[d].rgb * ls) * (nl * 0.5) : T.dc[d].rgb * (ls * nl) * 0.5; } }
+    if (ln) return pow(E * pow(max(T.kc.w, 0.05) / max(T.kc.rgb, vec3(1e-3)), vec3(2.2)) + pow(max(base - T.more.yzw, vec3(0.0)), vec3(2.2)), vec3(1.0 / 2.2));      // Full without the map: summed as light, by the exposure of the room
+    return E;
+}
+// the areas of a texture that glow by themselves (the studio's emissive; dc_raster.frag emE): how much of the texel is added; id - the polygon's number in the map
+float glowAt(uint id, uint tc, vec2 uv) {
+    const int row = textureSize(lmPoly, 0).y - 1;
+    const vec4 e7 = texelFetch(lmPoly, ivec2(7, row), 0);
+    const int n = min(int(e7.x + 0.5), 64), mk = int(e7.y + 0.5);
+    float e = 0.0;
+    for (int i = 0; i < n; i++) {
+        const vec4 k = texelFetch(lmPoly, ivec2(520 + i * 3, row), 0);
+        if (int(k.x + 0.5) != int(tc & 0x19Fu) || (k.y >= 0.0 && int(k.y + 0.5) != int(tc >> 16))) continue;
+        if (mk > 0) { const vec4 m = texelFetch(lmPoly, ivec2(int(id & 1023u), mk + int(id >> 10u)), 0); if (((int(m[i >> 4] + 0.5) >> (i & 15)) & 1) != 0) continue; }
+        const vec4 r = texelFetch(lmPoly, ivec2(521 + i * 3, row), 0), q = texelFetch(lmPoly, ivec2(522 + i * 3, row), 0);
+        const vec2 p = (e7.w > 0.5 && q.y > 0.0) ? uv : floor(uv) + 0.5, h = max((r.zw - r.xy) * 0.5, vec2(0.0));
+        const float rd = clamp(q.x, 0.0, 1.0) * min(h.x, h.y);
+        const vec2 d = abs(p - (r.xy + r.zw) * 0.5) - (h - rd);
+        const float sd = length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0) - rd;
+        e = max(e, (q.y > 0.0 ? smoothstep(0.0, 1.0, clamp(-sd / q.y, 0.0, 1.0)) : (sd <= 0.0 ? 1.0 : 0.0)) * q.z);
+    }
+    return e;
+}
+vec3 tone(vec3 vc) { const float m = max(vc.r, max(vc.g, vc.b)); return clamp(vc / max(m, 0.03), vec3(0.0), vec3(1.0)); }      // dc_raster.frag rlPaintTone (the colour of the paint without its light)
+// WHAT THE SURFACE IS LIKE at the point. mat: 1 tile, 2 metal, 3 glossy, 6 liquid
+struct Surf { float r;      // its roughness, 0 a mirror .. 1
+              float loss;   // how much of its own light goes
+              float gain;   // how much of what it shows comes back - times its own texel (dc_raster.frag)
+              float mean;   // the mean light its picture gives back, linear (gain x mean - the real strength)
+              bool edge;    // the last texel of its polygon's part of the sheet: the next one is of another picture - no relief there
+              vec3 Q, nf; };// the point on its polygon in the model of the room, the polygon's own normal
+Surf surf(vec3 P, vec3 N, float z, int mat, float cv) {
+    Surf S; S.Q = P + N * (4.0 + z * 0.0012); S.nf = N; S.edge = false;
+    // ITS OWN POLYGON: the nearest one along the normal that lies as the point does. The picture and the model of the room differ by some mm with a slight tilt: a ray
+    // from the picture's point started in front of the wall on one side of the line where the two cross and behind it, right into the wall, on the other - a cut
+    uint oa = 0xFFFFFFFFu; vec3 b = vec3(0.0);
+    const float up = 40.0;
+    uint ci[8]; float ct[8]; vec2 cb[8]; int nc = 0;
+    const vec3 side = normalize(abs(N.y) < 0.9 ? cross(N, vec3(0.3, 1.0, 0.2)) : cross(N, vec3(1.0, 0.0, 0.3))) * 3.0;       // a crack between two polygons of one surface: asked once more 3 mm aside
+    rayQueryEXT s;
+    for (int tr = 0; tr < 4 && nc == 0; tr++) {                         // the last time - any of them, a face that looks away too
+        rayQueryInitializeEXT(s, tlas, gl_RayFlagsNoOpaqueEXT, 1u, P + side * float(tr % 3) + N * up, 0.0, -N, 2.0 * up);
+        while (rayQueryProceedEXT(s)) {
+            if (rayQueryGetIntersectionTypeEXT(s, false) != gl_RayQueryCandidateIntersectionTriangleEXT || nc >= 8) continue;
+            const bool holed = rayQueryGetIntersectionGeometryIndexEXT(s, false) == 1;
+            const uint i = uint(rayQueryGetIntersectionPrimitiveIndexEXT(s, false)) + (holed ? uint(rt.info.z + 0.5) : 0u), fs = ra[i * 8u + 7u] >> 16;
+            if ((fs & 8u) != 0u || (tr < 3 && away(i, -N))) continue;                                                               // not a halo or a beam lying on it
+            const uint r = i * 9u; const vec3 a = rAt(r); vec3 n = cross(rAt(r + 3u) - a, rAt(r + 6u) - a); n /= max(length(n), 1e-6);
+            if (abs(dot(n, N)) < 0.8) continue;
+            const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(s, false);
+            if (holed && roomTx(i * 8u, roomUv(i * 8u, vec3(1.0 - b2.x - b2.y, b2))) == 0u) continue;     // an empty texel: nothing is there
+            ci[nc] = i; ct[nc] = rayQueryGetIntersectionTEXT(s, false); cb[nc] = b2; nc++;
+        }
+    }
+    // the nearest one of the material the picture has here (else of any); then the uppermost of those that lie within a few mm of it - a plate on the floor, a shield on a wall
+    // hang some mm in front of what is under them, and the point of the picture itself may be off by as much
+    int k0 = -1; float best = 1e9;
+    for (int k = 0; k < nc; k++) { const float e = abs(ct[k] - up) + (int((ra[ci[k] * 8u + 7u] >> 24) & 7u) == mat ? 0.0 : 1000.0); if (e < best) { best = e; k0 = k; } }
+    if (k0 >= 0) {
+        const uint m0 = (ra[ci[k0] * 8u + 7u] >> 24) & 7u; const float t0 = ct[k0]; int k1 = k0;
+        for (int k = 0; k < nc; k++) if (((ra[ci[k] * 8u + 7u] >> 24) & 7u) == m0 && ct[k] < ct[k1] && t0 - ct[k] < 6.0) k1 = k;
+        const uint r = ci[k1] * 9u; const vec3 a = rAt(r); vec3 n = cross(rAt(r + 3u) - a, rAt(r + 6u) - a); n /= max(length(n), 1e-6);
+        oa = ci[k1] * 8u; b = vec3(1.0 - cb[k1].x - cb[k1].y, cb[k1]); S.Q = P + N * (up - ct[k1]); S.nf = dot(n, N) < 0.0 ? -n : n;
+    }
+    if (oa != 0xFFFFFFFFu) S.Q += S.nf * 1.5;
+    float clean = 0.8, paint = 0.0, steel = 0.0, mean = 0.2;
+    if (oa != 0xFFFFFFFFu && ra[oa + 3u] != 0xFFFFFFFFu) {                                          // 4 x 4 texels round it, the nearer the more: smooth from texel to texel
+        const vec2 ua = vec2(float(ra[oa] & 255u), float((ra[oa] >> 8) & 255u)), ub = vec2(float(ra[oa + 1u] & 255u), float((ra[oa + 1u] >> 8) & 255u)), uc = vec2(float(ra[oa + 2u] & 255u), float((ra[oa + 2u] >> 8) & 255u));
+        const vec2 lo = min(min(ua, ub), uc), hi = max(max(ua, ub), uc), uv = ua * b.x + ub * b.y + uc * b.z, t0 = floor(uv - 0.5) - 1.0;
+        S.edge = any(lessThan(uv, lo + 1.0)) || any(greaterThan(uv, hi - 0.5));
+        vec3 C = vec3(0.0); float L2 = 0.0, W = 0.0;
+        for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+            const vec2 t = t0 + vec2(float(i), float(j)), d = abs(t + 0.5 - uv);
+            const float w = max(2.0 - d.x, 0.0) * max(2.0 - d.y, 0.0);
+            const vec3 c = rgb5(roomTx(oa, clamp(t, lo, hi)));
+            const float l = dot(c, vec3(0.299, 0.587, 0.114));
+            C += c * w; L2 += l * l * w; W += w;
+        }
+        C /= max(W, 1e-4); L2 /= max(W, 1e-4);
+        const float L = dot(C, vec3(0.299, 0.587, 0.114)), mx = max(C.r, max(C.g, C.b)), ch = mx - min(C.r, min(C.g, C.b)), sat = ch / max(mx, 0.04);
+        // the colours of the game have 32 steps: in a dark place one step is a jump of the saturation and of the noise - neither is judged by less than a few steps
+        const float rust = clamp((C.r - max(C.g, C.b) - 0.025) * 16.0, 0.0, 1.0) * smoothstep(0.15, 0.35, sat);
+        const float dirt = 1.0 - smoothstep(0.02, 0.08, L), grain = max(sqrt(max(L2 - L * L, 0.0)) - 0.016, 0.0) / max(L, 0.12);
+        clean = (1.0 - rust) * (1.0 - 0.9 * dirt) * (1.0 - smoothstep(0.12, 0.40, grain));
+        paint = smoothstep(0.16, 0.32, sat) * smoothstep(0.07, 0.15, ch); steel = float((ra[oa] >> 16) & 255u) / 255.0 * (1.0 - paint);
+        mean = pow((ra[oa] >> 24) != 0u ? float(ra[oa] >> 24) / 255.0 : dot(vec3(float(ra[oa + 4u] >> 24), float(ra[oa + 5u] >> 24), float(ra[oa + 6u] >> 24)) / 255.0, vec3(0.299, 0.587, 0.114)), 2.2);      // of the whole picture, not of this polygon's part
+    }
+    float f0, up1 = 0.7, mul; const vec4 m0 = sh.u[32], m1 = sh.u[33];                              // m0, m1 - the strengths of the materials (F8), 0.35, 0.45, 0.7 as they are
+    if (mat == 2) { S.r = mix(0.42, 0.27, steel); f0 = mix(mix(pc.par.x, 0.04, paint), pc.par.y, steel); mul = m0.z / 0.45; }
+    else if (mat == 1) { S.r = 0.20; f0 = pc.par2.x; mul = m0.x / 0.35; }
+    else { S.r = mat == 6 ? 0.08 : 0.10; f0 = pc.par2.y; mul = m1.x / 0.7; clean = mix(clean, 1.0, 0.7); up1 = 1.0; }
+    S.r = mix(0.95, S.r, clean); f0 *= clean;
+    const float sm = 1.0 - S.r, k = clamp((f0 + max(sm - f0, 0.0) * up1 * pow(1.0 - cv, 5.0) * smoothstep(0.1, 0.5, sm)) * mul, 0.0, 1.0);      // Schlick 1994, less for a rough one (Lagarde)
+    // a metal gives light back in its own colour - times its texel, a bright one (0.35) as counted, a dark one less; the others - white, but their details stay seen: times the texel against
+    // the mean of the picture
+    S.mean = mean; S.loss = k; S.gain = k / (mat == 2 ? sqrt(0.35 * clamp(mean, 0.03, 0.35)) : clamp(mean, 0.04, 0.6));
+    return S;
+}
+void main() {
+    const ivec2 hp = ivec2(gl_GlobalInvocationID.xy), px = hp * 2;                                    // every second point of every second row; dc_rt_up.comp brings it to the whole picture
+    if (px.x >= int(rt.size.x) || px.y >= int(rt.size.y)) return;
+    vec4 o = vec4(0.0, 0.0, 0.0, -1.0), od = vec4(0.0);
+    const uvec2 g = texelFetch(gBuf, px, 0).xy;
+    const uint bits = g.y >> 24;
+    const int mat = int((bits >> 3) & 7u);                                                          // paper, concrete, a screen - no
+    const bool shiny = (bits & G_ON) != 0u && (bits & G_CHAR) == 0u && (mat == 1 || mat == 2 || mat == 3 || mat == 6);
+    vec3 P = vec3(0.0), N = P, V = P; float z = 0.0, cv = 0.0; Surf sf; sf.r = 1.0; sf.loss = 0.0; sf.gain = 0.0; sf.mean = 0.0; sf.edge = false; sf.Q = P; sf.nf = N;
+    if (shiny) { z = uintBitsToFloat(g.x); P = gRoom(px, z); N = gDec(g.y); V = normalize(P - rt.eye.xyz); cv = clamp(-dot(V, N), 0.0, 1.0); sf = surf(P, N, z, mat, cv); }
+    if (sf.gain > 0.008) {
+        vec3 D = reflect(V, N);
+        { const float dn = dot(D, sf.nf); if (dn < 0.03) D = normalize(D + sf.nf * (0.03 - dn)); }        // a smooth normal may turn it into its own flat face
+        const float px0 = 2.0 * rt.view.w * rt.size.w / rt.wp.z;                                          // the angle of one pixel
+        {   // a rough surface spreads the ray by twice the tilt of its tiny faces in the plane of the look and less across it - by the cosine: drawn out along the
+            // surface's own way up on the screen when looked at flat (Walter 2007)
+            const float wide = 0.5 * pc.par.z * sf.r * sf.r * rt.wp.z * rt.size.y / rt.view.w;
+            const vec2 ns = (N.x * rt.f2r[0].xyz + N.y * rt.f2r[1].xyz + N.z * rt.f2r[2].xyz).xy;
+            const float ll = dot(ns, ns); const vec2 n2 = ll > 1e-6 ? ns * ns / ll : vec2(0.5);
+            od = vec4(wide * mix(cv, 1.0, n2.x), wide * mix(cv, 1.0, n2.y), sf.loss, sf.edge ? -sf.gain : sf.gain);
+        }
+        // the see-through light (lasers, beams) is already in the floor's own picture (dc_raster.frag reflTex) - there it is not taken a second time
+        const vec4 pl = sh.u[U_RFP];
+        const vec3 A = room2v(P);
+        const vec3 plN = v2roomN(pl.xyz);
+        const bool fl = sh.u[U_RFC].w > 0.5 && dot(N, plN) > 0.85 && abs(dot(A, pl.xyz) - pl.w) < sh.u[U_RFC].z;
+        rayQueryEXT q;
+        const vec3 O = sf.Q;                                                                        // from its own polygon
+        rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoneEXT, 3u, O, 0.0, D, 60000.0);
+        vec3 addC[4]; float addT[4]; int na = 0;
+        while (rayQueryProceedEXT(q)) {
+            if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            const uint a = (uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + uint(rt.info.z + 0.5)) * 8u;      // the ones with empty texels stand after the solid ones
+            const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(q, false);
+            const uint t = roomTx(a, roomUv(a, vec3(1.0 - b2.x - b2.y, b2)));
+            if (t == 0u) continue;
+            const uint fg = ra[a + 7u] >> 16;
+            if ((fg & 8u) != 0u && (ra[a + 3u] == 0xFFFFFFFFu || (t & 0x8000u) != 0u)) {                                  // a see-through one: what it adds to the picture
+                if (!fl && (fg & 48u) != 0u && na < 4) {
+                    const vec3 c = (v3(ra[a + 4u]) * (1.0 - b2.x - b2.y) + v3(ra[a + 5u]) * b2.x + v3(ra[a + 6u]) * b2.y) / 128.0;
+                    addC[na] = rgb5(t) * c * ((fg & 32u) != 0u ? 0.25 : 1.0); addT[na] = rayQueryGetIntersectionTEXT(q, false); na++;
+                }
+                continue;
+            }
+            rayQueryConfirmIntersectionEXT(q);
+        }
+        float far = 60000.0;
+        // nothing met: the mean tone of the sky the room stands under; without one (an opening) - what the walls of the room give on the whole, the mean of its map by the mean of its textures
+        o = vec4(rt.chr.x > 0.5 && T.sky.w > 0.5 ? T.sky.rgb : rt.chr.x > 0.5 && T.fill.w > 0.02 ? clamp(T.fill.rgb / T.fill.w / max(T.more.x, 1.0), vec3(0.0), vec3(1.0)) : vec3(0.06), 1.0);
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            const uint pi = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+            const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(q, true);
+            vec3 b = vec3(1.0 - b2.x - b2.y, b2);
+            far = rayQueryGetIntersectionTEXT(q, true);
+            const vec3 X = O + D * far;
+            if (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) == 0) {                      // the room
+                uint ti = pi + (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? uint(rt.info.z + 0.5) : 0u);
+                if (away(ti, D)) { vec2 bf; const int f = faceAt(X, D, bf); if (f >= 0) { ti = uint(f); b = vec3(1.0 - bf.x - bf.y, bf); } }
+                const uint a = ti * 8u, r = ti * 9u;
+                const vec3 e1 = rAt(r + 3u) - rAt(r), e2 = rAt(r + 6u) - rAt(r);
+                vec3 n = cross(e1, e2); const float ar = length(n); n /= max(ar, 1e-6); if (dot(n, D) > 0.0) n = -n;
+                vec3 alb = vec3(1.0); const vec3 vc = (v3(ra[a + 4u]) * b.x + v3(ra[a + 5u]) * b.y + v3(ra[a + 6u]) * b.z) / 128.0;
+                if (ra[a + 3u] != 0xFFFFFFFFu) {                                                    // its texel; far away - towards the mean colour of its texture
+                    const vec2 uv = roomUv(a, b);
+                    const uint t = roomTx(a, uv);
+                    const vec2 ua = vec2(float(ra[a] & 255u), float((ra[a] >> 8) & 255u)), ub = vec2(float(ra[a + 1u] & 255u), float((ra[a + 1u] >> 8) & 255u)) - ua, uc = vec2(float(ra[a + 2u] & 255u), float((ra[a + 2u] >> 8) & 255u)) - ua;
+                    const float dens = sqrt(abs(ub.x * uc.y - ub.y * uc.x) / max(ar, 1e-3));         // texels in a mm
+                    const float foot = (z + far) * px0 * dens / sqrt(max(abs(dot(n, D)), 0.05));     // texels in a pixel of the mirrored picture
+                    const vec3 mean = vec3(float(ra[a + 4u] >> 24), float(ra[a + 5u] >> 24), float(ra[a + 6u] >> 24)) / 255.0;
+                    alb = mix(t != 0u ? rgb5(t) : mean, mean, clamp(foot - 0.75, 0.0, 1.0));
+                }
+                vec3 c = alb * vc; const uint id0 = ra[a + 7u] & 65535u, fg = ra[a + 7u] >> 16;       // as the game has painted it (a glowing texture, a screen, a room without a map)
+                if (relit() && (fg & 64u) == 0u && ra[a + 3u] != 0xFFFFFFFFu) {
+                    uint id = id0 >= 61440u ? 0u : id0; vec3 mv = vec3(0.0);      // 27.12.2026: 61440 + - not at its place: the lamps live
+                    if (id > 4095u && id < 61440u && rt.mv[0].w > 0.5) { mv = rt.mv[int(id >> 12u)].xyz; id &= 4095u; }
+                    const ivec2 tb = ivec2(int(id & 255u) * 4, int(id >> 8u));
+                    const vec4 t0 = (id != 0u && id < 65535u) ? texelFetch(lmPoly, tb, 0) : vec4(0.0);
+                    if (t0.w > 0.5) {
+                        const vec4 t1 = texelFetch(lmPoly, tb + ivec2(1, 0), 0), t2 = texelFetch(lmPoly, tb + ivec2(2, 0), 0), t3 = texelFetch(lmPoly, tb + ivec2(3, 0), 0);
+                        const vec3 rel = X - mv - t0.xyz; const vec2 lo = vec2(t1.w, t2.w), n1 = vec2(t0.w, abs(t3.w)); vec2 at = lo + clamp(vec2(dot(rel, t1.xyz), dot(rel, t2.xyz)), vec2(0.0), n1);
+                        if (pc.par2.w > 0.5) { const uint o1 = id * 48u; at = vec2(pw[o1 + 7u], pw[o1 + 11u]) + 0.5 + (at - lo) / max(n1, vec2(1e-3)) * vec2(pw[o1 + 3u], pw[o1 + 27u]); }
+                        const vec3 E = textureLod(lmTex, at / vec2(textureSize(lmTex, 0)), 0.0).rgb * sh.u[U_LMC].y;
+                        c = alb * (clamp(E, vec3(0.0), vec3(255.0 / 128.0)) + glowAt(id, ra[a + 3u], roomUv(a, b)));
+                    } else if (sh.u[U_LMDP + 2].y > 0.5) {
+                        g_old = pc.par2.w < 0.5;                                                   // Partial: the room in the numbers of the game
+                        c = alb * ((int(sh.u[U_LMDP + 1].w + 0.5) & 512) != 0 ? tone(vc) : vec3(1.0)) * clamp(live(X, n, T.more.yzw + T.fill.rgb, false), vec3(0.0), vec3(255.0 / 128.0)); g_old = false; }
+                }
+                o.rgb = min(c, vec3(1.0));
+            } else {                                                                                // a body: as it is lit on the screen
+                const uint f = lt[pi * 4u], a = f * 13u, r = pi * 9u;
+                const vec3 A0 = lAt(r), e1 = lAt(r + 3u) - A0, e2 = lAt(r + 6u) - A0;
+                vec3 n = -normalize(cross(e1, e2)), nf = n;
+                const uint n0 = lt[pi * 4u + 1u], n1 = lt[pi * 4u + 2u], n2 = lt[pi * 4u + 3u];
+                if (n0 != 0u && n1 != 0u && n2 != 0u)
+                    n = normalize(octDec2(vec2(float((n0 - 1u) & 65535u), float((n0 - 1u) >> 16)) / 32767.0 - 1.0) * b.x + octDec2(vec2(float((n1 - 1u) & 65535u), float((n1 - 1u) >> 16)) / 32767.0 - 1.0) * b.y +
+                                  octDec2(vec2(float((n2 - 1u) & 65535u), float((n2 - 1u) >> 16)) / 32767.0 - 1.0) * b.z);
+                else if (dot(n, D) > 0.0) n = -n;
+                const bool tail = vb[a + 2u] < -500.0;                                              // a face the game does not draw this frame: its texture goes with the tail
+                vec2 uv = vec2(0.0); vec3 vc = vec3(0.0);
+                for (int k = 0; k < 3; k++) {
+                    const uint w = a + uint(k) * 13u;
+                    uv += vec2(tail ? -1000.0 - vb[w + 2u] : vb[w + 2u], vb[w + 3u]) * b[k]; vc += vec3(vb[w + 4u], vb[w + 5u], vb[w + 6u]) * b[k];
+                }
+                const int flg = int(round(vb[a + 11u])), pg = int(round(vb[a + 8u]));
+                vec3 alb = vc / 255.0;
+                const bool tex = (flg & 1) != 0 || (tail && vb[a + 7u] > 0.5);
+                if (tex) { const uint t = tx(pg, int(round(vb[a + 9u])) & 1023, int(round(vb[a + 10u])) & 511, uv); alb = t != 0u ? rgb5(t) : vec3(0.05); }
+                vec3 c;
+                if ((relit() || rt.chr.w > 0.5) && rt.chr.x > 0.5) c = alb * clamp(live(X, n, T.more.yzw + (fo[f].rgb * b.x + fo[f + 1u].rgb * b.y + fo[f + 2u].rgb * b.z), true), vec3(0.0), vec3(255.0 / 128.0));
+                else c = tex ? alb * vc / 128.0 : alb;
+                if (pc.par2.z > 2.5 && pc.par2.z < 3.5) c = alb;                                                       // a check: without light
+                o.rgb = min(c, vec3(1.0));
+            }
+        }
+        // 29.12.2026: where scenery runs past (pt_belt.inl) the picture goes into black along the way (dc_raster.frag rlFar) - the mirrored things too, by the same law; past the end of the row there is nothing but the dark. The rows of the block: 1860 rtc, 1862, 1863 rtc_
+        { const vec4 f0 = sh.u[1862], f1 = sh.u[1863];
+          if (f0.w > 0.0 && (sh.u[1860].x > 1.5 || (f1.z > 0.5 && sh.u[U_LMC].x > 0.5))) {
+              const float se = dot(rt.eye.xz, f1.xy), s = dot((O + D * far).xz, f1.xy), z1 = max(min(f1.w, abs((s > se ? f0.z : f0.y) - se)), f0.w + 4000.0);
+              o.rgb *= far < 59999.0 ? pow(1.0 - clamp((abs(s - se) - f0.w) / (z1 - f0.w), 0.0, 1.0), 1.5) : 0.0; } }
+        for (int k = 0; k < na; k++) if (addT[k] < far) o.rgb += addC[k];
+        o = vec4(pow(clamp(o.rgb, vec3(0.0), vec3(1.0)), vec3(2.2)), far / (z + far));
+        if (pc.par2.z > 0.5) {                                                                      // a check (DC_RT_REFL_SHOW): 1 how much, 2 how rough, 3 a clean mirror, bodies without light, 4 with it
+            if (pc.par2.z < 2.5) o = vec4(vec3(pow(clamp(pc.par2.z < 1.5 ? sf.gain * sf.mean * 2.0 : 1.0 - sf.r, 0.0, 1.0), 2.2)), 0.0);
+            od = vec4(0.0, 0.0, 2.0, 1.0);
+        }
+    }
+    imageStore(outR, hp, o);
+    imageStore(outD, hp, od);
+}

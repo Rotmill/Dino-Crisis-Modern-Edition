@@ -652,6 +652,45 @@
    "i": 589,
    "mark": "hide",
    "t": "q"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 0,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 1,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 0,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 2,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 0,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 3,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
   }
  ],
  "orig_cut": [],

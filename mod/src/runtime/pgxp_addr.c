@@ -388,6 +388,23 @@ int pgxp_addr_sxy_actor(void) {
     return ((s_fifo[0].bits | s_fifo[1].bits | s_fifo[2].bits) & PX_ACTOR) != 0;
 }
 
+/* 16.12.2026 (the room's lamps on the characters, gpu_vk_raster.cpp rl_chr_frame): the three precise points of the FIFO
+ * triangle - screen x, y (before the drawing offset) and depth - for a character polygon the game is about to drop as a back
+ * face (gte.cpp gte_nclip -> dcvk_chr_back_note). 0 - a slot without a precise point or depth, or a point behind a camera */
+long g_px_fp_why[5];   /* debug: 0 no FIFO match, 1 no x/y, 2 no depth, 3 behind the game camera, 4 depth under 1.5 */
+int pgxp_addr_fifo_points(uint32_t s0, uint32_t s1, uint32_t s2, float* p9) {
+    if (!g_pgxp_addr_on || !p9 || !fifo_matches(s0, s1, s2, NULL)) { g_px_fp_why[0]++; return 0; }
+    for (int k = 0; k < 3; k++) {
+        const PxCell* c = &s_fifo[k];
+        if ((c->bits & PX_XY) != PX_XY) { g_px_fp_why[1]++; return 0; }
+        if (!(c->bits & PX_ZOK)) { g_px_fp_why[2]++; return 0; }
+        if (c->bits & PX_GCBEHIND) { g_px_fp_why[3]++; return 0; }
+        if (!(c->z >= 1.5f)) { g_px_fp_why[4]++; return 0; }
+        p9[k * 3] = c->x; p9[k * 3 + 1] = c->y; p9[k * 3 + 2] = c->z;
+    }
+    return 1;
+}
+
 /* 11.12.2026 (gte.cpp, DC_NCLIP_FLICK_DBG): why the FIFO triangle has no exact area - per slot k, 4 bits from bit 4k:
  * 1 no precise x, 2 no precise y, 4 the slot's word differs from the SXY register, 8 the character pool mark; bit 12+k -
  * the slot's point is behind the camera (depth <= 0). */

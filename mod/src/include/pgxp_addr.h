@@ -169,6 +169,8 @@ void px_rebuild_from_cache(uint32_t addr, uint32_t v);
 void pgxp_addr_gte_sxy_raw(int reg, uint32_t v);   /* SXY write that bypassed the wrappers */
 int  pgxp_addr_nclip(uint32_t s0, uint32_t s1, uint32_t s2, int32_t* out);
 int  pgxp_addr_sxy_actor(void);   /* any SXY cell from the character pool (stats) */
+/* 16.12.2026: the three precise points (x, y, depth) of the SXY FIFO triangle; 0 - not all known (gte.cpp back faces) */
+int  pgxp_addr_fifo_points(uint32_t s0, uint32_t s1, uint32_t s2, float* p9);
 int  pgxp_addr_fifo_why(uint32_t s0, uint32_t s1, uint32_t s2);   /* 11.12: per slot 4 bits - no x, no y, word differs, pool */
 /* Signed sub-pixel area of the SXY FIFO triangle (native 320-space pixels); 0 = no trustworthy cells. */
 int  pgxp_addr_area(uint32_t s0, uint32_t s1, uint32_t s2, double* area);

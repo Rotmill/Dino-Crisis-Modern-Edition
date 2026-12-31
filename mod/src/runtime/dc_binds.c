@@ -27,6 +27,7 @@ static int      s_have[2][2];                                     /* своя р
 static int      s_cust[2][2][DCB_COUNT][DCB_MAX];                 /* [тип игры][устройство][действие][вход] */
 static unsigned char s_file_act[2][2][DCB_COUNT];                 /* 21.11: строка bind.* действия была в dc_user.cfg */
 static int      s_file_pend[2][2];                                /* 21.11: своя раскладка прочитана - сверить новые действия */
+static int      s_match_pend[2][2];                               /* 21.12.2026: сверить свою раскладку с шаблонами (cust_match) */
 static unsigned s_serial = 1;
 
 static int kb_1015(void) {
@@ -118,6 +119,12 @@ static int shoulder_dup(void) {
 #define ML      DCB_MOUSE(SDL_BUTTON_LEFT)
 #define MR      DCB_MOUSE(SDL_BUTTON_RIGHT)
 
+int dc_qslot_heal_off(void);
+static int pad_reload_left(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = SDL_getenv("DC_QS_PAD_RELOAD_LEFT"); v = (e && *e == '0') ? 0 : 1; }
+    return v && dc_qslot_heal_off();
+}
 /* Шаблон типа игры mode: tpl — DCB_TPL_ORIG / DCB_TPL_MODERN, dev — устройство, act — действие. */
 static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
     int n = 0;
@@ -171,8 +178,10 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
             case DCB_QW_PREV: ADD(ud ? PB(DPAD_UP) : PB(DPAD_LEFT)); break;
             case DCB_QW_NEXT: ADD(ud ? PB(DPAD_DOWN) : PB(DPAD_RIGHT)); break;
             case DCB_QW_AMMO: ADD(ud ? PB(DPAD_RIGHT) : PB(DPAD_DOWN)); break;
-            case DCB_QW_HEAL: ADD(ud ? PB(DPAD_LEFT) : PB(DPAD_UP)); break;
-            case DCB_QW_RELOAD: ADD(PB(X)); break;
+            /* 27.12.2026. His words: "add the reload on the D-pad left too when pressed. The button is free there in this layout. In addition". Free it is since the quick heal is off (02.12, dc_qslot_heal_off): with the heal on it stays with the heal.
+             * DC_QS_PAD_RELOAD_LEFT=0 - X alone, as before */
+            case DCB_QW_HEAL: if (!(ud && pad_reload_left())) ADD(ud ? PB(DPAD_LEFT) : PB(DPAD_UP)); break;
+            case DCB_QW_RELOAD: ADD(PB(X)); if (ud && pad_reload_left()) ADD(PB(DPAD_LEFT)); break;
             default: break;
             }
         }
@@ -309,7 +318,13 @@ static int tpl_get(int mode, int tpl, int dev, int act, int *o) {
     return n;
 }
 
-int dcb_layout_dev(int mode, int dev) { lay_init(); return s_layout[mode == DCB_ORIG ? 1 : 0][dev == DCB_PAD ? 1 : 0]; }
+static void cust_match(int m, int d);
+int dcb_layout_dev(int mode, int dev) {
+    lay_init();
+    const int m = mode == DCB_ORIG ? 1 : 0, d = dev == DCB_PAD ? 1 : 0;
+    cust_match(m, d);                                     /* 21.12.2026: своя, равная шаблону, - шаблон */
+    return s_layout[m][d];
+}
 int dcb_layout(int mode) { return dcb_layout_dev(mode, DCB_KB); }
 
 static const char *tpl_name(int t) { return t == DCB_TPL_ORIG ? "Original" : t == DCB_TPL_MODERN ? "Modern" : "Custom"; }
@@ -342,6 +357,7 @@ int dcb_get(int mode, int dev, int act, int *out) {
     lay_init();
     const int m = (mode == DCB_ORIG) ? 1 : 0;
     if (act < 0 || act >= DCB_COUNT || dev < 0 || dev > 1) return 0;
+    cust_match(m, dev);                                   /* 21.12.2026 */
     if (s_layout[m][dev] == DCB_TPL_CUSTOM && s_have[m][dev]) {
         cust_new_acts(m, dev);
         int n = 0;
@@ -422,6 +438,55 @@ static void cust_new_acts(int m, int d) {
     s_serial++;
 }
 
+/* ⭐ 21.12.2026 (игрок: «почему-то у меня по дефолту в моем Play_Dev стоит button layout для клавиатуры с мышью Custom. Там
+ * какая-то разница есть между Custom и Modern»): у него своя раскладка клавиатуры нашего типа с теми же клавишами, что у
+ * шаблона Modern, - когда-то правили и вернули, а своя остаётся своей и правок шаблона больше не получает. Своя раскладка, где у
+ * каждого действия ровно входы шаблона (порядок не важен), и есть этот шаблон: строка показывает его, в файл пишется он.
+ * Сверка - после чтения dc_user.cfg и после каждой правки (назначили и вернули - снова шаблон); первым - шаблон по умолчанию.
+ * DC_BIND_CUSTOM_MATCH=0 - как было */
+static int cust_match_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = SDL_getenv("DC_BIND_CUSTOM_MATCH"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int same_inputs(const int *a, const int *b) {
+    for (int k = 0; k < DCB_MAX; k++) {
+        if (!a[k]) continue;
+        int in = 0;
+        for (int j = 0; j < DCB_MAX; j++) if (b[j] == a[k]) in = 1;
+        if (!in) return 0;
+    }
+    for (int k = 0; k < DCB_MAX; k++) {
+        if (!b[k]) continue;
+        int in = 0;
+        for (int j = 0; j < DCB_MAX; j++) if (a[j] == b[k]) in = 1;
+        if (!in) return 0;
+    }
+    return 1;
+}
+static void cust_match(int m, int d) {
+    if (!s_match_pend[m][d]) return;
+    s_match_pend[m][d] = 0;
+    if (!cust_match_on() || s_layout[m][d] != DCB_TPL_CUSTOM || !s_have[m][d]) return;
+    cust_new_acts(m, d);
+    const int mode = m ? DCB_ORIG : DCB_MODERN, t0 = dcb_default_tpl(mode, d);
+    for (int i = 0; i < 2; i++) {
+        const int t = i == 0 ? t0 : (t0 == DCB_TPL_MODERN ? DCB_TPL_ORIG : DCB_TPL_MODERN);
+        int ok = 1;
+        for (int a = 0; a < DCB_COUNT && ok; a++) {
+            int c[DCB_MAX] = { 0 };
+            tpl_get(mode, t, d, a, c);
+            ok = same_inputs(c, s_cust[m][d][a]);
+        }
+        if (!ok) continue;
+        s_layout[m][d] = t; s_serial++;
+        fprintf(stderr, "binds: %s mode %s - your own layout has exactly the keys of the %s layout, so it is %s now "
+                        "(DC_BIND_CUSTOM_MATCH=0 - stays Custom)\n", m ? "original" : "modern", d ? "gamepad" : "keyboard",
+                tpl_name(t), tpl_name(t));
+        return;
+    }
+}
+
 /* правка: тип игры и устройство уходят в свою раскладку (копия шаблона, с которого начинали) */
 static int cust_begin(int m, int d) {
     lay_init();
@@ -461,6 +526,7 @@ int dcb_assign(int mode, int dev, int act, int code, int add) {
         }
     }
     s_serial++;
+    s_match_pend[m][dev] = 1;                             /* 21.12.2026: правка - сверить с шаблонами (cust_match) */
     fprintf(stderr, "binds: %s %s %s %s 0x%03X%s\n", m ? "original" : "modern", dev ? "pad" : "kb", dcb_act_key(act),
             add ? "+" : "=", code, moved >= 0 ? " (taken from another action)" : "");
     return moved;
@@ -471,6 +537,7 @@ void dcb_clear(int mode, int dev, int act) {
     const int m = cust_begin(mode == DCB_ORIG ? 1 : 0, dev);
     memset(s_cust[m][dev][act], 0, sizeof(int) * DCB_MAX);
     s_serial++;
+    s_match_pend[m][dev] = 1;                             /* 21.12.2026 */
 }
 
 /* 10.10: «Restore Defaults» — назад к шаблону этого типа игры и устройства по умолчанию (а не в копию шаблона) */
@@ -608,6 +675,7 @@ int dcb_cfg_read(const char *key, const char *val) {
         s_have[m][dev] = 1;
     }
     s_file_act[m][dev][act] = 1; s_file_pend[m][dev] = 1;    /* 21.11: строка была - новые действия сверит cust_new_acts */
+    s_match_pend[m][dev] = 1;                                /* 21.12.2026: и с шаблонами сверит cust_match */
     int *c = s_cust[m][dev][act], n = 0;
     memset(c, 0, sizeof(int) * DCB_MAX);
     const char *q = val;

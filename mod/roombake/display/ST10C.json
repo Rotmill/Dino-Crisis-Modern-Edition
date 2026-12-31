@@ -29,7 +29,7 @@
    "sig": "C34E7EDD"
   }
  },
- "made": "2026-11-08 20:01:46",
+ "made": "2026-12-29 12:13:39",
  "made_by": "DinoCrisisME Studio",
  "marks": [
   {
@@ -102,60 +102,6 @@
    "gp": "106824",
    "i": 62,
    "mark": "keep",
-   "t": "q"
-  },
-  {
-   "gp": "108604",
-   "i": 0,
-   "mark": "twin_win",
-   "t": "q"
-  },
-  {
-   "gp": "108604",
-   "i": 1,
-   "mark": "twin_win",
-   "t": "q"
-  },
-  {
-   "gp": "108604",
-   "i": 208,
-   "mark": "twin_win",
-   "t": "q"
-  },
-  {
-   "from": "twin_win",
-   "gp": "108604",
-   "i": 45,
-   "mark": "twin_lose",
-   "move": [
-    -0.0,
-    2.0,
-    -0.0
-   ],
-   "t": "q"
-  },
-  {
-   "from": "twin_win",
-   "gp": "108604",
-   "i": 62,
-   "mark": "twin_lose",
-   "move": [
-    -0.0,
-    2.0,
-    -0.0
-   ],
-   "t": "q"
-  },
-  {
-   "from": "twin_win",
-   "gp": "108604",
-   "i": 209,
-   "mark": "twin_lose",
-   "move": [
-    -0.0,
-    2.0,
-    -0.0
-   ],
    "t": "q"
   },
   {
@@ -1393,9 +1339,127 @@
    "i": 291,
    "mark": "two_sided",
    "t": "q"
+  },
+  {
+   "gp": "10001C",
+   "i": 1,
+   "mark": "pull",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 0,
+   "mark": "pull",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 3,
+   "mark": "pull",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 2,
+   "mark": "pull",
+   "move": [
+    0.0,
+    0.0,
+    2.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "108604",
+   "i": 45,
+   "mark": "push",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "108604",
+   "i": 62,
+   "mark": "push",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
+  },
+  {
+   "gp": "108604",
+   "i": 209,
+   "mark": "push",
+   "move": [
+    0.0,
+    2.0,
+    0.0
+   ],
+   "t": "q",
+   "value": 2.0
   }
  ],
- "orig_cut": [],
+ "orig_cut": [
+  {
+   "off": "D628",
+   "shape": {
+    "depth": 670,
+    "height": 1200,
+    "kind": "cylinder",
+    "on": true,
+    "width": 1910
+   },
+   "shot": 1
+  },
+  {
+   "off": "D66C",
+   "shape": {
+    "depth": 840,
+    "height": 1200,
+    "kind": "cylinder",
+    "on": true,
+    "width": 1520
+   },
+   "shot": 2
+  },
+  {
+   "off": "D6F4",
+   "shape": {
+    "depth": 670,
+    "height": 1200,
+    "kind": "cylinder",
+    "on": true,
+    "width": 1910
+   },
+   "shot": 4
+  }
+ ],
  "pieces": [
   {
    "gp": "10001C",

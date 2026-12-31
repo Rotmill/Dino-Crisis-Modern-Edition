@@ -64,7 +64,11 @@
  * и рта копии совпадают с исходником байт в байт, глаза и рот — исходные, так что точный хеш вместо «≤ 8 несовпадений»
  * ничего не теряет. Откат: DC_FACE_V3=0 — файлы v3 не читаются (файлы v2 работают как были); релиз с файлами v2 —
  * rebuild.ps1 -FacesV2. */
+#ifdef _WIN32
 #include <io.h>
+#else
+#include "dc_platform.h"   /* 17.11.2026: Linux - _findfirst/_stat64 over POSIX (dc_win32_posix.h) */
+#endif
 extern uint8_t* memory_get_ram_ptr(void);           /* memory.c — челюсть пишет вершины модели */
 
 #define F2_MAXCH 12
@@ -159,7 +163,18 @@ typedef struct {
     uint64_t hmouth[F2_MAXV]; int mhave[F2_MAXV]; uint8_t* morig[F2_MAXV];
     uint64_t jhn, jhj; uint16_t jbone; int jhave; uint8_t jorig[F2_MAXJ][6];
     long nocap;
+    /* 25.12.2026 (GitHub #43, f2_hd_tell): <id>_shape.bin as it was read; the key of the speech; what comes in 1/30 s - the state
+     * of the mouth, the emotion and its level */
+    long long smt, ssz; uint64_t skey; int hn_m, hn_emo; float hn_lev;
 } F2Char;
+/* 25.12.2026: the same face in an HD picture of a mod (gpu_vk_facehd.inl) */
+extern int  dcvk_facehd_on(void);
+extern void dcvk_facehd_shape(const char* id, const uint8_t* b, size_t n);
+extern void dcvk_facehd_begin(void);
+extern void dcvk_facehd_face(const char* id, const int* win, int ncp, const int* cp, const double* eye, const char* const* emo, const int* mouth,
+                             unsigned long long speech);
+extern void dcvk_facehd_end(void);
+extern void dcvk_facehd_off(void);
 static F2Char s_f2[F2_MAXCH];
 static int s_f2_n = 0, s_f2_on = -1, s_f2_npc = 1, s_f2_emo = 1, s_f2_talk = 1, s_f2_log = 0, s_f2_tlog = 0;
 static uint64_t s_f2_played = 0, s_f2_played_vb = 0;       /* слышимое место CD-звука и развёртка, когда оно сдвинулось */
@@ -1060,6 +1075,26 @@ static void f2_load_eyes(F2Char* c, const char* path) {
             (unsigned)c->nx * c->ny * c->nl + (unsigned)(c->nemo - 1) * c->nlev * c->enx * c->eny * c->enl, c->nemo, v0->r.rw, v0->r.rh,
             v0->r.rx, v0->r.ry, c->W, c->H, c->efmt == 3 ? "; format v3 (hashes, the original from VRAM)" : "", 10);
 }
+/* 25.12.2026: the recording the states of the mouth belong to - as face_shape.py counts it: the number of states and of clips, the steps
+ * of every clip (the same in both formats and on every disc with this recording) */
+static uint64_t f2_speech_key(const F2Char* c) {
+    const uint32_t a[2] = { c->nst, c->nclips };
+    uint64_t h = f2_fnv(F2_FNV0, (const uint8_t*)a, 8);
+    for (unsigned k = 0; k < c->nclips; k++) {
+        const uint32_t n = c->clips[k].nsteps;
+        h = f2_fnv(h, (const uint8_t*)&n, 4);
+        h = f2_fnv(h, c->clips[k].steps, (size_t)n * 4);
+    }
+    return h;
+}
+/* 25.12.2026: <id>_shape.bin - the contours, the emotions and the poses of the mouth: the frames for HD pictures of mods */
+static void f2_load_shape(F2Char* c, const char* path) {
+    char used[512]; size_t got = 0;
+    uint8_t* b = f2_read(path, used, sizeof(used), &c->smt, &c->ssz, &got);
+    if (!b) { face_stat(path, &c->smt, &c->ssz); return; }
+    dcvk_facehd_shape(c->id, b, got);
+    free(b);
+}
 static void f2_load_talk(F2Char* c, const char* path) {
     char used[512], why[160]; long long mt = 0, sz = 0; size_t got = 0;
     f2_jaw_restore(c);                                  /* вершины челюсти — исходные, пока файл перечитывается */
@@ -1077,6 +1112,7 @@ static void f2_load_talk(F2Char* c, const char* path) {
         return;
     }
     free(c->tb); c->tb = b; free(c->tdec); c->tdec = dec;
+    c->skey = f2_speech_key(c);
     f2_check_xmr(c);
     f2_map_emo(c);
     c->cur = -1; c->ncp = 0; c->pend = 0xFFFFFFFFu; c->force = 1; c->last_m = -2; c->hold_e = -1;
@@ -1107,11 +1143,13 @@ static void f2_scan(void) {
         if (!s_f2_npc && strcmp(id, "regina") != 0) continue;
         F2Char* c = f2_char(id);
         if (!c) continue;
-        char ep[600], tp[600]; long long mt, sz;
+        char ep[600], tp[600], sp[600]; long long mt, sz;
         snprintf(ep, sizeof(ep), "%s/%s", s_f2_dir, fd.name);
         snprintf(tp, sizeof(tp), "%s/%s_talk.bin", s_f2_dir, id);
         if (face_stat(ep, &mt, &sz) && (mt != c->emt || sz != c->esz)) f2_load_eyes(c, ep);
         if (s_f2_talk && c->nv && face_stat(tp, &mt, &sz) && (mt != c->tmt || sz != c->tsz)) f2_load_talk(c, tp);
+        snprintf(sp, sizeof(sp), "%s/%s_shape.bin", s_f2_dir, id);
+        if (c->nv && face_stat(sp, &mt, &sz) && (mt != c->smt || sz != c->ssz)) f2_load_shape(c, sp);   /* 25.12.2026 */
     } while (_findnext(h, &fd) == 0);
     _findclose(h);
 }
@@ -1440,6 +1478,53 @@ static int f2_dead_now(F2Char* c) {
                 slot, head, still ? "still" : "moving", quiet ? "silent" : "talking", 10);
     return c->dead = dead;
 }
+/* 25.12.2026: what the frame fi of the eyes is (f2_frame the other way round): q - dx, dy, lid, the level of the emotion; returns the
+ * emotion, 0 - calm */
+static int f2_frame_pose(const F2Char* c, int fi, double* q) {
+    const int calm = c->nx * c->ny * c->nl;
+    if (fi < calm || !c->nlev) {
+        q[0] = c->dx0 + (double)(fi % c->nx) * c->dxs; q[1] = c->dy0 + (double)(fi / c->nx % c->ny) * c->dys;
+        q[2] = c->nl > 1 ? (double)(fi / (c->nx * c->ny)) / (c->nl - 1) : 0.0; q[3] = 0.0;
+        return 0;
+    }
+    const int g = c->enx * c->eny * c->enl, k = (fi - calm) / g, r = (fi - calm) % g;
+    q[0] = c->edx0 + (double)(r % c->enx) * c->edxs; q[1] = c->edy0 + (double)(r / c->enx % c->eny) * c->edys;
+    q[2] = c->enl > 1 ? (double)(r / (c->enx * c->eny)) / (c->enl - 1) : 0.0; q[3] = c->lev[k % c->nlev];
+    return 1 + k / c->nlev;
+}
+/* ⭐ 25.12.2026 (GitHub #43 "Low res faces"): THE SAME FACE IN AN HD PICTURE OF A MOD. The frames above are texels of the game's size;
+ * the picture makes its own ones out of the same poses (gpu_vk_facehd.inl, dc_facehd.cpp). Told once a tick: where the copies of the face are,
+ * the frame of the eyes and the state of the mouth now and 1/30 s ahead - a frame takes a millisecond or two, on its own
+ * thread, so it is asked for in advance. The gaze and the blink ahead: the same step on a copy of the face, its random numbers
+ * are its own and come out the same; the mouth and the emotion ahead - as the jaw takes them (DC_JAW_LEAD) */
+static void f2_hd_tell(double t) {
+    static F2Char n;
+    if (!dcvk_facehd_on()) return;
+    dcvk_facehd_begin();
+    for (int i = 0; i < s_f2_n; i++) {
+        F2Char* c = &s_f2[i];
+        if (!c->nv || c->ncp <= 0 || c->hold_e < 0 || !c->ssz) continue;
+        int fn = c->hold_e, cp[F2_MAXCP * 4];
+        if (!c->dead) {
+            n = *c;
+            float dx = 0.f, dy = 0.f, lid = 0.f, lev = c->hn_lev; int emo = s_f2_emo ? c->hn_emo : 0;
+            for (int k = 1; k <= 2; k++) f2_eyes_step(&n, t + k / 59.94, &dx, &dy, &lid);
+            if (s_f2_sharp) f2_emo_tween(&n, t + 2 / 59.94, &emo, &lev);
+            fn = f2_frame(&n, dx, dy, lid, emo, lev);
+        }
+        for (int j = 0; j < c->ncp; j++) {
+            const int k = c->cpk[j];
+            cp[4 * j] = c->v[k].var; cp[4 * j + 1] = c->cpx[j]; cp[4 * j + 2] = c->cpy[j]; cp[4 * j + 3] = c->talk_ok && f2_tv(c, k) >= 0;
+        }
+        const FaceRect* e = &c->v[0].r; const FaceRect* m = &c->mr;
+        const int win[12] = { c->u0, c->v0, c->W, c->H, e->rx, e->ry, e->rw, e->rh, c->talk_ok ? m->rx : 0, c->talk_ok ? m->ry : 0, c->talk_ok ? m->rw : 0, c->talk_ok ? m->rh : 0 };
+        double q[8];
+        const int e0 = f2_frame_pose(c, c->hold_e, q), e1 = f2_frame_pose(c, fn, q + 4), ms[2] = { c->hold_m, c->dead ? 0 : c->hn_m };
+        const char* const nm[2] = { e0 > 0 ? c->emo[e0] : NULL, e1 > 0 ? c->emo[e1] : NULL };
+        dcvk_facehd_face(c->id, win, c->ncp, cp, q, nm, ms, c->talk_ok ? c->skey : 0);
+    }
+    dcvk_facehd_end();
+}
 static void f2_tick(void) {
     s_f2_vb++;
     if (f2_dir_changed()) {                                  /* папка лиц — новые файлы из приложения */
@@ -1504,8 +1589,9 @@ static void f2_tick(void) {
             float dx, dy, lid; f2_eyes_step(c, tq, &dx, &dy, &lid);
             int emo = 0; float lev = 0.f; st = 0;
             f2_talk_now(c, sg, frac, lead, &st, &emo, &lev);
-            uint32_t jst = st;                                   /* челюсть — по рту на DC_JAW_LEAD вперёд (вершины — со следующей проекции) */
-            if (c->jaw_ok && s_f2_jlead != 0.0) { int je = 0; float jlv = 0.f; f2_talk_now(c, sgj, fracj, lead + jlead, &jst, &je, &jlv); }
+            uint32_t jst = st; int je = emo; float jlv = lev;    /* челюсть — по рту на DC_JAW_LEAD вперёд (вершины — со следующей проекции) */
+            if (c->jaw_ok && s_f2_jlead != 0.0) f2_talk_now(c, sgj, fracj, lead + jlead, &jst, &je, &jlv);
+            c->hn_m = (int)jst; c->hn_emo = je; c->hn_lev = jlv;  /* 25.12.2026: f2_hd_tell */
             if (f2_clip_playing(c, sg) || f2_clip_playing(c, sg_now)) c->dtalk_vb = s_f2_vb;
             if (f2_dead_now(c)) { dx = dy = 0.f; lid = 1.f; emo = 0; lev = 0.f; st = 0; jst = 0; }   /* 28.09 (7): мёртв по сюжету */
             if (s_f2_onset > 0 && !c->dead) {                 /* 03.10: из покоя — только когда в звуке пошёл голос */
@@ -1593,6 +1679,7 @@ static void f2_tick(void) {
         c->last_e = fi; c->last_m = (int)st; c->force = 0;
     }
     if (s_f2_pchk) f2_page_snap();                           /* после наших записей — точка отсчёта проверки отметок */
+    f2_hd_tell(t);                                           /* 25.12.2026: HD pictures of the faces from mods */
     LARGE_INTEGER qb; QueryPerformanceCounter(&qb); s_f2_tall += qb.QuadPart - qa.QuadPart;
 }
 /* 27.09: опция «Анимация лиц» выключена (gpu.c dc_face_opt_off): всем записанным лицам — исходные глаза и рот; при
@@ -1605,6 +1692,7 @@ static void f2_off_all(void) {
         c->cur = -1; c->ncp = 0; c->pend = 0xFFFFFFFFu; c->force = 1; c->hold_e = -1; c->et_cls = -1; c->et_t0 = -1.0; c->last_e = -2; c->last_m = -2;
     }
     memset(s_f2hist, 0, sizeof(s_f2hist));
+    dcvk_facehd_off();                                   /* 25.12.2026: HD pictures of the faces - as the mod drew them */
 }
 /* сейв: исходные глаза и рты всех записанных лиц; загрузка — всё найти и переписать заново */
 static int f2_dirty(void) {

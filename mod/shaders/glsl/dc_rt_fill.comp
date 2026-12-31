@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+// 23.12.2026: THE LIGHT OF THE WALLS ON WHAT IS ALIVE. The characters took the light the room throws back as one colour for the whole room (half the mean of its
+// light map). Now every corner of a body looks around: the same fixed ways all over the sphere, each to the piece of the room it meets - its light in the baked map
+// x the colour of its texture. Under a lamp's pool on the floor the light comes from below, beside a red wall it is red, in a dark corner there is little of it. In
+// the mean over a room it is as bright as before (the share and the mean brightness of the textures are taken out). No noise: the ways are the same in every frame
+// and at every corner, each takes the light of the whole spot it stands for, and the light goes smoothly over a polygon between its corners.
+layout(local_size_x = 64) in;
+#define DC_RT_LAMPS
+#include "dc_rt_common.glsl"
+layout(binding = 0) uniform accelerationStructureEXT tlas;
+layout(binding = 1, std430) readonly buffer LP { float lp[]; };      // the corners in the room (dc_rt_live.comp)
+layout(binding = 2, std430) readonly buffer LT { uint lt[]; };       // the first vertex in the stream, the normals
+layout(binding = 3, std430) readonly buffer RA { uint ra[]; };       // the room's triangles, 8 numbers (pt_rt_room.inl DcRtTri.a)
+layout(binding = 5, std430) writeonly buffer FO { vec4 fo[]; };      // by the number of the vertex in the stream
+layout(binding = 9) uniform sampler2D lmTex;
+layout(binding = 11) uniform sampler2D lmPoly;
+layout(binding = 14, std430) readonly buffer PLW { float pw[]; };      // Full: where a polygon lies in the map of the rays (dc_rt_full.glsl Poly)
+layout(push_constant) uniform PC { uvec4 run; } pc;                  // triangles, ways over the sphere (0 - one colour, as before), solid triangles of the room
+
+vec3 rgb8(uint c) { return vec3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)) / 255.0; }
+vec3 at(uint o) { return vec3(lp[o], lp[o + 1u], lp[o + 2u]); }
+vec3 mean() { return T.fill.rgb / max(T.fill.w, 1e-4); }             // the mean light of the room's map
+bool g_back = false;                                                  // mapAt: the way met the back of a wall, its light is on the other side
+// the light of the map around the point X of polygon id - over a spot of the size s (mm)
+vec3 mapAt(uint id, vec3 X, float s, vec3 d) {
+    vec3 mv = vec3(0.0); g_back = false;
+    if (id > 4095u && id < 65535u && sh.u[U_LMMV].w > 0.5) { mv = sh.u[U_LMMV + int(id >> 12u)].xyz; id &= 4095u; }   // a piece that rides with its light
+    if (id == 0u || id >= 65535u) return mean();
+    const ivec2 tb = ivec2(int(id & 255u) * 4, int(id >> 8u));
+    const vec4 t0 = texelFetch(lmPoly, tb, 0);
+    if (!(t0.w > 0.5)) return mean();
+    const vec4 t1 = texelFetch(lmPoly, tb + ivec2(1, 0), 0), t2 = texelFetch(lmPoly, tb + ivec2(2, 0), 0), t3 = texelFetch(lmPoly, tb + ivec2(3, 0), 0);
+    g_back = t3.w >= 0.0 && dot(t3.xyz, d) > 0.0;
+    const vec3 rel = X - mv - t0.xyz;
+    vec2 lo = vec2(t1.w, t2.w), hi = lo + vec2(t0.w, abs(t3.w)), q = lo + vec2(dot(rel, t1.xyz), dot(rel, t2.xyz)), h = vec2(length(t1.xyz), length(t2.xyz)) * s * 0.5; const vec2 sz = vec2(textureSize(lmTex, 0));
+    if (pc.run.w != 0u) { const uint o = id * 48u; const vec2 a = vec2(pw[o + 7u], pw[o + 11u]) + 0.5, n = vec2(pw[o + 3u], pw[o + 27u]), k = n / max(vec2(t0.w, abs(t3.w)), vec2(1e-3)); q = a + (q - lo) * k; h *= k; lo = a; hi = a + n; }
+    vec3 e = vec3(0.0);
+    for (int j = 0; j < 9; j++) e += textureLod(lmTex, clamp(q + h * vec2(float(j % 3) - 1.0, float(j / 3) - 1.0), lo, hi) / sz, 0.0).rgb;
+    return min(e * (sh.u[U_LMC].y / 9.0), vec3(255.0 / 128.0));
+}
+void main() {
+    const uint i = gl_GlobalInvocationID.x, t = i / 3u, k = i % 3u;
+    if (t >= pc.run.x) return;
+    const uint f = lt[t * 4u];
+    if (f == 0xFFFFFFFFu) return;
+    if (pc.run.y == 0u) { fo[f + k] = vec4(T.fill.rgb, 1.0); return; }
+    const uint o = t * 9u, no = lt[t * 4u + 1u + k];
+    const vec3 A = at(o), B = at(o + 3u), Cc = at(o + 6u), P = at(o + k * 3u);
+    const vec3 fl = -cross(B - A, Cc - A);                           // the outer side is the order of the corners (rl_chr_frame)
+    const float fll = length(fl);
+    vec3 N = no != 0u ? octDec2(vec2(float((no - 1u) & 65535u), float((no - 1u) >> 16)) / 32767.0 - 1.0) : (fll > 1e-6 ? fl / fll : vec3(0.0, -1.0, 0.0));
+    const vec3 O = P + N * 12.0;
+    const int n = int(pc.run.y);
+    const float spot = sqrt(12.566371 / float(n));                   // the side of the spot of the sphere one way stands for
+    const bool ln = pc.run.w > 1u;                                    // Full without the map: what the walls throw is summed as light, its share - of the same surfaces as the room's (run.w - how much more they throw than they show)
+    // ... and by the law of the room (dc_rt_full.glsl around, whole): the glowing textures no lamp stands for, the share of the ambient the room keeps - the more open the point the more of it (T.dc[0].w,
+    // gpu_vk_rt_full.inl rtf_light), nothing from the back of a wall; then the tone of the room's materials, as on the lamps' light of this character
+    const float exl = ln ? pow(max(T.kc.w, 0.0), 2.2) : 0.0; const vec3 amb = ln ? pow(max(T.more.yzw * T.kc.rgb, vec3(0.0)), vec3(2.2)) * exl : vec3(0.0);
+    vec3 s = vec3(0.0); float sw = 0.0, open = 0.0;
+    for (int j = 0; j < n; j++) {
+        const float z = 1.0 - (2.0 * float(j) + 1.0) / float(n), rr = sqrt(max(1.0 - z * z, 0.0)), an = float(j) * 2.39996323;
+        const vec3 d = vec3(rr * cos(an), z, rr * sin(an));
+        const float w = dot(N, d);
+        if (!(w > 0.0)) continue;
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, tlas, gl_RayFlagsCullNoOpaqueEXT, 1u, O, 0.0, d, 60000.0);
+        while (rayQueryProceedEXT(q)) { }
+        vec3 e = mean();                                             // past the room's end - the mean light
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            const uint a = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) * 8u;
+            const float dist = rayQueryGetIntersectionTEXT(q, true);
+            const vec3 alb = vec3(float(ra[a + 4u] >> 24), float(ra[a + 5u] >> 24), float(ra[a + 6u] >> 24)) / 255.0;
+            e = mapAt(ra[a + 7u] & 65535u, O + d * dist, max(dist, 40.0) * spot, d);
+            if (ln) {
+                const uint fg = ra[a + 7u] >> 16; const float gl = (fg & 128u) == 0u ? T.dc[1].w * exl : 0.0;
+                if ((fg & 64u) != 0u) e = pow(alb * (rgb8(ra[a + 4u]) + rgb8(ra[a + 5u]) + rgb8(ra[a + 6u])) * (255.0 / 384.0), vec3(2.2)) * gl;
+                else e = (g_back ? vec3(0.0) : min(pow(e * alb, vec3(2.2)) * uintBitsToFloat(pc.run.w), vec3(4.0))) + ((fg & 2048u) != 0u ? pow(alb, vec3(2.2)) * (gl * 0.5) : vec3(0.0));
+                open += w * min(dist / 4000.0, 1.0);
+            } else e *= min(alb * T.more.x, vec3(3.0));
+        } else if (ln) { e = amb; open += w; }                       // out through an opening - the sky
+        s += e * w; sw += w;
+    }
+    fo[f + k] = vec4(ln ? pow(max((s + amb * (T.dc[0].w * open)) / max(sw, 1e-4), vec3(0.0)), vec3(1.0 / 2.2)) / max(T.kc.rgb, vec3(1e-3)) : s / max(sw, 1e-4) * T.fill.w, 1.0);
+}

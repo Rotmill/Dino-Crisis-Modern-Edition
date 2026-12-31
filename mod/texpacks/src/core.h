@@ -74,6 +74,13 @@ private:
 };
 
 const char* category_of(const std::string& dir, const std::string& name, bool* stream);
+// ⭐ 16.12.2026 (the game, not the studio): the game's own list of its disc's files for the next Disc::open of the import
+// (dcme_texpacks3) - "path<TAB>first sector<TAB>bytes" lines, the path with or without its first '/'; nullptr - no list (as
+// S112: the ISO directory only, and the disc is Dino Crisis only with the boot exe SLUS_009.22). disc_known_added - the files
+// the last Disc::open took from the list (its directory does not show them)
+void disc_known_files(const char* tsv);
+int disc_known_added();
+bool disc_known_on();
 extern const char* const kModCategories[];   // все подпапки mods (как у установщика), nullptr в конце
 
 // ---------------------------------------------------------------- container (.DAT) и LZSS

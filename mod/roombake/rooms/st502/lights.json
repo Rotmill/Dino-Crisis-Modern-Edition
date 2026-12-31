@@ -1,0 +1,106 @@
+{
+ "emissive": [
+  {
+   "clut": 32496,
+   "power": 0.62,
+   "rect": [
+    66,
+    65,
+    128,
+    128
+   ],
+   "round": 0,
+   "soft": 2.33,
+   "tpage": 151
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    128,
+    118,
+    118
+   ],
+   "game": 2,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -14570,
+    -2780,
+    -6030
+   ],
+   "radius": 6500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 413,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    175,
+    176,
+    176
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    123,
+    77,
+    77
+   ],
+   "length": 270,
+   "on": true,
+   "pos": [
+    16880,
+    -2980,
+    -5197
+   ],
+   "radius": 2120,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    77,
+    123,
+    77
+   ],
+   "length": 270,
+   "on": true,
+   "pos": [
+    16875,
+    -2980,
+    -6793
+   ],
+   "radius": 2120,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST502"
+}

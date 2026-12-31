@@ -1,0 +1,128 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "angle": [
+    57.0,
+    65.0
+   ],
+   "area": [
+    0,
+    0
+   ],
+   "beam": "round",
+   "color": [
+    255,
+    190,
+    87
+   ],
+   "game": 0,
+   "on": true,
+   "pos": [
+    2470,
+    -2490,
+    2280
+   ],
+   "radius": 3480,
+   "rot": [
+    90.0,
+    -1.0,
+    -24.0
+   ],
+   "soft": 17.0,
+   "strength": 860,
+   "turn": [
+    -91.0,
+    -66.0,
+    90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "color": [
+    86,
+    46,
+    93
+   ],
+   "game": 1,
+   "length": 0,
+   "on": true,
+   "pos": [
+    2160,
+    -2260,
+    150
+   ],
+   "radius": 2500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 505,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    36,
+    49,
+    56
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    -40,
+    -1540,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    -1150,
+    -2640,
+    2010
+   ],
+   "radius": 3210,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 803,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    33,
+    -2510,
+    -1830
+   ],
+   "radius": 3210,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 239,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST100"
+}

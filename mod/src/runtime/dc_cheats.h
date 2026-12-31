@@ -26,6 +26,9 @@ enum {
     /* 06.12.2026 (игрок: «health bar для противников и для Регины... Это все опции в разделе «Читы»»): шкалы здоровья - у Регины
      * в левом верхнем углу экрана, у динозавров над телом (gpu_vk_raster.cpp dcvk_hpbars_dma) */
     CH_HPBAR_REGINA, CH_HPBAR_ENEMY,
+    /* 14.12.2026 вечер (игрок: «Трупы в выпуске. Выключить, сделать пунктом в читс»): трупы на месте убийства - пункт
+     * Bodies Stay вкладки CHEATS (прежде шли без выключателя читов, только откат DC_CHEAT_CORPSES) */
+    CH_CORPSES,
     CH_COUNT
 };
 
@@ -45,6 +48,12 @@ float dc_cheats_game_speed(void);      /* 02.11: «Скорость игры» 0
                                         * выдача звука - на неё же */
 void  dc_cheats_reset(void);
 int   dc_cheats_preset_save(int slot);  /* 16.11: пресет 1..10 (08.12, было 1..5) - dc_cheats_preset<N>.cfg; 1 записан, -1 нет */
+/* 13.12.2026: game modes (dc_modes.c) - the mode's own cheats: the defaults, its author's mode.cfg, the player's changes in
+ * the mode (saves\<id>\mode_user.cfg); dc_cheats.cfg is not read or written while it is on. locked - the author's
+ * "player_cheats": false (the menu changes nothing). The end reads dc_cheats.cfg again. */
+void  dc_cheats_mode_begin(int locked);
+void  dc_cheats_mode_end(void);
+int   dc_cheats_mode_locked(void);
 int   dc_cheats_preset_load(int slot);  /* 16.11: 1 загружен, 0 пресет пуст (файла нет), -1 нет */            /* всё по умолчанию, файл - один раз */
 /* 03.11: «Выдать предмет» - полная стопка предмета id (0x10..0x23) в сумку: сколько положено, 0 - сумка полна, -1 - не в игре,
  * -2 - читы выключены; dc_cheats_give_on() - 0 при откате DC_CHEAT_GIVE=0 (строк нет) */

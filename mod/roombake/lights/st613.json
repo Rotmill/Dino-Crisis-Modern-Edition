@@ -1,0 +1,186 @@
+{
+ "auto": "Auto-light 10.11.2026: the room's light fitted to its painted light (the vertex colours; what is seen from where the player stands counts most) as real lights - the ambient, the directional ones (rescaled or off), lamps (spheres, capsules along long fixtures, spots down from the ceiling) with the studio's lit view formula; the game bakes them into the room with shadows (relight). The game's table records are reused (moved, recoloured), the ones not needed are off; the game lights the characters from its own table as before. v3 (10.11 evening): a lamp with a fixture within 1500 has the colour of that fixture's glowing texture, else a lamp at a table record - that record's colour, a lamp of its own - the nearest fixture's (else table lamp's) within its reach, else white; only the strengths and the ambient's colour are fitted.",
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    128,
+    100,
+    50
+   ],
+   "game": 0,
+   "length": 0,
+   "on": true,
+   "pos": [
+    7500,
+    -4000,
+    10000
+   ],
+   "radius": 10000,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 848,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    100,
+    50
+   ],
+   "game": 1,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -7500,
+    -4000,
+    10000
+   ],
+   "radius": 10000,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 987,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    100,
+    50
+   ],
+   "game": 2,
+   "length": 0,
+   "on": true,
+   "pos": [
+    7500,
+    -4000,
+    -10000
+   ],
+   "radius": 10000,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 1077,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    100,
+    50
+   ],
+   "game": 3,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -7500,
+    -4000,
+    -10000
+   ],
+   "radius": 10000,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 939,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    56,
+    59,
+    67
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    3,
+    4,
+    5
+   ],
+   "dir": [
+    0,
+    -1630,
+    0
+   ],
+   "game": "dir1",
+   "on": true,
+   "pos": [
+    1200,
+    -2800,
+    0
+   ],
+   "type": "directional"
+  },
+  {
+   "color": [
+    128,
+    100,
+    50
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    -10234,
+    -7300,
+    9650
+   ],
+   "radius": 6500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 1691,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    100,
+    50
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    -14734,
+    -4600,
+    -3850
+   ],
+   "radius": 15000,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 294,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "made": "2026-11-10 17:06:59",
+ "made_by": "DinoCrisisME auto-light",
+ "room": "ST613"
+}

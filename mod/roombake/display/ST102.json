@@ -1742,6 +1742,32 @@
    "modes": "both",
    "shots": [],
    "t": "t"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 92,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 137,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 93,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 138,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
   }
  ],
  "orig_cut": [],

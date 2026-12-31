@@ -1,0 +1,287 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    76,
+    76,
+    76
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    77,
+    123,
+    77
+   ],
+   "length": 270,
+   "on": true,
+   "pos": [
+    -12880,
+    -1450,
+    3500
+   ],
+   "radius": 2120,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    92,
+    120,
+    117
+   ],
+   "length": 660,
+   "on": true,
+   "pos": [
+    -1600,
+    -2100,
+    -5500
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 70,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 660,
+   "on": true,
+   "pos": [
+    11410,
+    -2100,
+    5510
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 70,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 660,
+   "on": true,
+   "pos": [
+    -8970,
+    -2080,
+    4050
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 70,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 789,
+   "on": true,
+   "pos": [
+    -4467,
+    -210,
+    -3960
+   ],
+   "radius": 3480,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 1251,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 789,
+   "on": true,
+   "pos": [
+    -8470,
+    -210,
+    -3960
+   ],
+   "radius": 3480,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 1251,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 789,
+   "on": true,
+   "pos": [
+    -4410,
+    -210,
+    -6990
+   ],
+   "radius": 3480,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 1251,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 789,
+   "on": true,
+   "pos": [
+    -8413,
+    -210,
+    -6990
+   ],
+   "radius": 3480,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 1251,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 789,
+   "on": true,
+   "pos": [
+    -10590,
+    -210,
+    -2550
+   ],
+   "radius": 3480,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 1251,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "length": 789,
+   "on": true,
+   "pos": [
+    -12960,
+    -210,
+    -4490
+   ],
+   "radius": 3480,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 1251,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    4.0,
+    13.0
+   ],
+   "area": [
+    24500,
+    3330
+   ],
+   "beam": "rect",
+   "color": [
+    81,
+    86,
+    87
+   ],
+   "on": true,
+   "pos": [
+    -750,
+    -3510,
+    5500
+   ],
+   "radius": 14500,
+   "rot": [
+    90.0,
+    0.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 2048,
+   "turn": [
+    0.0,
+    -90.0,
+    0.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "room": "ST301"
+}

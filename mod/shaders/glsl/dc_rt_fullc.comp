@@ -1,0 +1,88 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+// 23.12.2026: FULL - every pixel gets all the places of the 4 x 4 square back (as dc_rt_filter.comp), then the light thrown by the walls and the tone of its own polygon are laid on:
+// the whole light of the point, times its texel in the raster (dc_raster.frag)
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#define DC_RT_LAMPS
+#include "dc_rt_common.glsl"
+#include "dc_rt_lamps.glsl"
+#include "dc_rt_full.glsl"
+#include "dc_rt_scale.glsl"
+layout(binding = 20) uniform sampler2D in0;
+layout(binding = 21) uniform usampler2D in1;
+layout(binding = 22, rgba16f) writeonly uniform image2D res;
+layout(binding = 42) uniform usampler2D c1;                          // the cells: dc_rt_full.comp raw1
+layout(binding = 31) uniform sampler2D iM;                           // dc_rt_scale.comp: the mean light of a cell of 2 x 2; a < 0 - none
+layout(binding = 33) uniform sampler2D iT;                           // ... what comes from the room to a thing without a patch
+layout(binding = 35) uniform sampler2D iS;                           // ... 1 - the light steps here
+layout(binding = 43) uniform sampler2D sF;                           // 27.12.2026: the thrown light as it was shown before new polygons came, less the one now; b.z - how much of it is still there
+bool stepNear(ivec2 c) {                                             // in the 3 x 3 cells round this one
+    const vec2 k = 1.0 / vec2(textureSize(iS, 0)); vec4 m = vec4(0.0);
+    for (int j = 0; j < 4; j++) m = max(m, textureGather(iS, vec2(c + ivec2(j & 1, j >> 1)) * k));
+    return max(max(m.x, m.y), max(m.z, m.w)) > 0.5;
+}
+// 27.12.2026. A THING THAT IS NOT AT ITS PLACE (turned, or one too many of them): the light that comes to it - by the rays, the tone - that of its own polygon of the map (0xF000 | its number, pt_renderer.c rl_law_rays): so it does not change where it
+// stops and where it starts. The corners - of its own triangle under the point (DcRtTri.a[7] bit 28 - the second half of a quad, 1 3 2)
+vec3 toneOn(vec3 P, vec3 N, uint t) {
+    uint at = t; float bd = 12.0; vec2 bc = vec2(-1.0);
+    rayQueryEXT q; rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoOpaqueEXT, M_ROOM, P + N * 40.0, 0.0, -N, 80.0);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint i = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + (rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1 ? uint(rt.info.z + 0.5) : 0u);
+        const float d = abs(rayQueryGetIntersectionTEXT(q, false) - 40.0);
+        if (d < bd && knownOf(ra[i * 8u + 7u] & 65535u) != 0u) { bd = d; at = i; bc = rayQueryGetIntersectionBarycentricsEXT(q, false); }
+    }
+    const uint r = at * 9u, a7 = ra[at * 8u + 7u]; const vec3 w = bc.x >= 0.0 ? vec3(1.0 - bc.x - bc.y, bc) : triNear(P, rAt(r), rAt(r + 3u), rAt(r + 6u));
+    return toneAt(knownOf(a7 & 65535u), ((a7 >> 28) & 1u) != 0u ? vec4(0.0, w.x, w.z, w.y) : vec4(w, 0.0));
+}
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy), sz = ivec2(rt.size.xy);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+    const uvec2 g = texelFetch(gBuf, px, 0).xy; const uint bits = g.y >> 24;
+    vec4 o = vec4(0.0);
+    if ((bits & G_ON) != 0u && (bits & G_CHAR) == 0u) {
+        const float z = uintBitsToFloat(g.x); const vec3 P = gRoom(px, z), N = gDec(g.y);
+        const float tol = 1.5 + z * 0.0015;
+        vec4 a = vec4(0.0), th = vec4(0.0); float hid = 0.0, ws = 0.0, tw = 0.0; uint ti = 0u; int far = 99;
+        vec3 mv; uint id = idAt(px, mv);
+        if (pc.b.y > 0.5 && !stepNear(px / 2)) {                      // the light is even here: from the four cells round the pixel that lie on its flat
+            const Flat f = flatAt(px, g); const ivec2 b = (px - 1) >> 1, cn = cellN(); const vec2 fr = (vec2(px - b * 2) - 0.5) * 0.5; float best = 0.0;
+            for (int k = 0; k < 16 && (k < 4 || k > 4 || ws <= 0.0); k++) {
+                const ivec2 o_ = NEAR[k], d = b + o_; if (any(lessThan(d, ivec2(0))) || any(greaterThanEqual(d, cn))) continue;
+                if (!onFlat(f, cellPx(d), texelFetch(cG, d, 0).xy)) continue;
+                const float w = k < 4 ? (o_.x == 0 ? 1.0 - fr.x : fr.x) * (o_.y == 0 ? 1.0 - fr.y : fr.y) : k < 12 ? 1.0 : 0.5; a += texelFetch(iM, d, 0) * w; ws += w;
+                if (id != 0u) continue;
+                const vec4 t = texelFetch(iT, d, 0); if (t.a > 0.0) { th += vec4(t.rgb, t.a - 1.0) * w; tw += w; }
+                if (w > best) { const uint r = texelFetch(c1, d, 0).x; if (r != 0u) { ti = r; best = w; } }
+            }
+        }
+        if (ws <= 0.0) for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+            const ivec2 q = px + ivec2(x, y);
+            if (q.x < 0 || q.y < 0 || q.x >= sz.x || q.y >= sz.y) continue;
+            const uvec2 h = texelFetch(gBuf, q, 0).xy;
+            if ((((h.y >> 24) ^ bits) & (G_ON | G_CHAR)) != 0u) continue;
+            if (h.y != g.y && dot(gDec(h.y), N) < 0.9) continue;
+            if (abs(dot(gRoom(q, uintBitsToFloat(h.x)) - P, N)) > tol) continue;
+            const uvec4 r = texelFetch(in1, q, 0); if (pc.b.y > 0.5 && r.y != stamp()) continue;                       // no rays there in this picture
+            const float w = (abs(x) == 2 ? 0.5 : 1.0) * (abs(y) == 2 ? 0.5 : 1.0);
+            a += texelFetch(in0, q, 0) * w; hid += uintBitsToFloat(r.y) * w; ws += w;
+            if (r.w != 0u) { const vec2 e = unpackHalf2x16(r.z), f = unpackHalf2x16(r.w); th += vec4(e, f.x, f.y - 1.0) * w; tw += w; }
+            if (r.x != 0u && x * x + y * y < far) { ti = r.x; far = x * x + y * y; }                       // its own triangle; at an edge it may have none - the nearest point's of the same plane
+        }
+        if (pc.b.w < -0.5) { const bool st = stepNear(px / 2); imageStore(res, px, vec4(st ? vec3(1.6, 0.2, 0.1) : ws > 0.0 && texelFetch(in1, px, 0).y == stamp() && any(notEqual(cellPx(px / 2), px)) ? vec3(0.1, 0.4, 1.8) : vec3(0.25), 1.0)); return; }      // a check: DC_RT_SCALE_SHOW - red: the edges of the shadows, blue: a point with rays of its own
+        a /= max(ws, 1e-4); hid /= max(ws, 1e-4);
+        if (id == 0u) { mv = vec3(0.0); if (ti != 0u) id = polyOf(ra[(ti - 1u) * 8u + 7u] & 65535u, mv); }
+        vec4 X = id != 0u ? textureLod(sX, mapAt(id, P - mv) / vec2(textureSize(sX, 0)), 0.0) : tw > 0.0 ? th / tw : lin_() ? vec4(tn[FILL_AT + 1u].rgb * 0.5, 1.0) : vec4(toLin(T.fill.rgb * T.kc.rgb), 1.0);
+        if (id != 0u && pc.b.z > 0.001) { const vec4 f = textureLod(sF, mapAt(id, P - mv) / vec2(textureSize(sF, 0)), 0.0) * pc.b.z; X = vec4(max(X.rgb + f.rgb, vec3(0.0)), clamp(X.a + f.a, 0.0, 1.0)); }
+        const vec3 W = whole(a.rgb, hid, X, a.a);
+        const bool kt = id == 0u && ti != 0u && knownOf(ra[(ti - 1u) * 8u + 7u] & 65535u) != 0u;
+        const vec3 E = id != 0u ? W * toneAt(id, cornersAt(id, P - mv)) : kt ? W * toneOn(P, N, ti - 1u) : W / max(T.kc.rgb, vec3(1e-3));      // a thing without a patch in the map: the tone of the room (rlObjLit), its paint - in the raster
+        const float dir = lin_() ? clamp(lum3(a.rgb) / max(lum3(a.rgb + (X.rgb + ambOf(X.a)) * a.a), 1e-5), 0.0, 1.0) : clamp(lum3(a.rgb) / max(lum3(W), 1e-4), 0.0, 1.0);                                  // the part of the lamps in it: the baked shade of the corners falls on them less (dc_raster.frag)
+        o = vec4(min(E, vec3(lin_() ? 8.0 : 255.0 / 128.0)), (id != 0u || kt ? 2.0 : 1.0) + 0.9 * dir);
+    }
+    else if ((bits & G_CHAR) != 0u && lin_()) o = vec4(vec3(tn[FILL_AT].x), 0.25);                             // a character: the exposure (dc_raster.frag rlChrLit)
+    imageStore(res, px, o);
+}

@@ -36,6 +36,17 @@ public class Setup : Form
     TextBox discBox, pathBox, fwUrlBox, fwZipBox;
     Button discBtn, pathBtn, goBtn, closeBtn, fwCopyBtn, fwZipBtn;
     CheckBox fwBox, autoBox, lnkBox;
+    // 28.12.2026 (the player: "the DLSS download in the setup, the same as with the recompiler"; "the player chooses what to
+    // download: FSR for AMD, DLSS for NVIDIA, or both"): NVIDIA DLSS and AMD FSR - the same rows as the recompiler's: ticked -
+    // setup downloads it from its maker, not ticked - the file the player downloaded himself, or without it
+    class UpRow
+    {
+        public string Arg, Url, Files;
+        public Func<string, string> Of;            // the texts are written for NVIDIA DLSS once; AMD FSR's names put into them
+        public CheckBox Box; public Label Lbl; public TextBox UrlBox, FileBox; public Button CopyBtn, FileBtn;
+        public string Path { get { return Box.Checked ? "" : FileBox.Text.Trim().Trim('"'); } }
+    }
+    UpRow dlss, fsr;
     ComboBox langBox;
     ProgressBar bar;
     RichTextBox log;
@@ -67,6 +78,9 @@ public class Setup : Form
     // The framework is pinned to one commit: the mod's patch is built against
     // exactly this tree and will refuse to apply to any other.
     const string FW_URL = "https://github.com/mstan/psxrecomp/archive/f69b2dde99813a54cdc9287dd83f7c7fd035b32d.zip";
+    // 28.12.2026: the same versions as in dcme_install.py; the licences lie at the same addresses
+    const string DLSS_URL = "https://github.com/NVIDIA/DLSS/raw/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll";
+    const string FSR_URL = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin";
     // 10.10.2026: the C++ compiler is the one program setup cannot carry (Microsoft does not allow handing it out); this
     // is its page, for installing it by hand
     const string MSVC_URL = "https://visualstudio.microsoft.com/visual-cpp-build-tools/";
@@ -94,6 +108,12 @@ public class Setup : Form
         "Компилятор C++ ещё не установлен.\n\n" +
         "Поставь его по адресу в окне (набор «Разработка классических приложений на C++») " +
         "или поставь галочку «Поставить автоматически».";
+    const string DLSS_EN = "Download NVIDIA DLSS from the address below";
+    const string DLSS_RU = "Скачать NVIDIA DLSS по адресу ниже";
+    const string DLFILE_EN = "The NVIDIA DLSS file you downloaded (.dll or .zip)";
+    const string DLFILE_RU = "Скачанный файл NVIDIA DLSS (.dll или .zip)";
+    const string DLNONE_EN = "There is no NVIDIA DLSS file at this path. Point at nvngx_dlss.dll or the .zip with it, or clear the field.";
+    const string DLNONE_RU = "По этому пути нет файла NVIDIA DLSS. Укажи nvngx_dlss.dll или .zip с ним - или очисти поле.";
     const string AUTO_EN = "Install automatically (about 3 GB), accepting the Microsoft licence";
     const string AUTO_RU = "Поставить автоматически (около 3 ГБ) и принять лицензию Microsoft";
     const string MSVC_EN = "C++ compiler (Microsoft Visual Studio Build Tools)";
@@ -301,6 +321,28 @@ public class Setup : Form
 { "Install to:", new[]{ "Installieren nach:", "Instalar en:", "Installer dans :", "Instalar em:", "インストール先:", "安装到：",
   "Installa in:", "التثبيت في:" } },
 { "Browse...", new[]{ "Durchsuchen…", "Examinar…", "Parcourir…", "Procurar…", "参照…", "浏览…", "Sfoglia…", "استعراض..." } },
+{ DLSS_EN, new[]{
+  "NVIDIA DLSS von der Adresse unten laden", "Descargar NVIDIA DLSS de la dirección de abajo",
+  "Télécharger NVIDIA DLSS à l'adresse ci-dessous", "Baixar o NVIDIA DLSS do endereço abaixo",
+  "NVIDIA DLSS を下のアドレスからダウンロード", "从下方地址下载 NVIDIA DLSS", "Scarica NVIDIA DLSS dall'indirizzo qui sotto",
+  "قم بتنزيل NVIDIA DLSS من العنوان أدناه" } },
+{ "Downloaded file:", new[]{
+  "Geladene Datei:", "Archivo descargado:", "Fichier téléchargé :", "Arquivo baixado:", "ダウンロード済みのファイル:", "已下载的文件：",
+  "File scaricato:", "الملف الذي قمت بتنزيله:" } },
+{ DLFILE_EN, new[]{
+  "Die geladene NVIDIA-DLSS-Datei (.dll oder .zip)", "El archivo NVIDIA DLSS que descargaste (.dll o .zip)",
+  "Le fichier NVIDIA DLSS téléchargé (.dll ou .zip)", "O arquivo NVIDIA DLSS que você baixou (.dll ou .zip)",
+  "ダウンロードした NVIDIA DLSS のファイル（.dll または .zip）", "你下载的 NVIDIA DLSS 文件（.dll 或 .zip）",
+  "Il file NVIDIA DLSS che hai scaricato (.dll o .zip)", "ملف NVIDIA DLSS الذي قمت بتنزيله (.dll أو .zip)" } },
+{ DLNONE_EN, new[]{
+  "Unter diesem Pfad ist keine NVIDIA-DLSS-Datei. Wähle nvngx_dlss.dll oder die .zip damit - oder leere das Feld.",
+  "No hay ningún archivo NVIDIA DLSS en esa ruta. Indica nvngx_dlss.dll o el .zip que lo contiene, o vacía el campo.",
+  "Aucun fichier NVIDIA DLSS à cet emplacement. Indique nvngx_dlss.dll ou le .zip qui le contient, ou vide le champ.",
+  "Não há arquivo NVIDIA DLSS nesse caminho. Aponte para nvngx_dlss.dll ou o .zip com ele, ou limpe o campo.",
+  "このパスに NVIDIA DLSS のファイルがありません。nvngx_dlss.dll かそれを含む .zip を指定するか、欄を空にしてください。",
+  "该路径没有 NVIDIA DLSS 文件。请指定 nvngx_dlss.dll 或包含它的 .zip，或清空该栏。",
+  "In questo percorso non c'è alcun file NVIDIA DLSS. Indica nvngx_dlss.dll o lo .zip che lo contiene, oppure svuota il campo.",
+  "لا يوجد ملف NVIDIA DLSS في هذا المسار. حدد nvngx_dlss.dll أو ملف zip الذي يحتويه، أو أفرغ الحقل." } },
 { "Copy", new[]{ "Kopieren", "Copiar", "Copier", "Copiar", "コピー", "复制", "Copia", "نسخ" } },
 { "Downloaded .zip:", new[]{
   "Geladene .zip:", "Archivo .zip descargado:", "Fichier .zip téléchargé :",
@@ -522,7 +564,7 @@ public class Setup : Form
 
     public Setup()
     {
-        ClientSize = new Size(740, 682);
+        ClientSize = new Size(740, 787);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -550,10 +592,10 @@ public class Setup : Form
         Controls.Add(langBox);
         langLbl = MakeLabel("", 610, 14, 130, 16, true);
 
-        discLbl = MakeLabel("", 20, 60, 600, 26);
+        discLbl = MakeLabel("", 20, 56, 600, 26);
         MakeKeyLabel(discLbl);
-        discBox = MakeBox(20, 88, 600);
-        discBtn = MakeButton("", 630, 87, 90, 25);
+        discBox = MakeBox(20, 83, 600);
+        discBtn = MakeButton("", 630, 82, 90, 25);
         discBtn.Click += (s, e) => {
             using (var d = new OpenFileDialog()) {
                 d.Title  = S("Dino Crisis disc image - Track 1 (.bin) or its .cue",
@@ -564,14 +606,15 @@ public class Setup : Form
             }
         };
         // 08.10.2026: what the chosen image is - right under the field, before anything is installed
-        verLbl = MakeLabel("", 20, 114, 700, 32, true);   /* два ряда: список образов растёт */
+        verLbl = MakeLabel("", 20, 109, 700, 32, true);   /* два ряда: список образов растёт */
         discBox.TextChanged += (s, e) => DetectDisc();
 
-        pathLbl = MakeLabel("", 20, 154, 600, 26);
+        pathLbl = MakeLabel("", 20, 146, 600, 26);
         MakeKeyLabel(pathLbl);
-        pathBox = MakeBox(20, 182, 600);
-        pathBox.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games\\DinoCrisisME");
-        pathBtn = MakeButton("", 630, 181, 90, 25);
+        pathBox = MakeBox(20, 173, 600);
+        pathBox.Text = DefaultPath(Path.GetDirectoryName(Application.ExecutablePath),
+                                   Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games\\DinoCrisisME"));
+        pathBtn = MakeButton("", 630, 172, 90, 25);
         pathBtn.Click += (s, e) => {
             using (var d = new FolderBrowserDialog()) {
                 d.Description = S("Where to install Dino Crisis ME", "Куда установить Dino Crisis ME");
@@ -582,20 +625,20 @@ public class Setup : Form
         // Recompiler framework: setup can fetch it, or the user can download the
         // archive himself and point at the file. The address stays visible and
         // selectable either way - it is somebody else's work, not ours.
-        fwBox = MakeCheck(20, 216, 700, true);
+        fwBox = MakeCheck(20, 208, 700, true);
         fwBox.CheckedChanged += (s, e) => UpdateFwRow();
 
-        fwUrlBox = MakeBox(20, 242, 600);
+        fwUrlBox = MakeBox(20, 233, 600);
         fwUrlBox.ReadOnly = true;
         fwUrlBox.Text = FW_URL;
-        fwCopyBtn = MakeButton("", 630, 241, 90, 25);
+        fwCopyBtn = MakeButton("", 630, 232, 90, 25);
         fwCopyBtn.Click += (s, e) => {
             try { Clipboard.SetText(FW_URL); status.Text = S("Link copied.", "Ссылка скопирована."); } catch { }
         };
 
-        fwZipLbl = MakeLabel("", 20, 276, 145, 18, true);
-        fwZipBox = MakeBox(170, 272, 450);
-        fwZipBtn = MakeButton("", 630, 271, 90, 25);
+        fwZipLbl = MakeLabel("", 20, 265, 145, 18, true);
+        fwZipBox = MakeBox(170, 261, 450);
+        fwZipBtn = MakeButton("", 630, 260, 90, 25);
         fwZipBtn.Click += (s, e) => {
             using (var d = new OpenFileDialog()) {
                 d.Title  = S("The psxrecomp archive you downloaded", "Скачанный архив psxrecomp");
@@ -607,17 +650,24 @@ public class Setup : Form
         // 10.10.2026 (player): the "uninstall the build tools afterwards" box is gone - what setup carries is deleted with
         // its temp folder by itself, and the C++ compiler is the player's to keep or remove (dcme_install.py -RemoveTools
         // still does it from the command line)
-        lnkBox  = MakeCheck(20, 306, 700, true);
+        // 28.12.2026: NVIDIA DLSS and AMD FSR - the same rows as the recompiler's, but not ticked: each is for the cards of its
+        // maker and under its maker's licence
+        dlss = MakeUpRow(292, "Dlss", DLSS_URL, "nvngx_dlss.dll", t => t);
+        fsr = MakeUpRow(376, "Fsr", FSR_URL, "amd_fidelityfx_*_vk.dll",
+                        t => t.Replace("NVIDIA DLSS", "AMD FSR").Replace("NVIDIA-DLSS", "AMD-FSR")
+                              .Replace("nvngx_dlss.dll", "amd_fidelityfx_upscaler_vk.dll"));
 
-        goBtn = MakeButton("", 20, 334, 150, 32);
+        lnkBox  = MakeCheck(20, 459, 700, true);
+
+        goBtn = MakeButton("", 20, 487, 150, 32);
         goBtn.BackColor = Color.FromArgb(0, 100, 60);
         goBtn.Click += OnInstall;
 
-        closeBtn = MakeButton("", 180, 334, 100, 32);
+        closeBtn = MakeButton("", 180, 487, 100, 32);
         closeBtn.Click += (s, e) => Close();
 
         bar = new ProgressBar();
-        bar.Location = new Point(300, 338);
+        bar.Location = new Point(300, 491);
         bar.Size = new Size(420, 24);
         bar.Maximum = 14;
         Controls.Add(bar);
@@ -644,14 +694,14 @@ public class Setup : Form
         tip.ToolTipIcon = ToolTipIcon.Info;
         buildHelp.Click += (s, e) => tip.Show(tip.GetToolTip(buildHelp), buildHelp, 22, 0, 30000);
 
-        AddTool("msvc", 20, 380);
-        autoBox = MakeCheck(44, 402, 676, true);
+        AddTool("msvc", 20, 533);
+        autoBox = MakeCheck(44, 555, 676, true);
         autoBox.AutoSize = true;          // ширина по тексту: «?» встаёт сразу за ним (PlaceHelp)
         autoBox.CheckedChanged += (s, e) => ShowTools();
-        msvcUrlBox = MakeBox(44, 428, 576);
+        msvcUrlBox = MakeBox(44, 581, 576);
         msvcUrlBox.ReadOnly = true;
         msvcUrlBox.Text = MSVC_URL;
-        msvcCopyBtn = MakeButton("", 630, 427, 90, 25);
+        msvcCopyBtn = MakeButton("", 630, 580, 90, 25);
         msvcCopyBtn.Click += (s, e) => {
             try { Clipboard.SetText(MSVC_URL); status.Text = S("Link copied.", "Ссылка скопирована."); } catch { }
         };
@@ -667,8 +717,8 @@ public class Setup : Form
         Load += (s, e) => FitToScreen();
 
         log = new RichTextBox();
-        log.Location = new Point(20, 464);
-        log.Size = new Size(700, 160);
+        log.Location = new Point(20, 617);
+        log.Size = new Size(700, 112);
         log.ReadOnly = true;
         log.BackColor = Color.FromArgb(18, 18, 20);
         log.ForeColor = FG;
@@ -676,10 +726,10 @@ public class Setup : Form
         log.BorderStyle = BorderStyle.FixedSingle;
         Controls.Add(log);
 
-        status = MakeLabel("", 20, 630, 700, 18, true);
+        status = MakeLabel("", 20, 735, 700, 18, true);
         if (oldWin) status.ForeColor = WARNC;
         // 08.10.2026 (licence audit): a fan mod - Capcom has nothing to do with it
-        noteLbl = MakeLabel("", 20, 650, 700, 30, true);
+        noteLbl = MakeLabel("", 20, 755, 700, 30, true);
         noteLbl.Font = new Font("Segoe UI", 8.25f);
 
         // 10.10.2026 (player: "let us try the free compiler, so nobody downloads Visual Studio Build Tools"): when the
@@ -692,7 +742,7 @@ public class Setup : Form
             foreach (Control c in new Control[] { tools["msvc"].Icon, tools["msvc"].Name, tools["msvc"].State, autoBox,
                                                   msvcUrlBox, msvcCopyBtn, buildHelp })
                 c.Visible = false;
-            const int up = 84;                 // the compiler block: 380 -> 464
+            const int up = 84;                 // the compiler block: 533 -> 617
             log.Top -= up; status.Top -= up; noteLbl.Top -= up;
             ClientSize = new Size(ClientSize.Width, ClientSize.Height - up);
         }
@@ -732,6 +782,7 @@ public class Setup : Form
         ShowTools();
         lnkBox.Text  = S("Create a desktop shortcut", "Создать ярлык на рабочем столе");
         langLbl.Text  = S("Installer language", "Язык установщика");
+        langLbl.Width = Math.Max(110, langLbl.PreferredWidth); langLbl.Left = Math.Min(610, 720 - langLbl.Width);      // 28.12.2026: a longer one (French) begins further left, it lost its last letter
         goBtn.Text    = S("Install", "Установить");
         closeBtn.Text = S("Close", "Закрыть");
         if (proc == null) status.Text = oldWin ? S(OLDWIN_EN, OLDWIN_RU) : S("Ready to install.", "Готов к установке.");
@@ -739,6 +790,27 @@ public class Setup : Form
                          "Любительский мод: Capcom его не делала и не одобряла. Dino Crisis принадлежит Capcom, нужен свой образ диска.");
         ShowDetect();
         UpdateFwRow();
+        ShowUpRow(dlss);
+        ShowUpRow(fsr);
+    }
+
+    const int MAXPATH = 95;            // of the install folder: OnInstall
+
+    // 28.12.2026 (the player: "the path to install to is by default where the setup itself lies"): the folder DinoCrisisME next
+    // to the setup. Not the setup's own folder: in Downloads the game's files would lie among all the others, and the game is
+    // removed by deleting its folder. Where the game already is, there the update goes: into the setup's folder, next to
+    // it, or into the place the setups before 1.09 offered (old). The old place also when the setup's folder cannot hold the
+    // game: started out of an archive (a temp folder, deleted after), a network folder, a path too long for the build.
+    static string DefaultPath(string here, string old)
+    {
+        try {
+            string own = Path.Combine(here, "DinoCrisisME");
+            foreach (string p in new[] { here, own, old })
+                if (File.Exists(Path.Combine(p, "DinoCrisisME.exe"))) return p;
+            bool temp = (here + "\\").IndexOf("\\Temp\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        (here + "\\").StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase);
+            return temp || here.StartsWith("\\\\") || own.Length > MAXPATH ? old : own;
+        } catch { return old; }
     }
 
     // The address is always readable: it is where the framework comes from. Only
@@ -751,6 +823,45 @@ public class Setup : Form
         fwZipBtn.Enabled = manual;
         fwZipBox.ForeColor = manual ? FG : DIM;
         fwUrlBox.ForeColor = manual ? DIM : FG;
+    }
+
+    // NVIDIA DLSS, AMD FSR: ticked - setup downloads it from the address; not ticked - the file the player downloaded, and with
+    // an empty field the game is set up without it
+    UpRow MakeUpRow(int y, string arg, string url, string files, Func<string, string> of)
+    {
+        var r = new UpRow { Arg = arg, Url = url, Files = files, Of = of };
+        r.Box = MakeCheck(20, y, 600, false);
+        r.Box.CheckedChanged += (s, e) => ShowUpRow(r);
+        r.UrlBox = MakeBox(20, y + 25, 600);
+        r.UrlBox.ReadOnly = true;
+        r.UrlBox.Text = r.Url;
+        r.CopyBtn = MakeButton("", 630, y + 24, 90, 25);
+        r.CopyBtn.Click += (s, e) => {
+            try { Clipboard.SetText(r.Url); status.Text = S("Link copied.", "Ссылка скопирована."); } catch { }
+        };
+        r.Lbl = MakeLabel("", 20, y + 57, 145, 18, true);
+        r.FileBox = MakeBox(170, y + 53, 450);
+        r.FileBtn = MakeButton("", 630, y + 52, 90, 25);
+        r.FileBtn.Click += (s, e) => {
+            using (var d = new OpenFileDialog()) {
+                d.Title  = r.Of(S(DLFILE_EN, DLFILE_RU));
+                d.Filter = r.Of("NVIDIA DLSS") + " (" + r.Files + ", *.zip)|" + r.Files + ";*.zip|*.*|*.*";
+                if (d.ShowDialog() == DialogResult.OK) r.FileBox.Text = d.FileName;
+            }
+        };
+        return r;
+    }
+
+    void ShowUpRow(UpRow r)
+    {
+        r.Box.Text = r.Of(S(DLSS_EN, DLSS_RU));
+        r.CopyBtn.Text = S("Copy", "Копировать");
+        r.Lbl.Text = S("Downloaded file:", "Скачанный файл:");
+        r.FileBtn.Text = S("Browse...", "Обзор…");
+        bool manual = !r.Box.Checked;
+        r.Lbl.Enabled = r.FileBox.Enabled = r.FileBtn.Enabled = manual;
+        r.FileBox.ForeColor = manual ? FG : DIM;
+        r.UrlBox.ForeColor = manual ? DIM : FG;
     }
 
     // Фон окна - картинка, вшитая в этот exe. Её притемняем: исходник местами
@@ -964,7 +1075,7 @@ public class Setup : Form
         Rectangle wa = Screen.FromControl(this).WorkingArea;
         int over = Height - wa.Height;
         if (over <= 0) return;
-        int cut = Math.Min(over, log.Height - 64);
+        int cut = Math.Min(over, log.Height - 40);
         if (cut <= 0) return;
         log.Height -= cut;
         status.Top -= cut;
@@ -1098,7 +1209,10 @@ public class Setup : Form
         goBtn.Enabled = true; goBtn.Text = S("Install", "Установить");
         discBox.Enabled = pathBox.Enabled = discBtn.Enabled = pathBtn.Enabled =
             autoBox.Enabled = lnkBox.Enabled = langBox.Enabled = fwBox.Enabled = true;
+        dlss.Box.Enabled = fsr.Box.Enabled = true;
         UpdateFwRow();
+        ShowUpRow(dlss);
+        ShowUpRow(fsr);
         try { if (workDir != null && Directory.Exists(workDir)) Directory.Delete(workDir, true); } catch { }
     }
 
@@ -1492,7 +1606,7 @@ public class Setup : Form
         // (CMake's test projects under MSBuild)
         string full = pathBox.Text.Trim();
         try { full = Path.GetFullPath(full); } catch { }
-        if (full.Length > 95) {
+        if (full.Length > MAXPATH) {
             Msg(null, S("The install folder path is too long for the build tools (over 95 characters).\nChoose a shorter one, for example C:\\Games\\DinoCrisisME.",
                               "Путь папки установки слишком длинный для программ сборки (больше 95 символов).\nВыбери покороче, например C:\\Games\\DinoCrisisME."),
                             "Dino Crisis ME", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1504,6 +1618,11 @@ public class Setup : Form
                             "Dino Crisis ME", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        foreach (var r in new[] { dlss, fsr })
+            if (r.Path.Length > 0 && !File.Exists(r.Path) && !Directory.Exists(r.Path)) {
+                Msg(null, r.Of(S(DLNONE_EN, DLNONE_RU)), "Dino Crisis ME", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
         // 10.10.2026: the compiler by hand - is it there now (the player may have just installed it from the address)
         if (!autoBox.Checked && !bundledCompiler) {
             string vs = FindMsvc();
@@ -1524,6 +1643,7 @@ public class Setup : Form
         discBox.Enabled = pathBox.Enabled = discBtn.Enabled = pathBtn.Enabled =
             autoBox.Enabled = lnkBox.Enabled = langBox.Enabled =
             fwBox.Enabled = fwZipBox.Enabled = fwZipBtn.Enabled = false;
+        foreach (var r in new[] { dlss, fsr }) r.Box.Enabled = r.FileBox.Enabled = r.FileBtn.Enabled = false;
         log.Focus();                     // not the address boxes: the focus there selects the whole address
         status.Text = S("Unpacking installer contents...", "Распаковываю содержимое установщика…");
 
@@ -1552,6 +1672,10 @@ public class Setup : Form
         // Журнал установки существует на двух языках; для остальных - английский.
         args.Append(" -Lang ").Append(lang == 1 ? "ru" : "en");
         if (!fwBox.Checked) args.Append(" -RecompZip ").Append(Arg(fwZipBox.Text.Trim()));
+        foreach (var r in new[] { dlss, fsr }) {
+            if (r.Box.Checked) args.Append(" -").Append(r.Arg).Append(" download");
+            else if (r.Path.Length > 0) args.Append(" -").Append(r.Arg).Append(" ").Append(Arg(r.Path));
+        }
         if (!autoBox.Checked) args.Append(" -SkipPrereq");
         if (!lnkBox.Checked)  args.Append(" -NoShortcut");
 

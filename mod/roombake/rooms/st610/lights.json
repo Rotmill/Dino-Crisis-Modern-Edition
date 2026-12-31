@@ -1,0 +1,103 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    65,
+    61,
+    54
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    120,
+    79,
+    58
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    -3667,
+    -700,
+    1325
+   ],
+   "radius": 6500,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 207,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    123,
+    77,
+    77
+   ],
+   "length": 270,
+   "on": true,
+   "pos": [
+    6880,
+    -4850,
+    4000
+   ],
+   "radius": 2120,
+   "shape": "capsule",
+   "size": 40,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    57.0,
+    56.0
+   ],
+   "area": [
+    20000,
+    10000
+   ],
+   "beam": "rect",
+   "color": [
+    60,
+    60,
+    60
+   ],
+   "on": true,
+   "pos": [
+    850,
+    -5760,
+    -120
+   ],
+   "radius": 15000,
+   "rot": [
+    90.0,
+    0.0,
+    0.0
+   ],
+   "soft": 37.0,
+   "strength": 1468,
+   "turn": [
+    0.0,
+    -90.0,
+    0.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "room": "ST610"
+}

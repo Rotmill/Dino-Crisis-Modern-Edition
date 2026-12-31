@@ -18,6 +18,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
+#else
+#include <unistd.h>
+#include <sys/stat.h>
 #endif
 
 extern int  psx_get_in_exception(void);
@@ -129,32 +132,67 @@ void savestate_slot_set(int n) {
  * файлу на слот, как раньше: запись идёт во временный файл и подменяет старый, испорченная запись не задевает другие слоты
  * (в одном общем файле задела бы все). Прежние data\quicksave*.dcss и их .story переезжают туда при первом обращении; уже
  * лежащий в папке файл не перезаписывается. */
+#ifdef _WIN32
 #include <direct.h>
 #include <io.h>
+#define DC_SS_MKDIR(path) _mkdir(path)
+#define DC_SS_ACCESS(path) _access(path, 0)
+#define DC_SS_SEP "\\"
+#else
+#define DC_SS_MKDIR(path) mkdir(path, 0755)
+#define DC_SS_ACCESS(path) access(path, F_OK)
+#define DC_SS_SEP "/"
+#endif
 static void ss_dir_ready(void) {
     static int done = 0;
     if (done) return;
     done = 1;
-    _mkdir("quicksaves");
+    DC_SS_MKDIR("quicksaves");
     for (int s = 0; s < 100; s++) {
         char a[48], b[80];
         for (int st = 0; st < 2; st++) {
             if (s == 0) snprintf(a, sizeof(a), st ? "quicksave.dcss.story" : "quicksave.dcss");
             else        snprintf(a, sizeof(a), st ? "quicksave%d.dcss.story" : "quicksave%d.dcss", s);
-            snprintf(b, sizeof(b), "quicksaves\\%s", a);
-            if (_access(a, 0) == 0 && _access(b, 0) != 0) rename(a, b);
+            snprintf(b, sizeof(b), "quicksaves%s%s", DC_SS_SEP, a);
+            if (DC_SS_ACCESS(a) == 0 && DC_SS_ACCESS(b) != 0) rename(a, b);
         }
     }
 }
 #endif
+/* ⭐ 14.12.2026 - QUICKSAVES OF A GAME MODE (MODES_SPEC.md 7, stage 3; main.cpp dc_mode_saves_switch). While a mode is on, its
+ * quicksaves are its own: the slots are files in its folder saves\<id>\ (next to dc_user.cfg, as its cards and mode.txt), the
+ * same numbers as the normal ones; every quicksave made in it carries the chunk 'DCMO' (last in the tail: "id=..", "version=..",
+ * "title=.." lines) - loading such a file turns its mode on (main.cpp dc_qs_load_request), a mode that is not installed refuses
+ * it. The lines on the screen begin with the mode's title. DC_SS_FILE still overrides the path. Off with DC_MODES_SAVES=0
+ * (main.cpp never calls savestate_set_mode). */
+#ifdef _WIN32
+#define SS_MSEP "\\"
+#else
+#define SS_MSEP "/"
+#endif
+static char s_ss_mdir[256], s_ss_mpre[64], s_ss_mtag[320];
+static char s_ss_once[512];             /* the next load reads this file (a quicksave of a mode from another folder) */
+void savestate_set_mode(const char* dir, const char* label, const char* tag) {
+    snprintf(s_ss_mdir, sizeof(s_ss_mdir), "%s", dir ? dir : "");
+    if (label && label[0]) snprintf(s_ss_mpre, sizeof(s_ss_mpre), "%s: ", label);
+    else s_ss_mpre[0] = 0;
+    snprintf(s_ss_mtag, sizeof(s_ss_mtag), "%s", tag ? tag : "");
+}
+const char* savestate_mode_prefix(void) { return s_ss_mpre; }
+void savestate_load_once(const char* path) { snprintf(s_ss_once, sizeof(s_ss_once), "%s", path ? path : ""); }
 const char* savestate_path(void) {
     static char path[512];
     const char* e = getenv("DC_SS_FILE");
     if (e && e[0]) { snprintf(path, sizeof(path), "%s", e); return path; }
+    if (s_ss_mdir[0]) {                 /* 14.12: the slots of the active mode - in its folder */
+        if (savestate_slot() == 0) snprintf(path, sizeof(path), "%s%squicksave.dcss", s_ss_mdir, SS_MSEP);
+        else                       snprintf(path, sizeof(path), "%s%squicksave%d.dcss", s_ss_mdir, SS_MSEP, savestate_slot());
+        return path;
+    }
 #ifdef DCME_RELEASE
     ss_dir_ready();
-    if (savestate_slot() == 0) snprintf(path, sizeof(path), "quicksaves\\quicksave.dcss");
-    else                       snprintf(path, sizeof(path), "quicksaves\\quicksave%d.dcss", savestate_slot());
+    if (savestate_slot() == 0) snprintf(path, sizeof(path), "quicksaves%squicksave.dcss", DC_SS_SEP);
+    else                       snprintf(path, sizeof(path), "quicksaves%squicksave%d.dcss", DC_SS_SEP, savestate_slot());
 #else
     if (savestate_slot() == 0) snprintf(path, sizeof(path), "quicksave.dcss");
     else                       snprintf(path, sizeof(path), "quicksave%d.dcss", savestate_slot());
@@ -239,6 +277,8 @@ static int ss_seek(FILE* f, long long pos) {
  * останавливаются (неизвестный кусок - конец хвоста), так что сейв с ним они грузят как раньше. Загрузка ищет его обходом хвоста
  * (ss_tail_find); нет куска - меток нет. */
 #define SS_PK_MAGIC 0x4B504344u    /* 'DCPK' */
+#define SS_MO_MAGIC 0x4F4D4344u    /* 'DCMO' - 14.12.2026: the game mode of the quicksave (after 'DCPK', last) */
+#define SS_IT_MAGIC 0x54494344u    /* 'DCIT' - 25.12.2026: the poses the game gave the items (memory.c ItGame), after 'DCMO': the builds before read up to it */
 static int ss_version_check_on(void) {
     static int v = -1;
     if (v < 0) { const char* e = getenv("DC_SS_VERSION_CHECK"); v = (e && *e == '0') ? 0 : 1; }
@@ -277,8 +317,8 @@ static int ss_file_cut(FILE* f, long long* size_out, long long* need_out, uint32
                 pos += 4096;
             }
         } else if (hdr[0] == 0x584D4344u || hdr[0] == 0x41584344u || hdr[0] == 0x534E4344u || hdr[0] == SS_VER_MAGIC ||
-                   hdr[0] == SS_PK_MAGIC) {
-            /* 'DCMX', 'DCXA', 'DCNS', 'DCVR', 'DCPK' (01.12) */
+                   hdr[0] == SS_PK_MAGIC || hdr[0] == SS_MO_MAGIC || hdr[0] == SS_IT_MAGIC) {
+            /* 'DCMX', 'DCXA', 'DCNS', 'DCVR', 'DCPK' (01.12), 'DCMO' (14.12) */
             if (size - pos < (long long)hdr[1]) { *need_out = pos + (long long)hdr[1]; return 2; }
             if (hdr[0] == SS_VER_MAGIC && hdr[1] == 16u && ver && ver_ok) {   /* 15.11 (E3): метка версии диска */
                 if (!ss_seek(f, pos) || fread(ver, 16, 1, f) != 1) return 0;
@@ -314,7 +354,7 @@ static int ss_tail_find(FILE* f, long long pos, uint32_t magic, uint8_t* buf, ui
                 pos += 4096;
             }
         } else if (hdr[0] == 0x584D4344u || hdr[0] == 0x41584344u || hdr[0] == 0x534E4344u || hdr[0] == SS_VER_MAGIC ||
-                   hdr[0] == SS_PK_MAGIC) {
+                   hdr[0] == SS_PK_MAGIC || hdr[0] == SS_MO_MAGIC || hdr[0] == SS_IT_MAGIC) {
             pos += (long long)hdr[1];
         } else return 0;
     }
@@ -351,17 +391,22 @@ static void savestate_do_save(CPUState* cpu, uint32_t target) {
         if (v[4] && fwrite(v, sizeof v, 1, f) != 1) c.error = 1;
     }
     { extern void dc_pickup_marks_save(FILE *f); if (!c.error) dc_pickup_marks_save(f); }   /* ⭐ 01.12.2026 (слот 91): 'DCPK' - после 'DCVR' */
+    if (!c.error && s_ss_mtag[0]) {   /* 14.12.2026: the game mode of this quicksave - 'DCMO', last */
+        const uint32_t hd[2] = { SS_MO_MAGIC, (uint32_t)strlen(s_ss_mtag) };
+        if (fwrite(hd, sizeof hd, 1, f) != 1 || fwrite(s_ss_mtag, 1, hd[1], f) != hd[1]) c.error = 1;
+    }
+    { extern void dc_items_pose_save(FILE *f); if (!c.error) dc_items_pose_save(f); }   /* 25.12.2026: 'DCIT' */
     if (!dc_file_finish(f)) c.error = 1;   /* 18.10: ошибки записи хвоста и закрытия (полный диск) - тоже ошибка */
     if (c.error) {
         fprintf(stderr, "savestate: WRITE ERROR, state not saved\n");
-        dc_osd("Quicksave %d: save failed", savestate_slot());   /* 13.10 ночь: коротким статусом */
+        dc_osd("%sQuicksave %d: save failed", s_ss_mpre, savestate_slot());   /* 13.10 ночь: коротким статусом */
         remove(tmp);
         return;
     }
     if (!dc_replace_file(tmp, path)) {   /* 18.10: старый слот цел, пока новый не встал на его место */
         /* 15.11 (Q3): со словом failed - иначе фильтр журнала релиза строку не пропускал */
         fprintf(stderr, "savestate: save failed - could not replace %s, the old state is kept\n", path);
-        dc_osd("Quicksave %d: save failed", savestate_slot());
+        dc_osd("%sQuicksave %d: save failed", s_ss_mpre, savestate_slot());
         remove(tmp);
         return;
     }
@@ -369,15 +414,17 @@ static void savestate_do_save(CPUState* cpu, uint32_t target) {
     { extern void dc_room_story_save(const char *savepath); dc_room_story_save(path); }   /* 20.09: сюжетные подмены комнаты - рядом с сейвом */
     /* 13.10.2026 вечер (игрок): номер слота и что случилось, без пути к файлу; ночь (игрок: «статус типа saved to
      * такой-то квиксейв, такой-то квиксейв loaded, или empty») - одной короткой строкой, и в деве */
-    dc_osd("Saved to quicksave %d", savestate_slot());
+    dc_osd("%sSaved to quicksave %d", s_ss_mpre, savestate_slot());
 }
 
 /* ---- load ---------------------------------------------------------------- */
-static int savestate_validate_file(void) {
-    FILE* f = fopen(savestate_path(), "rb");
+/* 14.12: the checks before a load, for any file (main.cpp dc_qs_load_request checks a quicksave of a mode before it turns
+ * the mode on); the reason - in the log and on the screen */
+static int ss_validate(const char* path) {
+    FILE* f = fopen(path, "rb");
     if (!f) {
-        fprintf(stderr, "savestate: no file %s\n", savestate_path());
-        dc_osd("Quicksave %d is empty", savestate_slot());
+        fprintf(stderr, "savestate: no file %s\n", path);
+        dc_osd("%sQuicksave %d is empty", s_ss_mpre, savestate_slot());
         return 0;
     }
     SsHeader h;
@@ -395,24 +442,46 @@ static int savestate_validate_file(void) {
     if (!ok) {
         /* 15.11 (Q3): со словом failed - иначе фильтр журнала релиза строку не пропускал */
         fprintf(stderr, "savestate: load failed - %s is not a valid v%u state\n",
-                        savestate_path(), (unsigned)SS_VERSION);
-        dc_osd("Quicksave %d can't be loaded", savestate_slot());
+                        path, (unsigned)SS_VERSION);
+        dc_osd("%sQuicksave %d can't be loaded", s_ss_mpre, savestate_slot());
     } else if (cut) {
         fprintf(stderr, "savestate: load failed - %s is cut short: %lld bytes, %s needs at least %lld; nothing was "
                         "loaded, the game goes on (DC_SS_SIZE_CHECK=0 - no check, as before)\n",
-                        savestate_path(), size, cut == 1 ? "a whole state" : "its last part", need);
-        dc_osd("Quicksave %d is damaged (the file is cut short) - not loaded", savestate_slot());
+                        path, size, cut == 1 ? "a whole state" : "its last part", need);
+        dc_osd("%sQuicksave %d is damaged (the file is cut short) - not loaded", s_ss_mpre, savestate_slot());
         ok = 0;
     } else if (alien) {
         fprintf(stderr, "savestate: load failed - %s is from another version of the game disc (its program %08X%08X, %u "
                         "bytes; this game's %08X%08X, %u bytes); nothing was loaded, the game goes on "
                         "(DC_SS_VERSION_CHECK=0 - no check, as before)\n",
-                        savestate_path(), (unsigned)ver[1], (unsigned)ver[0], (unsigned)ver[2],
+                        path, (unsigned)ver[1], (unsigned)ver[0], (unsigned)ver[2],
                         (unsigned)mine[1], (unsigned)mine[0], (unsigned)mine[2]);
-        dc_osd("Quicksave %d is from another game version - not loaded", savestate_slot());
+        dc_osd("%sQuicksave %d is from another game version - not loaded", s_ss_mpre, savestate_slot());
         ok = 0;
     }
     return ok;
+}
+int savestate_check(const char* path) { return ss_validate(path); }
+static const char* ss_load_path(void) { return s_ss_once[0] ? s_ss_once : savestate_path(); }
+static int savestate_validate_file(void) {
+    const int ok = ss_validate(ss_load_path());
+    if (!ok) s_ss_once[0] = 0;
+    return ok;
+}
+/* 14.12: the game mode of a quicksave - the text of its 'DCMO' ("id=..\nversion=..\ntitle=..\n") in tag; 1 - the chunk is there */
+int savestate_peek_mode(const char* path, char* tag, int cap) {
+    if (!tag || cap < 2) return 0;
+    tag[0] = 0;
+    FILE* f = path ? fopen(path, "rb") : NULL;
+    if (!f) return 0;
+    SsHeader h;
+    uint32_t n = 0;
+    int got = fread(&h, sizeof(h), 1, f) == 1 && h.magic == SS_MAGIC && h.version == SS_VERSION &&
+              ss_tail_find(f, s_ss_fixed, SS_MO_MAGIC, (uint8_t*)tag, (uint32_t)cap - 1u, &n);
+    fclose(f);
+    if (!got) { tag[0] = 0; return 0; }
+    tag[n] = 0;
+    return 1;
 }
 
 /* Сколько раз грузили савстейт (2026-09-02): загрузка кладёт в машину
@@ -426,7 +495,10 @@ uint64_t g_savestate_load_vb = 0;
 int g_savestate_load_room = -1;
 
 uint32_t savestate_do_load(CPUState* cpu) {
-    FILE* f = fopen(savestate_path(), "rb");
+    char lp[512];                                   /* 14.12: the file of this load (a quicksave of a mode - once from its own) */
+    snprintf(lp, sizeof(lp), "%s", ss_load_path());
+    s_ss_once[0] = 0;
+    FILE* f = fopen(lp, "rb");
     if (!f) return 0;
     SsHeader h;
     if (fread(&h, sizeof(h), 1, f) != 1 ||
@@ -446,18 +518,21 @@ uint32_t savestate_do_load(CPUState* cpu) {
         uint8_t pb[1024]; uint32_t pn = 0;
         const int got = tail0 > 0 && ss_tail_find(f, tail0, SS_PK_MAGIC, pb, sizeof pb, &pn);
         dc_pickup_marks_load(got ? pb : NULL, pn);
+        extern void dc_items_pose_load(const uint8_t *b, uint32_t n);
+        const int gi = tail0 > 0 && ss_tail_find(f, tail0, SS_IT_MAGIC, pb, sizeof pb, &pn);     /* 25.12.2026: 'DCIT' */
+        dc_items_pose_load(gi ? pb : NULL, pn);
     }
     fclose(f);
     if (c.error) {
         fprintf(stderr, "savestate: READ ERROR mid-load - state is torn, aborting\n");
-        dc_osd("Quicksave %d: load failed", savestate_slot());
+        dc_osd("%sQuicksave %d: load failed", s_ss_mpre, savestate_slot());
         return 0;
     }
 
     /* 14.09 вечер: комната из заголовка этого сейва (старые сейвы: 0 → неизвестно) */
     { extern void dc_room_set_id(int id); dc_room_set_id(h.reserved ? (int)h.reserved - 1 : -1); }
     { extern int dc_room_current(void); g_savestate_load_room = dc_room_current(); }   /* 08.12: комната снимка (-1 - неизвестна) */
-    { extern void dc_room_story_load(const char *savepath); dc_room_story_load(savestate_path()); }   /* 20.09: сюжетные подмены комнаты */
+    { extern void dc_room_story_load(const char *savepath); dc_room_story_load(lp); }   /* 20.09: сюжетные подмены комнаты */
     {   /* 05.10: данные программы из mods (сейв мог быть сделан без мода) — снова поверх */
         extern int dc_mods_exe_run(int i, uint32_t *addr, const uint8_t **b, uint32_t *n);
         uint32_t a, n; const uint8_t *b;
@@ -516,13 +591,13 @@ uint32_t savestate_do_load(CPUState* cpu) {
     g_ss_delivlog = ss_probe_env("DC_SS_DELIVLOG"); g_ss_delivtag = 'L';
     g_ss_walkprobe = ss_probe_env("DC_SS_WALKPROBE");
     fprintf(stderr, "savestate: LOADED <- %s, resuming at 0x%08X\n",
-            savestate_path(), h.resume_pc);
+            lp, h.resume_pc);
     {   extern int memcard_ss_rewind(void);        /* 22.09: карта при загрузке не откатывается (memcard.c) */
         fprintf(stderr, "savestate: memory cards %s\n", memcard_ss_rewind()
                 ? "REWOUND to the image inside the quicksave (DC_SS_CARD_REWIND=1)"
                 : "kept as they are on disk - the card image inside the quicksave is skipped (DC_SS_CARD_REWIND=1 - rewind as before)");
     }
-    dc_osd("Quicksave %d loaded", savestate_slot());
+    dc_osd("%sQuicksave %d loaded", s_ss_mpre, savestate_slot());
     return h.resume_pc;
 }
 
@@ -627,7 +702,7 @@ void savestate_dispatch_hook(CPUState* cpu, uint32_t target) {
                 if (s_frame_count - wait0 < (uint64_t)lim) {
                     if (!said) { said = 1;
                         fprintf(stderr, "savestate: the kernel has no game handlers yet (SysEnqIntRP/HookEntryInt) - waiting for the game to start, then loading\n");
-                        dc_osd("Quicksave %d loads once the game starts", savestate_slot()); }
+                        dc_osd("%sQuicksave %d loads once the game starts", s_ss_mpre, savestate_slot()); }
                     return;
                 }
                 fprintf(stderr, "savestate: handlers not registered within %d frames - loading as is\n", lim);

@@ -5,7 +5,9 @@ THIRD-PARTY (what the setup carries)
   stb_truetype 1.26                     public domain
   Hash without Sine (shaders)           MIT licence
   toml11, {fmt} (come with psxrecomp)   MIT licence
+  rcheevos 12.5.0 (RetroAchievements)   MIT licence
   SDL2 2.30.3                           zlib licence
+  FFmpeg 9.1 (data\dcme_av.dll)         LGPL 2.1 or later
   Python 3.12.10 (setup only)           PSF License Agreement
   Vulkan headers (setup only)           Apache License 2.0
   llvm-mingw 20261006 (setup only):     Apache-2.0 with LLVM exceptions;
@@ -27,11 +29,28 @@ Python, Vulkan headers, llvm-mingw: full licence texts are in the setup,
 next to each. DinoCrisisME.exe contains parts of the LLVM runtime libraries (libc++,
 libunwind, compiler-rt) and of the MinGW-w64 runtime under those licences.
 
+FFmpeg: Copyright (c) 2000-2026 the FFmpeg developers, https://ffmpeg.org
+data\dcme_av.dll uses libraries from the FFmpeg project under the LGPLv2.1
+(data\FFMPEG_LICENSE.txt) and reads the videos of mods that Windows cannot.
+FFmpeg is not changed. Its source, and how the file is built, are in the setup
+(DinoCrisisME_unpacked.zip, mod\tools\av). You can put your own build in its place.
+This software is based in part on the work of the Independent JPEG Group.
+
+NVIDIA DLSS is not part of the mod or of the setup. When you tick it, setup
+downloads nvngx_dlss.dll from NVIDIA (github.com/NVIDIA/DLSS) into data\dlss
+under NVIDIA's own licence (NVIDIA_DLSS_LICENSE.txt next to it).
+
+AMD FSR is not part of the mod or of the setup. When you tick it, setup
+downloads amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll from
+AMD (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) into data\fsr
+under AMD's own licence (AMD_FSR_LICENSE.md next to them).
+
 
 ufbx: Copyright (c) 2020 Samuli Raivio
 Hash without Sine: Copyright (c) 2014 David Hoskins
 toml11: Copyright (c) 2017 Toru Niina
 {fmt}: Copyright (c) 2012 - present, Victor Zverovich
+rcheevos: Copyright (c) 2018 RetroAchievements.org
 nlohmann/json: Copyright (c) 2013-2019 Niels Lohmann
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

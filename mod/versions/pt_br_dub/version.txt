@@ -1,0 +1,15 @@
+# Dino Crisis ME: a supported game version (tools/make_version.py; setup and its window read this)
+id = pt_br_dub
+order = 24
+name = Dino Crisis (Brazilian Portuguese, fan translation v1.3 and fan dub)
+name_ru = Dino Crisis (бразильский португальский, фанатский перевод v1.3 и озвучка)
+exe = SLUS_009.22
+exe_sha256 = 24449a8117ace17c3f877cd8eea26ee1054e2afc0115e696aa622160135250b2
+exe_size = 632832
+entry_pc = 0x800121D4
+load_address = 0x80010000
+text_size = 0x0009A000
+runtime_patch = runtime.dcpatch
+hooks_patch = hooks.dcpatch
+faces = faces
+disc_files = disc_files.tsv

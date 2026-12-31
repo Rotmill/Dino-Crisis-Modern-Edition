@@ -27,6 +27,35 @@ vec2 L2(int u, int v) {
     vec2 e = texelFetch(edg, q, 0).rg;
     return g_hz ? e : e.yx;
 }
+#ifdef DC_AA_PAIR
+// 20.12.2026 (скорость): ДВА столбца вдоль ребра и две строки (v и v - 1) ОДНИМ билинейным чтением - поиск идёт по два шага
+// на чтение, итераций вдвое меньше. Рёбра в текстуре - ровно 0 или 1; точка чтения сдвинута от центра текселя (a1, v) на 1/8
+// к столбцу a2 = a1 + dir и на 1/4 к строке v - 1, веса четырёх текселей выходят 21/32, 7/32, 3/32 и 1/32: каждый больше суммы
+// меньших, так что 16 сочетаний разбираются по одному без ошибки (к координате добавлена четверть шага 8-битного веса фильтра,
+// чтобы усечение и округление веса давали одно и то же). Столбец за краем кадра не читается (точка - в центре a1), его значения -
+// нули, как у L2; строка -1 - нули. n1, n2: (.x и .y текселя в строке v, .x текселя в строке v - 1) столбцов a1 и a2.
+// Шаги поиска и место остановки - те же, что по одному столбцу: картинка та же.
+void P4(int a1, int dir, int v, out vec3 n1, out vec3 n2) {
+    int limA = g_hz ? g_lim.x : g_lim.y;
+    n1 = vec3(0.0); n2 = vec3(0.0);
+    if (a1 < 0 || a1 > limA) return;
+    int a2 = a1 + dir;
+    bool in2 = a2 >= 0 && a2 <= limA;
+    float ca = float(a1) + 0.5 + (in2 ? 0.125 * float(dir) : 0.0) + 0.0009765625;
+    float cv = float(v) + 0.25 + 0.0009765625;
+    vec2 t = g_hz ? vec2(ca, cv) : vec2(cv, ca);
+    vec2 s = textureLod(edg, t * pc.rt.zw, 0.0).rg;
+    if (!g_hz) s = s.yx;
+    vec2 q = floor(s * 32.0 + 0.5);
+    vec2 b21 = step(vec2(21.0), q); q -= 21.0 * b21;
+    vec2 b7 = step(vec2(7.0), q); q -= 7.0 * b7;
+    vec2 b3 = step(vec2(3.0), q); q -= 3.0 * b3;
+    vec2 b1 = step(vec2(1.0), q);
+    bool up = v > 0;
+    n1 = vec3(b21.x, b21.y, up ? b7.x : 0.0);
+    if (in2) n2 = vec3(b3.x, b3.y, up ? b1.x : 0.0);
+}
+#endif
 
 // доля площади пикселя [x, x+1] между ребром (y = 0) и прямой p1-p2 (только над отрезком p1.x..p2.x):
 // .x - по сторону пикселя (y < 0: пиксель берёт у соседа через ребро), .y - по сторону соседа (сосед берёт у пикселя)
@@ -49,6 +78,20 @@ vec2 edgeArea(bool hz, ivec2 p) {
     g_hz = hz;
     int u = hz ? p.x : p.y, v = hz ? p.y : p.x, lim = hz ? g_lim.x : g_lim.y;
     // к началу (влево / вверх): пока на границе клетки нет поперечного ребра и линия идёт дальше
+#ifdef DC_AA_PAIR
+    int ul = u;
+    vec3 c3, r3;
+    P4(u, 1, v, c3, r3);                 // сам тексель и следующий к концу
+    float lD = c3.x, lU = c3.z;
+    for (int i = 0; i < MAXD && ul > 0 && lD < 0.5 && lU < 0.5; i += 2) {
+        vec3 n1, n2;
+        P4(ul - 1, -1, v, n1, n2);
+        if (n1.y < 0.5) break;
+        ul--; lD = n1.x; lU = n1.z;
+        if (!(i + 1 < MAXD && ul > 0 && lD < 0.5 && lU < 0.5) || n2.y < 0.5) break;
+        ul--; lD = n2.x; lU = n2.z;
+    }
+#else
     int ul = u;
     vec2 cur = L2(u, v);
     float lU = L2(u, v - 1).x;
@@ -58,7 +101,19 @@ vec2 edgeArea(bool hz, ivec2 p) {
         ul--; cur = nx; lU = L2(ul, v - 1).x;
     }
     float lD = cur.x;
+#endif
     // к концу (вправо / вниз)
+#ifdef DC_AA_PAIR
+    int ur = u;
+    for (int i = 0; i < MAXD && ur < lim && r3.x < 0.5 && r3.z < 0.5 && r3.y > 0.5; i += 2) {
+        vec3 n1, n2;
+        P4(ur + 2, 1, v, n1, n2);
+        ur++; r3 = n1;
+        if (!(i + 1 < MAXD && ur < lim && r3.x < 0.5 && r3.z < 0.5 && r3.y > 0.5)) break;
+        ur++; r3 = n2;
+    }
+    float rD = r3.x, rU = r3.z;
+#else
     int ur = u;
     vec2 nx = L2(u + 1, v);
     float rU = L2(u + 1, v - 1).x;
@@ -66,6 +121,7 @@ vec2 edgeArea(bool hz, ivec2 p) {
         ur++; nx = L2(ur + 1, v); rU = L2(ur + 1, v - 1).x;
     }
     float rD = nx.x;
+#endif
     float dl = float(u - ul), dr = float(ur - u), d = dl + dr + 1.0;
     // формы концов: 1 - поперечное ребро по сторону пикселя (прямая уходит к нему, y = -0.5), 2 - по сторону соседа (y = 0.5)
 #ifdef DC_CMAA

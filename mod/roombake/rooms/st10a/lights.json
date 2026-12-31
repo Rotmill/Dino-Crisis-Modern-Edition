@@ -1,0 +1,101 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    80,
+    82,
+    85
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    98,
+    120,
+    92
+   ],
+   "length": 430,
+   "on": true,
+   "pos": [
+    7800,
+    -2512,
+    -7365
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    98,
+    120,
+    92
+   ],
+   "length": 430,
+   "on": true,
+   "pos": [
+    -11370,
+    -2450,
+    4010
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "aim": [
+    -179.912109375,
+    43.0
+   ],
+   "color": [
+    60,
+    68,
+    80
+   ],
+   "dir": [
+    4,
+    -475,
+    509
+   ],
+   "from_place": true,
+   "on": true,
+   "pos": [
+    1200,
+    -3740,
+    6800
+   ],
+   "type": "directional",
+   "zone": {
+    "box": [
+     -13440,
+     -5000,
+     -9600,
+     15648,
+     500,
+     9408
+    ]
+   }
+  }
+ ],
+ "room": "ST10A"
+}

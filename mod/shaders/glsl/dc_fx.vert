@@ -18,6 +18,8 @@ layout(location = 6) in uint in_pair;   // 26.10.2026: метка куска (в
 // ту же картинку, что видна в кадре. 0 (gpu_vk_raster.cpp fx_vert_spec, DC_FX_HD=0) - старые картинки игры, как было
 layout(location = 5) in vec4 in_rep;
 layout(constant_id = 43) const float DC_FX_HD = 1.0;
+layout(constant_id = 44) const float DC_REFL_ORDER = 1.0;   // 23.12.2026: the mirror keeps the order of the frame (below)
+layout(constant_id = 45) const float DC_REFL_DROP = 110.0;  // 23.12.2026: a glow inside its ceiling lamp is not hidden by the lamp (below)
 
 layout(push_constant) uniform PC {
     vec4 view;
@@ -132,5 +134,23 @@ void main() {
     // не у камеры, а глубоко в нём. Постоянное z = K режет ровно по w = K. K 128 (DC_CAM_THIN=0) - как было
     // 24.11.2026: у хвоста отражения z постоянное (K) и без тонкой камеры - отражённая точка бывает и за камерой, видеокарта режет
     // треугольник ровно по w = K
-    gl_Position = vec4(cxy, (vsp || (warp && DC_DEPTH_K < 20.0)) ? DC_DEPTH_K : min(DC_DEPTH_K, p.z * 0.999), p.z);
+    const bool zk = vsp || (warp && DC_DEPTH_K < 20.0);
+    float zc = zk ? DC_DEPTH_K : min(DC_DEPTH_K, p.z * 0.999);
+    // ⭐ 23.12.2026 (his slot 12, ST113: "this spot - you move the camera up and down, it goes and comes back"): the spot on the floor is the
+    // mirror of a light strip pasted on the underside of a ceiling lamp - one plane. In the frame the strip lies over the underside by its
+    // order (dc_raster.vert: in_color.a * 2e-7, +0.02 % for a see-through polygon); here there was no such rule, and the underside covered
+    // the strip - until the camera rose over the plane of the lamp and the underside (its back) left the stream. The same order here
+    if (DC_REFL_ORDER > 0.5 && mode == 2) {
+        zc *= 1.0 + in_color.a * 2e-7;
+        if ((int(round(in_info.w)) & 2) != 0) zc *= 1.0002;
+        // and the glow of a ceiling lamp that hangs INSIDE the lamp (ST113: 50 over its underside; pt_renderer.c rl_lamp_glow, bit 17): the depth of a
+        // glow DC_REFL_DROP lower. The mirrored sheet lies (eye over the floor + sheet over the floor) under the eye - for a flat sheet it is one
+        // factor for all of it, the plane stays a plane
+        if (DC_REFL_DROP > 0.0 && (int(round(in_info.w)) & 131072) != 0) {
+            const float hh = v_rfd - sh.rfp.w;
+            if (hh > 4.0 * DC_REFL_DROP) zc *= hh / (hh - DC_REFL_DROP);
+        }
+        if (!zk) zc = min(zc, p.z);
+    }
+    gl_Position = vec4(cxy, zc, p.z);
 }

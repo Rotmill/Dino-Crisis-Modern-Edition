@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <SDL.h>
+#include "dc_modes.h"
 
 /* 10.10.2026: строка назначения DC_OPT_BIND: lo - действие DCB_*, hi - устройство; тип игры, чью раскладку правят, -
  * строка «Для типа игры» вверху подстраницы (dcb_edit_mode: при входе - текущий тип, переключается там же) */
@@ -129,6 +130,7 @@ static const char *const s_tr[][2] = {
     /* титульные надписи игры (перерисовываются нашим шрифтом в VRAM, gpu.c);
      * ширина ячеек 80 / 88 / 56 / 128 px — перевод должен влезать */
     { "NEW GAME", "НОВАЯ ИГРА" }, { "LOAD GAME", "ЗАГРУЗИТЬ" },
+    { "NORMAL GAME", "ОБЫЧНАЯ ИГРА" },   /* 14.12.2026: режимы - строка своей игры в списке LOAD GAME (main.cpp dc_lr_*) */
     { "OPTION", "ОПЦИИ" }, { "PUSH START BUTTON", "НАЖМИТЕ START" },
     /* значения */
     { "Windowed", "Окно" }, { "Borderless", "Без рамки" }, { "Fullscreen", "Полный экран" },
@@ -158,6 +160,477 @@ static const char *const s_tr[][2] = {
  * 27.10.2026: десятый - арабский, колонка ar (ui.lang 9); справа налево и со связанными буквами его рисует dc_font.c. */
 
 static const char *const s_tr8[][DC_LANG_COUNT] = {
+    /* 31.12.2026, section BH: GAME in groups, the coloured lines of the rows (main.cpp ch_row_say), Ultra, Exposure, Contrast, the new hints of GRAPHICS */
+    { "ULTRA",
+      "Ультра",
+      "Ultra",
+      "Ultra",
+      "Ultra",
+      "Ultra",
+      "最高",
+      "极高",
+      "Ultra",
+      "فائق" },
+    { "Exposure",
+      "Экспозиция",
+      "Belichtung",
+      "Exposición",
+      "Exposition",
+      "Exposição",
+      "露出",
+      "曝光",
+      "Esposizione",
+      "التعريض" },
+    { "Contrast",
+      "Контраст",
+      "Kontrast",
+      "Contraste",
+      "Contraste",
+      "Contraste",
+      "コントラスト",
+      "对比度",
+      "Contrasto",
+      "التباين" },
+    { "Door Auto Skip",
+      "Автопропуск дверей",
+      "Türen automatisch überspringen",
+      "Omitir puertas automáticamente",
+      "Passer les portes automatiquement",
+      "Pular portas automaticamente",
+      "ドア演出の自動スキップ",
+      "自动跳过开门过场",
+      "Salta porte automaticamente",
+      "تخطي الأبواب تلقائيًا" },
+    { "Door Auto Skip Fade",
+      "Затемнение при автопропуске дверей",
+      "Abblende beim automatischen Überspringen",
+      "Fundido al omitir puertas",
+      "Fondu au passage des portes",
+      "Escurecer ao pular portas",
+      "自動スキップ時の暗転",
+      "自动跳过时淡入淡出",
+      "Dissolvenza al salto delle porte",
+      "التعتيم عند تخطي الأبواب" },
+    { "Crosshair While Aim Walking",
+      "Перекрестие при ходьбе в прицеле",
+      "Fadenkreuz beim Zielen und Gehen",
+      "Retícula al caminar apuntando",
+      "Réticule pendant la marche en visant",
+      "Mira ao andar mirando",
+      "構えたまま移動中の照準",
+      "瞄准移动时的准星",
+      "Mirino nella camminata in mira",
+      "علامة التصويب أثناء المشي مع التصويب" },
+    { "Item View",
+      "Вид предметов",
+      "Gegenstandsdarstellung",
+      "Vista de objetos",
+      "Affichage des objets",
+      "Exibição de itens",
+      "アイテム表示",
+      "道具显示",
+      "Vista degli oggetti",
+      "عرض الأغراض" },
+    { "General",
+      "Общие",
+      "Allgemein",
+      "General",
+      "Général",
+      "Geral",
+      "一般",
+      "常规",
+      "Generale",
+      "عام" },
+    { "Play Style",
+      "Стиль игры",
+      "Spielstil",
+      "Estilo de juego",
+      "Style de jeu",
+      "Estilo de jogo",
+      "プレイスタイル",
+      "游戏风格",
+      "Stile di gioco",
+      "أسلوب اللعب" },
+    { "Doors and Stairs",
+      "Двери и лестницы",
+      "Türen und Treppen",
+      "Puertas y escaleras",
+      "Portes et escaliers",
+      "Portas e escadas",
+      "ドアと階段",
+      "门与楼梯",
+      "Porte e scale",
+      "الأبواب والدرج" },
+    { "Inventory and Map",
+      "Инвентарь и карта",
+      "Inventar und Karte",
+      "Inventario y mapa",
+      "Inventaire et carte",
+      "Inventário e mapa",
+      "インベントリとマップ",
+      "物品栏与地图",
+      "Inventario e mappa",
+      "المخزون والخريطة" },
+    { "Visuals",
+      "Внешний вид",
+      "Darstellung",
+      "Aspecto visual",
+      "Aspect visuel",
+      "Visual",
+      "見た目",
+      "画面表现",
+      "Aspetto visivo",
+      "المظهر" },
+    { "Makes the light of the picture stronger or weaker. Black stays black",
+      "Делает свет картинки сильнее или слабее. Чёрное остаётся чёрным",
+      "Macht das Licht des Bildes stärker oder schwächer. Schwarz bleibt schwarz",
+      "Hace la luz de la imagen más fuerte o más débil. El negro sigue siendo negro",
+      "Rend la lumière de l'image plus forte ou plus faible. Le noir reste noir",
+      "Deixa a luz da imagem mais forte ou mais fraca. O preto continua preto",
+      "映像の光を強くしたり弱くしたりします。黒は黒のままです",
+      "增强或减弱画面的光线。黑色保持黑色",
+      "Rende la luce dell'immagine più forte o più debole. Il nero resta nero",
+      "يجعل ضوء الصورة أقوى أو أضعف. يبقى الأسود أسود" },
+    { "How far apart the dark and the light places of the picture are",
+      "Насколько тёмные и светлые места картинки отличаются друг от друга",
+      "Wie stark sich dunkle und helle Stellen des Bildes unterscheiden",
+      "Cuánto se diferencian las zonas oscuras y claras de la imagen",
+      "L'écart entre les zones sombres et claires de l'image",
+      "Quanto as áreas escuras e claras da imagem se diferenciam",
+      "映像の暗い部分と明るい部分の差を調整します",
+      "画面明暗部分之间的差别",
+      "Quanto differiscono le zone scure e chiare dell'immagine",
+      "مدى الفرق بين المناطق المظلمة والمضيئة في الصورة" },
+    { "Lines in the picture. 240p: as on the original console. More: sharper, but needs a stronger video card",
+      "Сколько строк в картинке. 240p - как на оригинальной консоли. Больше - чётче, но нужна видеокарта мощнее",
+      "Zeilen im Bild. 240p: wie auf der Originalkonsole. Mehr: schärfer, braucht aber eine stärkere Grafikkarte",
+      "Líneas de la imagen. 240p: como en la consola original. Más: más nítido, pero exige una tarjeta gráfica más potente",
+      "Lignes de l'image. 240p : comme sur la console d'origine. Plus : plus net, mais demande une carte graphique plus puissante",
+      "Linhas da imagem. 240p: como no console original. Mais: mais nítido, mas exige uma placa de vídeo mais forte",
+      "画面の走査線の数。240p:オリジナルのゲーム機と同じ。多いほど鮮明ですが、高性能なグラフィックカードが必要です",
+      "画面的行数。240p：与原版主机相同。越高越清晰，但需要更强的显卡",
+      "Linee dell'immagine. 240p: come sulla console originale. Di più: più nitido, ma serve una scheda video più potente",
+      "عدد خطوط الصورة. 240p: كما في الجهاز الأصلي. الأكثر: أوضح، لكنه يحتاج إلى بطاقة رسومات أقوى" },
+    { "How many times a second the picture is updated. 30: as on the original console. Above 60: needs a monitor with at least as many Hz",
+      "Сколько раз в секунду обновляется картинка. 30 - как на оригинальной консоли. Выше 60 - нужен монитор не меньшей частоты",
+      "Wie oft pro Sekunde das Bild erneuert wird. 30: wie auf der Originalkonsole. Über 60: braucht einen Monitor mit mindestens so vielen Hz",
+      "Cuántas veces por segundo se actualiza la imagen. 30: como en la consola original. Más de 60: requiere un monitor de al menos esos Hz",
+      "Nombre de mises à jour de l'image par seconde. 30 : comme sur la console d'origine. Au-delà de 60 : il faut un écran d'au moins autant de Hz",
+      "Quantas vezes por segundo a imagem é atualizada. 30: como no console original. Acima de 60: exige um monitor de pelo menos tantos Hz",
+      "1秒間に画面を更新する回数。30:オリジナルのゲーム機と同じ。60を超える値:それ以上のHzのモニターが必要です",
+      "画面每秒更新的次数。30：与原版主机相同。高于 60：需要刷新率不低于该值的显示器",
+      "Quante volte al secondo si aggiorna l'immagine. 30: come sulla console originale. Sopra 60: serve un monitor con almeno altrettanti Hz",
+      "عدد مرات تحديث الصورة في الثانية. 30: كما في الجهاز الأصلي. أكثر من 60: يتطلب شاشة لا يقل ترددها (Hz) عن ذلك" },
+    { "The lightest settings. On: SMAA, Ambient Occlusion. Off: Shadows, Materials, Path Tracing, Lamp Haze",
+      "Самые лёгкие настройки. Включены: SMAA, затенение. Выключены: тени, материалы, трассировка пути, дымка у ламп",
+      "Die leichtesten Einstellungen. An: SMAA, Umgebungsverdeckung. Aus: Schatten, Materialien, Path Tracing, Lampendunst",
+      "Los ajustes más ligeros. Activados: SMAA, oclusión ambiental. Desactivados: sombras, materiales, trazado de trayectorias, neblina de luces",
+      "Les réglages les plus légers. Activés : SMAA, occlusion ambiante. Désactivés : ombres, matériaux, path tracing, brume lumineuse",
+      "As configurações mais leves. Ativados: SMAA, oclusão de ambiente. Desativados: sombras, materiais, path tracing, névoa das luzes",
+      "最も軽い設定。オン:SMAA、アンビエントオクルージョン。オフ:影、マテリアル、パストレーシング、ランプのもや",
+      "最轻量的设置。开启：SMAA、环境光遮蔽。关闭：阴影、材质、路径追踪、灯光雾气",
+      "Le impostazioni più leggere. Attivi: SMAA, occlusione ambientale. Disattivati: ombre, materiali, path tracing, foschia delle luci",
+      "أخف الإعدادات. مفعلة: SMAA والإطباق المحيطي. متوقفة: الظلال والمواد وتتبع المسار وضباب المصابيح" },
+    { "The settings the game comes with. On: SMAA, Ambient Occlusion, Shadows. Off: Materials, Path Tracing, Lamp Haze",
+      "Настройки, с которыми игра поставляется. Включены: SMAA, затенение, тени. Выключены: материалы, трассировка пути, дымка у ламп",
+      "Die Einstellungen, mit denen das Spiel ausgeliefert wird. An: SMAA, Umgebungsverdeckung, Schatten. Aus: Materialien, Path Tracing, Lampendunst",
+      "Los ajustes con los que viene el juego. Activados: SMAA, oclusión ambiental, sombras. Desactivados: materiales, trazado de trayectorias, neblina de luces",
+      "Les réglages d'origine du jeu. Activés : SMAA, occlusion ambiante, ombres. Désactivés : matériaux, path tracing, brume lumineuse",
+      "As configurações com que o jogo vem. Ativados: SMAA, oclusão de ambiente, sombras. Desativados: materiais, path tracing, névoa das luzes",
+      "ゲームの初期設定。オン:SMAA、アンビエントオクルージョン、影。オフ:マテリアル、パストレーシング、ランプのもや",
+      "游戏的默认设置。开启：SMAA、环境光遮蔽、阴影。关闭：材质、路径追踪、灯光雾气",
+      "Le impostazioni con cui il gioco viene fornito. Attivi: SMAA, occlusione ambientale, ombre. Disattivati: materiali, path tracing, foschia delle luci",
+      "الإعدادات التي تأتي بها اللعبة. مفعلة: SMAA والإطباق المحيطي والظلال. متوقفة: المواد وتتبع المسار وضباب المصابيح" },
+    { "For a stronger video card. On: MSAA 4x, Ambient Occlusion, Shadows, Materials, Lamp Haze. Off: Path Tracing",
+      "Для видеокарты помощнее. Включены: MSAA 4x, затенение, тени, материалы, дымка у ламп. Выключена: трассировка пути",
+      "Für eine stärkere Grafikkarte. An: MSAA 4x, Umgebungsverdeckung, Schatten, Materialien, Lampendunst. Aus: Path Tracing",
+      "Para una tarjeta gráfica más potente. Activados: MSAA 4x, oclusión ambiental, sombras, materiales, neblina de luces. Desactivado: trazado de trayectorias",
+      "Pour une carte graphique plus puissante. Activés : MSAA 4x, occlusion ambiante, ombres, matériaux, brume lumineuse. Désactivé : path tracing",
+      "Para uma placa de vídeo mais potente. Ativados: MSAA 4x, oclusão de ambiente, sombras, materiais, névoa das luzes. Desativado: path tracing",
+      "より高性能なビデオカード向け。オン:MSAA 4x、アンビエントオクルージョン、影、マテリアル、ランプのもや。オフ:パストレーシング",
+      "适合性能更强的显卡。开启：MSAA 4x、环境光遮蔽、阴影、材质、灯光雾气。关闭：路径追踪",
+      "Per una scheda video più potente. Attivi: MSAA 4x, occlusione ambientale, ombre, materiali, foschia delle luci. Disattivato: path tracing",
+      "لبطاقة رسومات أقوى. مفعلة: MSAA 4x والإطباق المحيطي والظلال والمواد وضباب المصابيح. متوقف: تتبع المسار" },
+    { "The best picture. On: Full Lighting, Path Tracing, NVIDIA DLSS or AMD FSR on Quality, Ambient Occlusion, Shadows, Materials, Lamp Haze. Where neither DLSS nor FSR can run: MSAA 8x with texture smoothing",
+      "Лучшая картинка. Включены: полный свет, трассировка пути, NVIDIA DLSS или AMD FSR в режиме «Качество», затенение, тени, материалы, дымка у ламп. Где не работают ни DLSS, ни FSR: MSAA 8x со сглаживанием текстур",
+      "Das beste Bild. An: volle Beleuchtung, Path Tracing, NVIDIA DLSS oder AMD FSR auf Qualität, Umgebungsverdeckung, Schatten, Materialien, Lampendunst. Wo weder DLSS noch FSR läuft: MSAA 8x mit Texturglättung",
+      "La mejor imagen. Activados: iluminación completa, trazado de trayectorias, NVIDIA DLSS o AMD FSR en Calidad, oclusión ambiental, sombras, materiales, neblina de luces. Donde no funcionan ni DLSS ni FSR: MSAA 8x con suavizado de texturas",
+      "La meilleure image. Activés : éclairage complet, path tracing, NVIDIA DLSS ou AMD FSR sur Qualité, occlusion ambiante, ombres, matériaux, brume lumineuse. Là où ni DLSS ni FSR ne fonctionnent : MSAA 8x avec lissage des textures",
+      "A melhor imagem. Ativados: iluminação completa, path tracing, NVIDIA DLSS ou AMD FSR em Qualidade, oclusão de ambiente, sombras, materiais, névoa das luzes. Onde nem DLSS nem FSR funcionam: MSAA 8x com suavização de texturas",
+      "最高の画質。オン:照明フル、パストレーシング、NVIDIA DLSSまたはAMD FSRのクオリティ、アンビエントオクルージョン、影、マテリアル、ランプのもや。DLSSもFSRも使えない場合:MSAA 8xとテクスチャ平滑化",
+      "最佳画质。开启：完整光照、路径追踪、NVIDIA DLSS 或 AMD FSR（质量）、环境光遮蔽、阴影、材质、灯光雾气。DLSS 和 FSR 都无法运行时：MSAA 8x 和纹理平滑",
+      "L'immagine migliore. Attivi: illuminazione completa, path tracing, NVIDIA DLSS o AMD FSR su Qualità, occlusione ambientale, ombre, materiali, foschia delle luci. Dove non funzionano né DLSS né FSR: MSAA 8x con smussatura delle texture",
+      "أفضل صورة. مفعلة: الإضاءة الكاملة وتتبع المسار وNVIDIA DLSS أو AMD FSR على الجودة والإطباق المحيطي والظلال والمواد وضباب المصابيح. حيث لا يعمل DLSS ولا FSR: MSAA 8x مع تنعيم الخامات" },
+    { "Smooths jagged edges. MSAA: the cleanest edges; the higher the number, the heavier for the video card. FXAA, SMAA, CMAA2: filters of the finished picture, FXAA is the lightest",
+      "Сглаживает ступенчатые края. MSAA - самые чистые края; чем больше число, тем тяжелее видеокарте. FXAA, SMAA, CMAA2 - фильтры готовой картинки, FXAA - самый лёгкий",
+      "Glättet gezackte Kanten. MSAA: die saubersten Kanten; je höher die Zahl, desto mehr Last für die Grafikkarte. FXAA, SMAA, CMAA2: Filter des fertigen Bildes, FXAA ist am leichtesten",
+      "Suaviza los bordes dentados. MSAA: los bordes más limpios; cuanto mayor es el número, más exige a la tarjeta gráfica. FXAA, SMAA, CMAA2: filtros sobre la imagen final, FXAA es el más ligero",
+      "Adoucit les bords crénelés. MSAA : les bords les plus nets ; plus le nombre est élevé, plus la carte graphique est sollicitée. FXAA, SMAA, CMAA2 : filtres appliqués à l'image finale, FXAA est le plus léger",
+      "Suaviza as bordas serrilhadas. MSAA: as bordas mais limpas; quanto maior o número, mais exige da placa de vídeo. FXAA, SMAA, CMAA2: filtros sobre a imagem final, FXAA é o mais leve",
+      "ギザギザの縁をなめらかにします。MSAA:縁が最もきれいで、数字が大きいほどビデオカードの負荷が増えます。FXAA、SMAA、CMAA2:完成した画像にかけるフィルターで、FXAAが最も軽いです",
+      "平滑锯齿边缘。MSAA：边缘最干净，数字越大，显卡负担越重。FXAA、SMAA、CMAA2：作用于最终画面的滤镜，FXAA 最轻",
+      "Smussa i bordi seghettati. MSAA: i bordi più puliti; più alto è il numero, più impegna la scheda video. FXAA, SMAA, CMAA2: filtri sull'immagine finale, FXAA è il più leggero",
+      "ينعم الحواف المسننة. MSAA: أنقى الحواف؛ كلما زاد الرقم زاد الحمل على بطاقة الرسومات. FXAA وSMAA وCMAA2: مرشحات للصورة النهائية، وFXAA هو الأخف" },
+    { "Also smooths see-through edges inside textures, such as grilles and fences, and fine texture detail",
+      "Сглаживает ещё и прозрачные края внутри текстур (решётки, сетки) и мелкие детали текстур",
+      "Glättet auch durchsichtige Kanten in Texturen, etwa Gitter und Zäune, und feine Texturdetails",
+      "También suaviza los bordes transparentes dentro de las texturas, como rejas y vallas, y los detalles finos",
+      "Lisse aussi les bords transparents dans les textures, comme les grilles et les clôtures, et les détails fins",
+      "Também suaviza as bordas transparentes dentro das texturas, como grades e cercas, e os detalhes finos",
+      "格子や金網などテクスチャ内の透明な縁と細かな模様もなめらかにします",
+      "同时平滑纹理内部的透明边缘（如栅栏、铁丝网）和细小纹理细节",
+      "Smussa anche i bordi trasparenti dentro le texture, come grate e recinzioni, e i dettagli fini",
+      "ينعم أيضًا الحواف الشفافة داخل الخامات، مثل الشبكات والأسوار، والتفاصيل الدقيقة" },
+    { "Soft shading on characters and everything that moves, and where they meet the floor and walls. Off: only the rooms keep their own",
+      "Мягкое затенение на персонажах и на всём, что движется, и там, где они касаются пола и стен. Выкл - остаётся только затенение самих комнат",
+      "Weiche Schattierung auf Figuren und allem, was sich bewegt, und dort, wo sie Boden und Wände berühren. Aus: Nur die Räume behalten ihre eigene",
+      "Sombreado suave en los personajes y en todo lo que se mueve, y donde tocan el suelo y las paredes. No: solo las salas conservan el suyo",
+      "Ombrage doux sur les personnages et tout ce qui bouge, et là où ils touchent le sol et les murs. Non : seules les salles gardent le leur",
+      "Sombreamento suave nos personagens e em tudo o que se move, e onde tocam o chão e as paredes. Não: só as salas mantêm o seu",
+      "キャラクターや動く物と、それらが床や壁に接する部分の柔らかい陰影。オフ:部屋そのものの陰影だけが残ります",
+      "角色和所有会动的物体，以及它们与地面和墙壁接触处的柔和阴影。关：只保留房间自身的阴影",
+      "Ombreggiatura morbida sui personaggi e su tutto ciò che si muove, e dove toccano pavimento e pareti. No: solo le stanze mantengono la propria",
+      "تظليل ناعم على الشخصيات وكل ما يتحرك، وحيث تلامس الأرض والجدران. إيقاف: تحتفظ الغرف وحدها بتظليلها" },
+    { "Reflections on floors, highlights on metal and tile; screens and lamps glow and light the room around them. Off: surfaces look as in the original game",
+      "Отражения на полу, блики на металле и кафеле; экраны и лампы светятся и освещают комнату вокруг себя. Выкл - поверхности как в оригинальной игре",
+      "Spiegelungen auf Böden, Glanzlichter auf Metall und Fliesen; Bildschirme und Lampen leuchten und beleuchten den Raum um sich. Aus: Oberflächen wie im Originalspiel",
+      "Reflejos en el suelo, brillos en metal y azulejos; pantallas y lámparas brillan e iluminan la sala a su alrededor. No: superficies como en el juego original",
+      "Reflets sur le sol, éclats sur le métal et le carrelage ; écrans et lampes brillent et éclairent la pièce autour d'eux. Non : surfaces comme dans le jeu d'origine",
+      "Reflexos no chão, brilhos em metal e azulejos; telas e lâmpadas brilham e iluminam a sala ao redor. Não: superfícies como no jogo original",
+      "床の反射、金属やタイルのハイライト。画面やライトが光り、まわりの部屋を照らします。オフ:オリジナル版と同じ見た目",
+      "地面反射、金属和瓷砖上的高光；屏幕和灯会发光并照亮周围的房间。关：表面与原版游戏相同",
+      "Riflessi sui pavimenti, lucentezza su metallo e piastrelle; schermi e lampade brillano e illuminano la stanza intorno. No: superfici come nel gioco originale",
+      "انعكاسات على الأرضيات، ولمعان على المعدن والبلاط؛ الشاشات والمصابيح تتوهج وتضيء الغرفة من حولها. إيقاف: تبدو الأسطح كما في اللعبة الأصلية" },
+    { "The light and the round shadows of the original game, nothing added",
+      "Свет и круглые тени оригинальной игры, без добавлений",
+      "Licht und runde Schatten des Originalspiels, nichts hinzugefügt",
+      "La luz y las sombras redondas del juego original, sin añadidos",
+      "La lumière et les ombres rondes du jeu original, sans ajout",
+      "A luz e as sombras redondas do jogo original, sem acréscimos",
+      "オリジナル版の光と丸い影のまま、何も加えません",
+      "原版游戏的光照和圆形阴影，不添加任何效果",
+      "La luce e le ombre rotonde del gioco originale, senza aggiunte",
+      "ضوء اللعبة الأصلية وظلالها المستديرة دون أي إضافات" },
+    { "The light of the original game with soft shadows: under Regina and the creatures and in the corners of the rooms",
+      "Свет оригинальной игры и мягкие тени: под Региной и существами и в углах комнат",
+      "Das Licht des Originalspiels mit weichen Schatten unter Regina und den Kreaturen und in den Ecken der Räume",
+      "La luz del juego original con sombras suaves bajo Regina y las criaturas y en las esquinas de las salas",
+      "La lumière du jeu original avec des ombres douces sous Regina et les créatures et dans les coins des salles",
+      "A luz do jogo original com sombras suaves sob Regina e as criaturas e nos cantos das salas",
+      "オリジナル版の光に、レジーナやクリーチャーの下と部屋の隅の柔らかい影を加えます",
+      "原版游戏的光照，加上瑞吉娜和生物身下以及房间角落的柔和阴影",
+      "La luce del gioco originale con ombre morbide sotto Regina e le creature e negli angoli delle stanze",
+      "ضوء اللعبة الأصلية مع ظلال ناعمة تحت ريجينا والمخلوقات وفي زوايا الغرف" },
+    { "The rooms keep the painted light of the original game; Materials add the light of screens and lamps. The room's lamps light Regina and the creatures and, with Shadows on, cast soft shadows",
+      "Комнаты - с нарисованным светом оригинала; Материалы добавляют к нему свет экранов и ламп. Лампы комнаты освещают Регину и существ, а при включённых Тенях дают мягкие тени",
+      "Die Räume behalten das gemalte Licht des Originalspiels; Materialien fügen das Licht von Bildschirmen und Lampen hinzu. Die Raumlampen beleuchten Regina und die Kreaturen; mit Schatten werfen sie weiche Schatten",
+      "Las salas conservan la luz pintada del juego original; Materiales añade la luz de pantallas y lámparas. Las lámparas de la sala iluminan a Regina y a las criaturas; con Sombras activadas proyectan sombras suaves",
+      "Les salles gardent la lumière peinte du jeu original ; Matériaux y ajoute la lumière des écrans et des lampes. Les lampes de la pièce éclairent Regina et les créatures ; avec Ombres activé, elles projettent des ombres douces",
+      "As salas mantêm a luz pintada do jogo original; Materiais acrescenta a luz de telas e lâmpadas. As lâmpadas da sala iluminam Regina e as criaturas; com Sombras ligado, projetam sombras suaves",
+      "部屋はオリジナル版の描かれた光のまま、マテリアルが画面やライトの光を加えます。部屋のライトがレジーナとクリーチャーを照らし、影がオンなら柔らかい影を落とします",
+      "房间保留原版游戏绘制的光照，材质为其加上屏幕和灯的光。房间灯光照亮瑞吉娜和生物；开启阴影时投下柔和阴影",
+      "Le stanze mantengono la luce dipinta del gioco originale; Materiali aggiunge la luce di schermi e lampade. Le lampade della stanza illuminano Regina e le creature; con Ombre attivo proiettano ombre morbide",
+      "تحتفظ الغرف بالضوء المرسوم في اللعبة الأصلية، وتضيف المواد ضوء الشاشات والمصابيح. تضيء مصابيح الغرفة ريجينا والمخلوقات، ومع تشغيل الظلال تلقي ظلالاً ناعمة" },
+    { "The light, the shadows and the reflections are made without rays",
+      "Свет, тени и отражения считаются без лучей",
+      "Licht, Schatten und Spiegelungen werden ohne Strahlen berechnet",
+      "La luz, las sombras y los reflejos se calculan sin rayos",
+      "La lumière, les ombres et les reflets sont calculés sans rayons",
+      "A luz, as sombras e os reflexos são calculados sem raios",
+      "光、影、反射をレイなしで計算します",
+      "光照、阴影和反射不使用光线计算",
+      "La luce, le ombre e i riflessi sono calcolati senza raggi",
+      "يُحسب الضوء والظلال والانعكاسات بدون أشعة" },
+    { "Rays for all the light of the room: every lamp, every shadow, the light thrown by the walls, the reflections",
+      "Лучами считается весь свет комнаты: каждая лампа, каждая тень, свет, отражённый от стен, отражения",
+      "Das gesamte Licht des Raums wird mit Strahlen berechnet: jede Lampe, jeder Schatten, das Licht von den Wänden, die Spiegelungen",
+      "Toda la luz de la sala se calcula con rayos: cada lámpara, cada sombra, la luz que devuelven las paredes, los reflejos",
+      "Toute la lumière de la pièce est calculée par rayons : chaque lampe, chaque ombre, la lumière renvoyée par les murs, les reflets",
+      "Toda a luz da sala é calculada por raios: cada lâmpada, cada sombra, a luz devolvida pelas paredes, os reflexos",
+      "部屋の光をすべてレイで計算します。すべてのライト、すべての影、壁からの反射光、映り込み",
+      "房间的全部光照由光线计算：每盏灯、每个阴影、墙面反射的光和镜面反射",
+      "Tutta la luce della stanza è calcolata con i raggi: ogni lampada, ogni ombra, la luce riflessa dalle pareti, i riflessi",
+      "كل ضوء الغرفة يُحسب بالأشعة: كل مصباح وكل ظل والضوء المنعكس عن الجدران والانعكاسات" },
+    { "Rays for the light and the shadows on Regina and the creatures and, with Materials on, for the reflections",
+      "Лучами считаются свет и тени на Регине и существах, а при включённых Материалах - и отражения",
+      "Strahlen für Licht und Schatten auf Regina und den Kreaturen und, mit Materialien, für die Spiegelungen",
+      "Rayos para la luz y las sombras en Regina y las criaturas y, con Materiales activado, para los reflejos",
+      "Rayons pour la lumière et les ombres sur Regina et les créatures et, avec Matériaux activé, pour les reflets",
+      "Raios para a luz e as sombras em Regina e nas criaturas e, com Materiais ligado, para os reflexos",
+      "レジーナやクリーチャーの光と影をレイで計算します。マテリアルがオンなら反射もレイで計算します",
+      "瑞吉娜和生物身上的光照与阴影由光线计算；开启材质时反射也由光线计算",
+      "Raggi per la luce e le ombre su Regina e le creature e, con Materiali attivo, per i riflessi",
+      "أشعة للضوء والظلال على ريجينا والمخلوقات، ومع تشغيل المواد للانعكاسات أيضًا" },
+    { "Rays for the shadows of Regina and the creatures",
+      "Лучами считаются тени Регины и существ",
+      "Strahlen für die Schatten von Regina und den Kreaturen",
+      "Rayos para las sombras de Regina y las criaturas",
+      "Rayons pour les ombres de Regina et des créatures",
+      "Raios para as sombras de Regina e das criaturas",
+      "レジーナやクリーチャーの影をレイで計算します",
+      "瑞吉娜和生物的阴影由光线计算",
+      "Raggi per le ombre di Regina e delle creature",
+      "أشعة لظلال ريجينا والمخلوقات" },
+    { "Off while Lighting is Original",
+      "Выключено, пока Свет - «Оригинальный»",
+      "Aus, solange Beleuchtung auf Original steht",
+      "Desactivado mientras Iluminación está en Original",
+      "Désactivé tant que l'Éclairage est sur Original",
+      "Desligado enquanto Iluminação estiver em Original",
+      "照明がオリジナルの間はオフ",
+      "光照为原版时关闭",
+      "Disattivato finché Illuminazione è su Originale",
+      "متوقف ما دامت الإضاءة على أصلي" },
+    { "Off while Lighting is Original or Shadows Only",
+      "Выключено, пока Свет - «Оригинальный» или «Только тени»",
+      "Aus, solange Beleuchtung auf Original oder Nur Schatten steht",
+      "Desactivado mientras Iluminación está en Original o Solo sombras",
+      "Désactivé tant que l'Éclairage est sur Original ou Ombres seules",
+      "Desligado enquanto Iluminação estiver em Original ou Só sombras",
+      "照明がオリジナルまたは影のみの間はオフ",
+      "光照为原版或仅阴影时关闭",
+      "Disattivato finché Illuminazione è su Originale o Solo ombre",
+      "متوقف ما دامت الإضاءة على أصلي أو الظلال فقط" },
+    { "Always on while Lighting is Shadows Only",
+      "Включено всегда, пока Свет - «Только тени»",
+      "Immer an, solange Beleuchtung auf Nur Schatten steht",
+      "Siempre activado mientras Iluminación está en Solo sombras",
+      "Toujours activé tant que l'Éclairage est sur Ombres seules",
+      "Sempre ligado enquanto Iluminação estiver em Só sombras",
+      "照明が影のみの間は常にオン",
+      "光照为仅阴影时始终开启",
+      "Sempre attivo finché Illuminazione è su Solo ombre",
+      "مفعل دائمًا ما دامت الإضاءة على الظلال فقط" },
+    { "Needs a video card with ray tracing",
+      "Нужна видеокарта с трассировкой лучей",
+      "Benötigt eine Grafikkarte mit Raytracing",
+      "Necesita una tarjeta gráfica con trazado de rayos",
+      "Nécessite une carte graphique compatible ray tracing",
+      "Requer uma placa de vídeo com ray tracing",
+      "レイトレーシング対応のビデオカードが必要です",
+      "需要支持光线追踪的显卡",
+      "Richiede una scheda video con ray tracing",
+      "يتطلب بطاقة رسومات تدعم تتبع الأشعة" },
+    { "The whole room is traced only with Lighting on Full",
+      "Вся комната считается лучами, только когда Свет - «Полный»",
+      "Der ganze Raum wird nur mit Beleuchtung auf Voll mit Strahlen berechnet",
+      "Toda la sala se calcula con rayos solo con Iluminación en Completa",
+      "Toute la pièce n'est calculée par rayons qu'avec l'Éclairage sur Complet",
+      "A sala inteira só é calculada por raios com Iluminação em Completa",
+      "部屋全体をレイで計算するのは照明がフルのときだけです",
+      "只有光照为完整时，整个房间才由光线计算",
+      "L'intera stanza è calcolata con i raggi solo con Illuminazione su Completa",
+      "تُحسب الغرفة كلها بالأشعة فقط عندما تكون الإضاءة على كاملة" },
+    { "Works only with MSAA in Anti-Aliasing",
+      "Работает, только когда Сглаживание - MSAA",
+      "Wirkt nur, wenn Kantenglättung auf MSAA steht",
+      "Solo funciona con Antialiasing en MSAA",
+      "Ne fonctionne que si l'Anticrénelage est sur MSAA",
+      "Só funciona com Anti-aliasing em MSAA",
+      "アンチエイリアスがMSAAのときだけ有効",
+      "仅在抗锯齿为 MSAA 时有效",
+      "Funziona solo con Anti-aliasing su MSAA",
+      "يعمل فقط عندما يكون تنعيم الحواف على MSAA" },
+    { "Not used while NVIDIA DLSS is on: it smooths the edges itself",
+      "Не работает, пока включена NVIDIA DLSS: края сглаживает она",
+      "Wird nicht verwendet, solange NVIDIA DLSS an ist: es glättet die Kanten selbst",
+      "No se usa mientras NVIDIA DLSS está activado: ya suaviza los bordes",
+      "Inutilisé tant que NVIDIA DLSS est activé : il lisse lui-même les bords",
+      "Não é usado enquanto o NVIDIA DLSS está ligado: ele mesmo suaviza as bordas",
+      "NVIDIA DLSSがオンの間は使われません。縁はDLSSがなめらかにします",
+      "NVIDIA DLSS 开启时不使用：边缘由它平滑",
+      "Non usato finché NVIDIA DLSS è attivo: smussa i bordi da solo",
+      "لا يُستخدم ما دام NVIDIA DLSS مفعلًا: فهو ينعم الحواف بنفسه" },
+    { "Not used while AMD FSR is on: it smooths the edges itself",
+      "Не работает, пока включена AMD FSR: края сглаживает она",
+      "Wird nicht verwendet, solange AMD FSR an ist: es glättet die Kanten selbst",
+      "No se usa mientras AMD FSR está activado: ya suaviza los bordes",
+      "Inutilisé tant que AMD FSR est activé : il lisse lui-même les bords",
+      "Não é usado enquanto o AMD FSR está ligado: ele mesmo suaviza as bordas",
+      "AMD FSRがオンの間は使われません。縁はFSRがなめらかにします",
+      "AMD FSR 开启时不使用：边缘由它平滑",
+      "Non usato finché AMD FSR è attivo: smussa i bordi da solo",
+      "لا يُستخدم ما دام AMD FSR مفعلًا: فهو ينعم الحواف بنفسه" },
+    { "Strong impact on performance",
+      "Сильно влияет на производительность",
+      "Starker Einfluss auf die Leistung",
+      "Afecta mucho al rendimiento",
+      "Fort impact sur les performances",
+      "Afeta muito o desempenho",
+      "パフォーマンスへの影響が大きい",
+      "对性能影响很大",
+      "Incide molto sulle prestazioni",
+      "تأثير كبير على الأداء" },
+    { "Works only with Door Auto Skip on",
+      "Работает, только когда включён автопропуск дверей",
+      "Wirkt nur, wenn Türen automatisch übersprungen werden",
+      "Solo funciona cuando las puertas se omiten automáticamente",
+      "Ne fonctionne que si les portes sont passées automatiquement",
+      "Só funciona quando as portas são puladas automaticamente",
+      "ドア演出の自動スキップがオンのときだけ有効",
+      "仅在自动跳过开门过场开启时有效",
+      "Funziona solo quando le porte vengono saltate automaticamente",
+      "يعمل فقط عند تفعيل تخطي الأبواب تلقائيًا" },
+    { "Not used while Door Auto Skip is on",
+      "Не используется, пока включён автопропуск дверей",
+      "Wird nicht verwendet, solange Türen automatisch übersprungen werden",
+      "No se usa mientras las puertas se omiten automáticamente",
+      "Inutilisé tant que les portes sont passées automatiquement",
+      "Não é usado enquanto as portas são puladas automaticamente",
+      "ドア演出の自動スキップがオンの間は使われません",
+      "自动跳过开门过场开启时不使用",
+      "Non usato finché le porte vengono saltate automaticamente",
+      "لا يُستخدم ما دام تخطي الأبواب تلقائيًا مفعلًا" },
+    { "Works after you sign in to RetroAchievements",
+      "Работает после входа в RetroAchievements",
+      "Wirkt nach der Anmeldung bei RetroAchievements",
+      "Funciona tras iniciar sesión en RetroAchievements",
+      "Fonctionne une fois connecté à RetroAchievements",
+      "Funciona depois de entrar no RetroAchievements",
+      "RetroAchievementsにサインインすると有効になります",
+      "登录 RetroAchievements 后有效",
+      "Funziona dopo l'accesso a RetroAchievements",
+      "يعمل بعد تسجيل الدخول إلى RetroAchievements" },
+    { "Not used in First Person",
+      "Не используется при виде от первого лица",
+      "In der Ego-Perspektive ohne Wirkung",
+      "No se usa en primera persona",
+      "Inutilisé en première personne",
+      "Não é usado em primeira pessoa",
+      "一人称視点では使われません",
+      "第一人称视角下不使用",
+      "Non usato in prima persona",
+      "لا يُستخدم في منظور الشخص الأول" },
+    { "Works only in First Person",
+      "Работает только при виде от первого лица",
+      "Wirkt nur in der Ego-Perspektive",
+      "Solo funciona en primera persona",
+      "Ne fonctionne qu'en première personne",
+      "Só funciona em primeira pessoa",
+      "一人称視点でのみ有効",
+      "仅在第一人称视角下有效",
+      "Funziona solo in prima persona",
+      "يعمل فقط في منظور الشخص الأول" },
+    { "On: the screen fades to black and the next room fades in, as in the original. Off: the next room appears at once",
+      "Вкл - экран темнеет, следующая комната проявляется из темноты, как в оригинале. Выкл - следующая комната появляется сразу",
+      "An: Das Bild blendet ab und der nächste Raum blendet auf, wie im Original. Aus: Der nächste Raum erscheint sofort",
+      "Sí: la pantalla se funde a negro y la siguiente sala aparece con un fundido, como en el original. No: la siguiente sala aparece al instante",
+      "Oui : l'écran passe au noir et la pièce suivante apparaît en fondu, comme dans l'original. Non : la pièce suivante apparaît aussitôt",
+      "Sim: a tela escurece e a próxima sala surge do escuro, como no original. Não: a próxima sala aparece na hora",
+      "オン:オリジナルと同じく画面が暗転し、次の部屋がフェードインします。オフ:次の部屋がすぐに表示されます",
+      "开：像原版一样画面渐暗，下一个房间渐显。关：下一个房间立即出现",
+      "Sì: lo schermo sfuma al nero e la stanza successiva appare in dissolvenza, come nell'originale. No: la stanza successiva appare subito",
+      "تشغيل: تظلم الشاشة ثم تظهر الغرفة التالية تدريجيا، كما في الأصل. إيقاف: تظهر الغرفة التالية فورا" },
+    { "On: during a door-opening scene, press Space or Pause (Start on a gamepad) and the next room loads right away. Off: the scene plays to the end",
+      "Вкл - во время сцены открытия двери нажми Пробел или паузу (Start на геймпаде), и следующая комната загрузится сразу. Выкл - сцена идёт до конца",
+      "An: Während einer Türöffnungsszene Leertaste oder Pause drücken (Start am Gamepad), und der nächste Raum lädt sofort. Aus: Die Szene läuft bis zum Ende",
+      "Sí: durante una escena de puerta, pulsa Espacio o Pausa (Start en el mando) y la siguiente sala carga al instante. No: la escena se reproduce hasta el final",
+      "Oui : pendant une scène d'ouverture de porte, appuyez sur Espace ou Pause (Start sur la manette) et la pièce suivante se charge aussitôt. Non : la scène se joue jusqu'au bout",
+      "Sim: durante uma cena de abrir porta, aperte Espaço ou Pausa (Start no controle) e a próxima sala carrega na hora. Não: a cena é exibida até o fim",
+      "オン:ドアを開ける演出中にスペースかポーズ(ゲームパッドはStart)を押すと、次の部屋をすぐ読み込みます。オフ:演出を最後まで再生します",
+      "开：开门过场中按空格或暂停键（手柄为Start），立即载入下一个房间。关：过场播放到结束",
+      "Sì: durante una scena di apertura porta, premi Spazio o Pausa (Start sul controller) e la stanza successiva si carica subito. No: la scena viene riprodotta fino alla fine",
+      "تشغيل: أثناء مشهد فتح الباب اضغط المسافة أو الإيقاف المؤقت (Start في يد التحكم) فتحمل الغرفة التالية فورا. إيقاف: يعرض المشهد حتى نهايته" },
     /* en, ru, de, es, fr, pt-BR, ja, zh, it, ar */
     { "GAME", "ИГРА", "SPIEL", "JUEGO", "JEU", "JOGO", "ゲーム", "游戏", "GIOCO", "اللعبة" },
     { "SCREEN", "ЭКРАН", "BILDSCHIRM", "PANTALLA", "ÉCRAN", "TELA", "画面", "画面", "SCHERMO", "الشاشة" },
@@ -189,16 +662,6 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
     /* 10.10.2026: разрешение рендера (main.cpp scr.render) */
     { "Render Resolution", "Разрешение рендера", "Renderauflösung", "Resolución de renderizado", "Résolution de rendu",
       "Resolução de renderização", "レンダリング解像度", "渲染分辨率", "Risoluzione di rendering", "دقة التصيير" },
-    { "Lines in the picture. 240p as on the original console; more is sharper but needs a stronger video card",
-      "Сколько строк в картинке. 240p - как на оригинальной консоли; больше - чётче, но нужна видеокарта мощнее",
-      "Zeilen im Bild. 240p wie auf der Originalkonsole; mehr ist schärfer, braucht aber eine stärkere Grafikkarte",
-      "Líneas de la imagen. 240p como en la consola original; más es más nítido, pero exige una tarjeta gráfica más potente",
-      "Lignes de l'image. 240p comme sur la console d'origine ; plus, c'est plus net mais demande une carte graphique plus puissante",
-      "Linhas da imagem. 240p como no console original; mais é mais nítido, mas exige uma placa de vídeo mais forte",
-      "画面の走査線の数。240pはオリジナルのゲーム機と同じ。多いほど鮮明ですが、高性能なグラフィックカードが必要です",
-      "画面的行数。240p 与原版主机相同；越高越清晰，但需要更强的显卡",
-      "Linee dell'immagine. 240p come sulla console originale; di più è più nitido, ma serve una scheda video più potente",
-      "عدد خطوط الصورة. 240p كما في الجهاز الأصلي؛ الأكثر أوضح لكنه يحتاج إلى بطاقة رسومات أقوى" },
     { "240p (PS1)", "240p (PS1)", "240p (PS1)", "240p (PS1)", "240p (PS1)", "240p (PS1)", "240p (PS1)", "240p (PS1)",
       "240p (PS1)", "240p (PS1)" },
     { "480p", "480p", "480p", "480p", "480p", "480p", "480p", "480p", "480p", "480p" },
@@ -249,16 +712,6 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
     { "Frame Rate", "Частота кадров", "Bildrate", "Velocidad de fotogramas", "Fréquence d'images", "Taxa de quadros",
       "フレームレート", "帧率", "Frequenza dei fotogrammi", "معدل الإطارات" },
     /* 24.10.2026: частоты выше 120 - подсказка про монитор в общем виде */
-    { "How many times a second the picture is updated. 30 as on the original console; above 60 needs a monitor with at least as many Hz",
-      "Сколько раз в секунду обновляется картинка. 30 - как на оригинальной консоли; для частоты выше 60 нужен монитор не меньшей частоты",
-      "Wie oft pro Sekunde das Bild erneuert wird. 30 wie auf der Originalkonsole; über 60 braucht einen Monitor mit mindestens so vielen Hz",
-      "Cuántas veces por segundo se actualiza la imagen. 30 como en la consola original; más de 60 requiere un monitor de al menos esos Hz",
-      "Nombre de mises à jour de l'image par seconde. 30 comme sur la console d'origine ; au-delà de 60, il faut un écran d'au moins autant de Hz",
-      "Quantas vezes por segundo a imagem é atualizada. 30 como no console original; acima de 60 exige um monitor de pelo menos tantos Hz",
-      "1秒間に画面を更新する回数。30はオリジナルのゲーム機と同じ。60を超える値には、それ以上のHzのモニターが必要です",
-      "画面每秒更新的次数。30 与原版主机相同；高于 60 需要刷新率不低于该值的显示器",
-      "Quante volte al secondo si aggiorna l'immagine. 30 come sulla console originale; sopra 60 serve un monitor con almeno altrettanti Hz",
-      "عدد مرات تحديث الصورة في الثانية. 30 كما في الجهاز الأصلي؛ أكثر من 60 يتطلب شاشة لا يقل ترددها (Hz) عن ذلك" },
     { "30 FPS", "30 FPS", "30 FPS", "30 FPS", "30 FPS", "30 FPS", "30 FPS", "30 FPS", "30 FPS", "30 FPS" },
     { "60 FPS", "60 FPS", "60 FPS", "60 FPS", "60 FPS", "60 FPS", "60 FPS", "60 FPS", "60 FPS", "60 FPS" },
     { "120 FPS", "120 FPS", "120 FPS", "120 FPS", "120 FPS", "120 FPS", "120 FPS", "120 FPS", "120 FPS", "120 FPS" },
@@ -271,24 +724,12 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
     { "480 FPS", "480 FPS", "480 FPS", "480 FPS", "480 FPS", "480 FPS", "480 FPS", "480 FPS", "480 FPS", "480 FPS" },
     { "1000 FPS", "1000 FPS", "1000 FPS", "1000 FPS", "1000 FPS", "1000 FPS", "1000 FPS", "1000 FPS", "1000 FPS",
       "1000 FPS" },
+    { "2000 FPS", "2000 FPS", "2000 FPS", "2000 FPS", "2000 FPS", "2000 FPS", "2000 FPS", "2000 FPS", "2000 FPS",   /* 22.12.2026 */
+      "2000 FPS" },
     { "75 FPS", "75 FPS", "75 FPS", "75 FPS", "75 FPS", "75 FPS", "75 FPS", "75 FPS", "75 FPS", "75 FPS" },
     { "100 FPS", "100 FPS", "100 FPS", "100 FPS", "100 FPS", "100 FPS", "100 FPS", "100 FPS", "100 FPS", "100 FPS" },
     { "180 FPS", "180 FPS", "180 FPS", "180 FPS", "180 FPS", "180 FPS", "180 FPS", "180 FPS", "180 FPS", "180 FPS" },
     /* 24.10.2026: режим частоты кадров (main.cpp scr.frmode) */
-    { "Frame Rate Mode", "Режим частоты кадров", "Bildratenmodus", "Modo de fotogramas", "Mode de fréquence", "Modo de quadros",
-      "フレームレートモード", "帧率模式", "Modalità frequenza", "وضع معدل الإطارات" },
-    { "Fixed: exactly as many pictures a second as chosen, also when nothing moves. Dynamic: extra pictures only while the camera moves",
-      "Фиксированный: ровно столько картинок в секунду, сколько выбрано, даже когда ничего не движется. Динамический: дополнительные картинки - только когда движется камера",
-      "Fest: genau so viele Bilder pro Sekunde wie gewählt, auch wenn sich nichts bewegt. Dynamisch: zusätzliche Bilder nur, während sich die Kamera bewegt",
-      "Fijo: exactamente tantas imágenes por segundo como las elegidas, también cuando nada se mueve. Dinámico: imágenes extra solo mientras la cámara se mueve",
-      "Fixe : exactement autant d'images par seconde que choisi, même quand rien ne bouge. Dynamique : images supplémentaires seulement quand la caméra bouge",
-      "Fixo: exatamente tantas imagens por segundo quanto o escolhido, mesmo quando nada se move. Dinâmico: imagens extras só enquanto a câmera se move",
-      "固定：何も動いていないときも、選んだ回数どおりに画面を更新します。可変：カメラが動いているときだけ追加の画面を描きます",
-      "固定：即使画面静止，也按所选次数每秒更新画面。动态：只在镜头移动时绘制额外画面",
-      "Fissa: esattamente tante immagini al secondo quante scelte, anche quando nulla si muove. Dinamica: immagini extra solo mentre la telecamera si muove",
-      "ثابت: عدد الصور في الثانية كما اخترته تماما، حتى عندما لا يتحرك شيء. ديناميكي: صور إضافية فقط أثناء حركة الكاميرا" },
-    { "Fixed", "Фиксированный", "Fest", "Fijo", "Fixe", "Fixo", "固定", "固定", "Fissa", "ثابت" },
-    { "Dynamic", "Динамический", "Dynamisch", "Dinámico", "Dynamique", "Dinâmico", "可変", "动态", "Dinamica", "ديناميكي" },
     /* 24.10.2026: счётчик кадров (main.cpp scr.fpsctr) */
     { "FPS Counter", "Счётчик кадров", "FPS-Anzeige", "Contador de FPS", "Compteur de FPS", "Contador de FPS",
       "FPSカウンター", "帧率显示", "Contatore FPS", "عداد الإطارات" },
@@ -483,7 +924,7 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "Qué tan rápido se aleja la cámara tras una pared; 100% es lo habitual. Instantáneo: al momento",
       "À quelle vitesse la caméra recule après un mur ; 100% est la valeur habituelle. Instantané : tout de suite",
       "Quão rápido a câmera se afasta depois de uma parede; 100% é o normal. Instantâneo: na hora",
-      "壁に当たった後、カメラが元の距離へ戻る速さ。100% が通常、即時ですぐに戻ります",
+      "壁に当たった後、カメラが元の距離へ戻る速さ。100% が通常。即時:すぐに戻ります",
       "镜头碰到墙后退回的速度；100% 为默认。即时：立刻退回",
       "Quanto velocemente la telecamera torna indietro dopo un muro; 100% è il valore normale. Istantaneo: subito",
       "مدى سرعة ابتعاد الكاميرا بعد الجدار؛ 100% هو المعتاد. فوري: في الحال" },
@@ -501,6 +942,127 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "游戏中不绘制瑞吉娜、她手中的武器和她的影子；过场动画中她会显示",
       "Regina, l'arma che impugna e la sua ombra non vengono disegnate mentre giochi; nelle scene di intermezzo è visibile",
       "لا ترسم ريجينا ولا السلاح في يدها ولا ظلها أثناء اللعب؛ وتظهر في المشاهد السينمائية" },
+    /* 14.12.2026: CAMERA -> First Person (main.cpp cam.fp) */
+    { "First Person", "От первого лица", "Ego-Perspektive", "Primera persona",
+      "Première personne", "Primeira pessoa", "一人称視点", "第一人称视角", "Prima persona", "منظور الشخص الأول" },
+    { "The camera is in Regina's head: the mouse turns her and tilts her upper body. Cutscenes keep their camera",
+      "Камера в голове Регины: мышь поворачивает её и наклоняет верх тела. В катсценах камера своя",
+      "Die Kamera sitzt in Reginas Kopf: Die Maus dreht sie und neigt ihren Oberkörper. Zwischensequenzen behalten ihre Kamera",
+      "La cámara está en la cabeza de Regina: el ratón la gira e inclina la parte superior de su cuerpo. Las escenas mantienen su cámara",
+      "La caméra est dans la tête de Regina : la souris la fait pivoter et incline le haut de son corps. Les cinématiques gardent leur caméra",
+      "A câmera fica na cabeça de Regina: o mouse a gira e inclina a parte de cima do corpo dela. As cenas mantêm a própria câmera",
+      "カメラはレジーナの頭の中にあります。マウスで向きを変え、上半身を傾けます。カットシーンは本来のカメラのままです",
+      "摄像机位于瑞吉娜的头部：鼠标让她转身并倾斜上半身。过场动画保持原有镜头",
+      "La telecamera è nella testa di Regina: il mouse la fa girare e inclina la parte superiore del corpo. Le scene di intermezzo mantengono la loro telecamera",
+      "الكاميرا في رأس ريجينا: الفأرة تديرها وتميل الجزء العلوي من جسدها. المشاهد السينمائية تحتفظ بكاميرتها" },
+    /* 14.12.2026 ночь: CAMERA -> Camera View, её значения и пояснения; угол обзора Action и первого лица, высота и отъезд при
+     * беге Action (main.cpp cam.view, cam.act.*, cam.fpfov) */
+    { "Camera View",
+      "Вид камеры",
+      "Kameraansicht",
+      "Vista de cámara",
+      "Vue de la caméra",
+      "Visão da câmera",
+      "カメラ視点",
+      "镜头视角",
+      "Visuale della telecamera",
+      "منظور الكاميرا" },
+    { "Over the Shoulder",
+      "Из-за плеча",
+      "Über die Schulter",
+      "Sobre el hombro",
+      "Par-dessus l'épaule",
+      "Sobre o ombro",
+      "肩越し",
+      "越肩视角",
+      "Sopra la spalla",
+      "من فوق الكتف" },
+    { "Action",
+      "Экшен",
+      "Action",
+      "Acción",
+      "Action",
+      "Ação",
+      "アクション",
+      "动作",
+      "Azione",
+      "أكشن" },
+    { "The camera is close behind Regina, beside her shoulder",
+      "Камера близко за Региной, у её плеча",
+      "Die Kamera ist dicht hinter Regina, neben ihrer Schulter",
+      "La cámara está cerca detrás de Regina, junto a su hombro",
+      "La caméra est juste derrière Regina, près de son épaule",
+      "A câmera fica perto, atrás de Regina, ao lado do ombro dela",
+      "カメラはレジーナのすぐ後ろ、肩の横にあります",
+      "镜头紧跟在瑞吉娜身后，位于她的肩旁",
+      "La telecamera è vicina, dietro Regina, accanto alla sua spalla",
+      "الكاميرا قريبة خلف ريجينا، بجانب كتفها" },
+    { "The camera is further back and higher: Regina is in the lower half of the screen and the crosshair is above her head. It stays in place when she aims or runs",
+      "Камера дальше и выше: Регина в нижней половине экрана, перекрестие над её головой. Когда она целится или бежит, камера стоит на месте",
+      "Die Kamera ist weiter hinten und höher: Regina ist in der unteren Bildhälfte, das Fadenkreuz über ihrem Kopf. Beim Zielen und Rennen bleibt die Kamera an ihrem Platz",
+      "La cámara está más atrás y más alta: Regina queda en la mitad inferior de la pantalla y la retícula, sobre su cabeza. Al apuntar o correr, la cámara no se mueve",
+      "La caméra est plus loin et plus haut : Regina est dans la moitié inférieure de l'écran, le réticule au-dessus de sa tête. Quand elle vise ou court, la caméra ne bouge pas",
+      "A câmera fica mais longe e mais alta: Regina fica na metade inferior da tela e a mira, acima da cabeça dela. Quando ela mira ou corre, a câmera fica no lugar",
+      "カメラは離れた高い位置にあり、レジーナは画面の下半分、照準は頭の上に出ます。構えても走ってもカメラは動きません",
+      "镜头更远、更高：瑞吉娜位于画面下半部分，准星在她头顶上方。瞄准或奔跑时镜头保持不动",
+      "La telecamera è più lontana e più in alto: Regina è nella metà inferiore dello schermo, il mirino sopra la sua testa. Quando mira o corre, la telecamera resta ferma",
+      "الكاميرا أبعد وأعلى: ريجينا في النصف السفلي من الشاشة، وعلامة التصويب فوق رأسها. عندما تصوب أو تركض تبقى الكاميرا في مكانها" },
+    { "How wide the camera sees, in degrees across a 16:9 screen. Cutscenes and the Original game type keep the game's own view",
+      "Насколько широко видит камера, в градусах по ширине экрана 16:9. В катсценах и в оригинальном типе игры - угол самой игры",
+      "Wie weit die Kamera sieht, in Grad über die Breite eines 16:9-Bildschirms. Zwischensequenzen und die originale Spielart behalten die Sicht des Spiels",
+      "Cuánto abarca la cámara, en grados a lo ancho de una pantalla 16:9. Las escenas y el tipo de juego original mantienen la vista del juego",
+      "Largeur du champ de la caméra, en degrés sur la largeur d'un écran 16:9. Les cinématiques et le type de jeu original gardent la vue du jeu",
+      "Quanto a câmera abrange, em graus na largura de uma tela 16:9. As cenas e o tipo de jogo original mantêm a visão do jogo",
+      "カメラの見える広さ(16:9画面の横幅での角度)。カットシーンとオリジナルタイプではゲーム本来の視野のままです",
+      "镜头可见的范围，以16:9屏幕宽度上的角度计。过场动画和原版类型保持游戏自身的视野",
+      "Quanto vede la telecamera, in gradi sulla larghezza di uno schermo 16:9. Le scene di intermezzo e il tipo Originale mantengono la visuale del gioco",
+      "مدى اتساع رؤية الكاميرا، بالدرجات على عرض شاشة 16:9. تحتفظ المشاهد السينمائية والنمط الأصلي بزاوية رؤية اللعبة نفسها" },
+    { "Moves the camera up (plus) or down (minus)",
+      "Поднимает (плюс) или опускает (минус) камеру",
+      "Hebt (plus) oder senkt (minus) die Kamera",
+      "Sube (más) o baja (menos) la cámara",
+      "Monte (plus) ou descend (moins) la caméra",
+      "Sobe (mais) ou desce (menos) a câmera",
+      "カメラを上（プラス）または下（マイナス）へ動かします",
+      "升高（正值）或降低（负值）镜头",
+      "Alza (più) o abbassa (meno) la telecamera",
+      "يرفع الكاميرا (موجب) أو يخفضها (سالب)" },
+    { "How much further back the camera moves while Regina runs; at 0% it stays as when she walks",
+      "Насколько дальше отъезжает камера, когда Регина бежит; при 0% она остаётся как при ходьбе",
+      "Wie weit die Kamera zurückweicht, wenn Regina rennt; bei 0% bleibt sie wie beim Gehen",
+      "Cuánto se aleja la cámara cuando Regina corre; con 0% se queda como al caminar",
+      "De combien la caméra recule quand Regina court ; à 0% elle reste comme à la marche",
+      "Quanto a câmera se afasta quando Regina corre; em 0% ela fica como ao andar",
+      "レジーナが走るときにカメラがどれだけ下がるか。0% で歩くときと同じ位置になります",
+      "瑞吉娜奔跑时镜头后拉多少；0% 时与行走时相同",
+      "Quanto si allontana la telecamera quando Regina corre; con 0% resta come quando cammina",
+      "مقدار ابتعاد الكاميرا إلى الخلف أثناء ركض ريجينا؛ عند 0% تبقى كما في المشي" },
+    /* 14.12.2026 ночь, позже: прицел Action - доля его дальности (main.cpp cam.act.aimdist) */
+    { "How far the camera sits behind Regina while she aims, as a share of the Camera Distance; at 100% it stays where it is, at 0% it is at her head",
+      "Насколько далеко камера стоит за Региной, когда она целится, в долях дальности камеры; при 100% она остаётся на месте, при 0% - у её головы",
+      "Wie weit die Kamera beim Zielen hinter Regina ist, als Anteil des Kameraabstands; bei 100% bleibt sie, wo sie ist, bei 0% ist sie an ihrem Kopf",
+      "A qué distancia queda la cámara detrás de Regina al apuntar, como parte de la distancia de la cámara; con 100% se queda donde está, con 0% queda junto a su cabeza",
+      "Distance entre la caméra et Regina pendant la visée, en part de la distance de la caméra ; à 100% elle reste en place, à 0% elle est à sa tête",
+      "A que distância a câmera fica atrás de Regina ao mirar, como parte da distância da câmera; em 100% ela fica onde está, em 0% fica junto à cabeça dela",
+      "照準中にカメラがレジーナの後ろにどれだけ離れるか(カメラ距離に対する割合)。100% でその場のまま、0% で頭の位置になります",
+      "瞄准时镜头在瑞吉娜身后多远，按镜头距离的比例计；100% 时镜头保持原位，0% 时镜头在她头部",
+      "A che distanza sta la telecamera dietro Regina quando mira, come quota della distanza della telecamera; con 100% resta dov'è, con 0% è vicino alla sua testa",
+      "مدى بعد الكاميرا خلف ريجينا أثناء التصويب، كنسبة من مسافة الكاميرا؛ عند 100% تبقى في مكانها، وعند 0% تكون عند رأسها" },
+    /* 14.12.2026 ночь: CAMERA -> покачивание при шаге и беге, ручная камера, встряска при ударе (main.cpp cam.bobwalk, cam.bobrun,
+     * cam.shake, cam.hitshake) */
+    /* 15.12.2026: CAMERA -> Head Motion Blend (main.cpp cam.fphead) */
+    { "Head Motion Blend", "Движение головы", "Kopfbewegung", "Movimiento de la cabeza",
+      "Mouvement de la tête", "Movimento da cabeça", "頭の動き", "头部移动", "Movimento della testa", "حركة الرأس" },
+    { "How much the camera moves with Regina's head as she walks and runs; its turning does not change. At 0% it is off",
+      "Насколько камера смещается вместе с головой Регины при ходьбе и беге; поворот камеры не меняется. При 0% выключено",
+      "Wie stark sich die Kamera beim Gehen und Laufen mit Reginas Kopf bewegt; ihre Drehung ändert sich nicht. Bei 0% ist es aus",
+      "Cuánto se mueve la cámara con la cabeza de Regina al caminar y correr; su giro no cambia. Con 0% está desactivado",
+      "À quel point la caméra bouge avec la tête de Regina quand elle marche et court ; sa rotation ne change pas. À 0% c'est désactivé",
+      "Quanto a câmera se move com a cabeça de Regina ao andar e correr; o giro dela não muda. Em 0% fica desligado",
+      "歩いたり走ったりするときに、カメラがレジーナの頭とどれだけ一緒に動くか。カメラの向きは変わりません。0% でオフ",
+      "行走和奔跑时镜头随瑞吉娜头部移动的程度；镜头转向不变。0% 为关闭",
+      "Quanto la telecamera si muove con la testa di Regina mentre cammina e corre; la sua rotazione non cambia. Con 0% è disattivato",
+      "مدى تحرك الكاميرا مع رأس ريجينا أثناء المشي والركض؛ لا يتغير دورانها. عند 0% تكون متوقفة" },
     { "Controls Layout", "Раскладка управления", "Tastenbelegung", "Esquema de controles", "Schéma des commandes",
       "Esquema de controles", "操作方法", "按键布局", "Schema dei comandi", "مخطط التحكم" },
     { "Gamepad and keyboard buttons on one screen", "Кнопки геймпада и клавиатуры на одном экране",
@@ -572,16 +1134,26 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
     /* 09.12.2026: строка «Weapon Damage» («Урон оружия») - род мужской, как у «Современный» / «Оригинальный» */
     { "Weapon Damage", "Урон оружия", "Waffenschaden", "Daño de las armas", "Dégâts des armes", "Dano das armas",
       "武器のダメージ", "武器伤害", "Danni delle armi", "ضرر الأسلحة" },
-    { "The shotgun hits harder up close and weaker far away, a grenade blast also hurts the dinosaurs near it. In the Modern game type a steady aim adds damage",
-      "Дробовик бьёт сильнее вблизи и слабее издалека, взрыв гранаты ранит и динозавров рядом. В современном типе игры урон растёт от выдержанного прицела",
-      "Die Schrotflinte trifft aus der Nähe stärker und aus der Ferne schwächer, eine Granatenexplosion verletzt auch die Dinosaurier in ihrer Nähe. In der modernen Spielart erhöht ruhiges Zielen den Schaden",
-      "La escopeta hace más daño de cerca y menos de lejos, la explosión de una granada también hiere a los dinosaurios cercanos. En el tipo de juego moderno, apuntar con calma aumenta el daño",
-      "Le fusil à pompe frappe plus fort de près et moins fort de loin, l'explosion d'une grenade blesse aussi les dinosaures proches. En type de jeu moderne, une visée stable augmente les dégâts",
-      "A espingarda causa mais dano de perto e menos de longe, a explosão de uma granada também fere os dinossauros próximos. No tipo de jogo moderno, uma mira firme aumenta o dano",
-      "ショットガンは近いほど強く遠いほど弱くなり、グレネードの爆発は近くの恐竜にもダメージを与えます。モダンのゲームタイプでは照準を安定させるとダメージが増えます",
-      "霰弹枪近距离伤害更高、远距离更低，榴弹爆炸也会伤及附近的恐龙。在现代游戏类型中，稳定瞄准会提高伤害",
-      "Il fucile colpisce più forte da vicino e meno da lontano, l'esplosione di una granata ferisce anche i dinosauri vicini. Nel tipo di gioco Moderno, una mira stabile aumenta i danni",
-      "تصيب البندقية بقوة أكبر من قريب وأضعف من بعيد، وانفجار القنبلة يصيب الديناصورات القريبة منه أيضا. في النمط الحديث يزيد التصويب الثابت من الضرر" },
+    { "Against the original damage. Handgun: x0.8 with the crosshair open, up to x1.5 closed. Shotgun: everyone in its cone, x1.5 up close to x0.5 from 6.5 m. Grenade gun: x1 to x1.2 for the one it hits, x1 to x0.35 for others within 2.2 m",
+      "Множитель к урону оригинала. Пистолет: x0.8 с раскрытым перекрестием, до x1.5 со сведённым. Дробовик: все в конусе, от x1.5 вблизи до x0.5 с 6.5 м. Гранатомёт: от x1 до x1.2 тому, в кого попал, от x1 до x0.35 остальным в радиусе 2.2 м",
+      "Faktor zum Originalschaden. Pistole: x0.8 bei offenem Fadenkreuz, bis x1.5 bei geschlossenem. Schrotflinte: alle im Kegel, x1.5 aus der Nähe bis x0.5 ab 6.5 m. Granatwerfer: x1 bis x1.2 für das getroffene Ziel, x1 bis x0.35 für andere im Umkreis von 2.2 m",
+      "Multiplicador del daño original. Pistola: x0.8 con la retícula abierta, hasta x1.5 cerrada. Escopeta: todos los que estén en su cono, de x1.5 de cerca a x0.5 desde 6.5 m. Lanzagranadas: de x1 a x1.2 al que alcanza, de x1 a x0.35 a los demás en 2.2 m",
+      "Par rapport aux dégâts d'origine. Pistolet : x0.8 réticule ouvert, jusqu'à x1.5 fermé. Fusil à pompe : tous ceux dans son cône, de x1.5 de près à x0.5 dès 6.5 m. Lance-grenades : de x1 à x1.2 pour la cible touchée, de x1 à x0.35 pour les autres à 2.2 m",
+      "Multiplicador do dano original. Pistola: x0.8 com a mira aberta, até x1.5 fechada. Espingarda: todos no seu cone, de x1.5 de perto a x0.5 a partir de 6.5 m. Lança-granadas: de x1 a x1.2 em quem acerta, de x1 a x0.35 nos outros em até 2.2 m",
+      "オリジナル版のダメージに対する倍率。ハンドガン:照準が開いているとx0.8、閉じると最大x1.5。ショットガン:円錐内の全員に命中、近距離のx1.5から6.5 m以遠のx0.5まで。グレネードガン:直撃した相手はx1からx1.2、2.2 m以内の他の恐竜はx1からx0.35",
+      "相对原版伤害的倍率。手枪：准星张开时x0.8，收拢后最高x1.5。霰弹枪：命中锥形范围内的所有目标，近处x1.5，6.5米外x0.5。榴弹枪：直接击中的目标x1至x1.2，2.2米内的其他目标x1至x0.35",
+      "Moltiplicatore del danno originale. Pistola: x0.8 con il mirino aperto, fino a x1.5 chiuso. Fucile: tutti quelli nel suo cono, da x1.5 da vicino a x0.5 da 6.5 m. Lanciagranate: da x1 a x1.2 per chi colpisce, da x1 a x0.35 per gli altri entro 2.2 m",
+      "مضاعف الضرر الأصلي. المسدس: x0.8 وعلامة التصويب مفتوحة، وحتى x1.5 وهي مغلقة. البندقية: كل من في مخروطها، من x1.5 عن قرب إلى x0.5 من 6.5 م. قاذف القنابل: من x1 إلى x1.2 لمن تصيبه القنبلة، ومن x1 إلى x0.35 للآخرين ضمن 2.2 م" },
+    { "Against the original damage. Handgun: x1. Shotgun: x1.5 up close to x0.5 from 6.5 m. Grenade gun: x1 for the one it hits, x1 to x0.35 for others within 2.2 m",
+      "Множитель к урону оригинала. Пистолет: x1. Дробовик: от x1.5 вблизи до x0.5 с 6.5 м. Гранатомёт: x1 тому, в кого попал, от x1 до x0.35 остальным в радиусе 2.2 м",
+      "Faktor zum Originalschaden. Pistole: x1. Schrotflinte: x1.5 aus der Nähe bis x0.5 ab 6.5 m. Granatwerfer: x1 für das getroffene Ziel, x1 bis x0.35 für andere im Umkreis von 2.2 m",
+      "Multiplicador del daño original. Pistola: x1. Escopeta: de x1.5 de cerca a x0.5 desde 6.5 m. Lanzagranadas: x1 al que alcanza, de x1 a x0.35 a los demás en 2.2 m",
+      "Par rapport aux dégâts d'origine. Pistolet : x1. Fusil à pompe : de x1.5 de près à x0.5 dès 6.5 m. Lance-grenades : x1 pour la cible touchée, de x1 à x0.35 pour les autres à 2.2 m",
+      "Multiplicador do dano original. Pistola: x1. Espingarda: de x1.5 de perto a x0.5 a partir de 6.5 m. Lança-granadas: x1 em quem acerta, de x1 a x0.35 nos outros em até 2.2 m",
+      "オリジナル版のダメージに対する倍率。ハンドガン:x1。ショットガン:近距離のx1.5から6.5 m以遠のx0.5まで。グレネードガン:直撃した相手はx1、2.2 m以内の他の恐竜はx1からx0.35",
+      "相对原版伤害的倍率。手枪：x1。霰弹枪：近处x1.5，6.5米外x0.5。榴弹枪：直接击中的目标x1，2.2米内的其他目标x1至x0.35",
+      "Moltiplicatore del danno originale. Pistola: x1. Fucile: da x1.5 da vicino a x0.5 da 6.5 m. Lanciagranate: x1 per chi colpisce, da x1 a x0.35 per gli altri entro 2.2 m",
+      "مضاعف الضرر الأصلي. المسدس: x1. البندقية: من x1.5 عن قرب إلى x0.5 من 6.5 م. قاذف القنابل: x1 لمن تصيبه القنبلة، ومن x1 إلى x0.35 للآخرين ضمن 2.2 م" },
     { "Damage as in the original game: the same at any range, and a grenade hurts only the dinosaur it hits",
       "Урон как в оригинальной игре: одинаковый на любом расстоянии, граната ранит только того динозавра, в которого попала",
       "Schaden wie im Originalspiel: auf jede Entfernung gleich, und eine Granate verletzt nur den Dinosaurier, den sie trifft",
@@ -639,10 +1211,7 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "Quanto inclinare lo stick destro prima che la telecamera inizi a muoversi",
       "مقدار إمالة العصا اليمنى قبل أن تبدأ الكاميرا بالحركة" },
     /* 15.09 вечер: «Cutscene Skip» убран из меню (пропуск всегда включён); «Door Transitions»
-     * стал «Door Transitions Skip» (Вкл = пропуск) */
-    { "Door Transitions Skip", "Пропуск сцен дверей", "Türsequenzen überspringen", "Omitir transiciones de puertas",
-      "Passer les transitions des portes", "Pular transições de portas", "ドア演出スキップ", "跳过开门过场",
-      "Salta transizioni delle porte", "تخطي مشاهد الأبواب" },
+     * стал «Door Auto Skip» (Вкл = пропуск) */
     { "On: the next room loads right away. Off: the door-opening scenes play as in the original",
       "Вкл - следующая комната загружается сразу. Выкл - сцены открытия дверей идут, как в оригинале",
       "An: Der nächste Raum lädt sofort. Aus: Die Türöffnungsszenen laufen wie im Original",
@@ -654,36 +1223,12 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "Sì: la stanza successiva si carica subito. No: le scene delle porte vengono riprodotte come nell'originale",
       "تشغيل: تحمل الغرفة التالية فورا. إيقاف: تعرض مشاهد فتح الأبواب كما في الأصل" },
     /* 16.11: затемнение при пропуске двери */
-    { "Door Skip Fade", "Пропуск с затемнением", "Überspringen mit Abblende", "Omitir con fundido", "Passer avec fondu",
-      "Pular com escurecimento", "スキップ時の暗転", "跳过时淡入淡出", "Salta con dissolvenza", "التخطي مع التعتيم" },
-    { "With Door Transitions Skip on. On: the screen fades to black and the next room fades in, as in the original. Off: the next room appears at once",
-      "При пропуске сцен дверей. Вкл - экран темнеет, следующая комната проявляется из темноты, как в оригинале. Выкл - следующая комната появляется сразу",
-      "Bei übersprungenen Türsequenzen. An: Das Bild blendet ab und der nächste Raum blendet auf, wie im Original. Aus: Der nächste Raum erscheint sofort",
-      "Con las transiciones de puertas omitidas. Sí: la pantalla se funde a negro y la siguiente sala aparece con un fundido, como en el original. No: la siguiente sala aparece al instante",
-      "Avec les transitions des portes passées. Oui : l'écran passe au noir et la pièce suivante apparaît en fondu, comme dans l'original. Non : la pièce suivante apparaît aussitôt",
-      "Com as transições de portas puladas. Sim: a tela escurece e a próxima sala surge do escuro, como no original. Não: a próxima sala aparece na hora",
-      "ドア演出スキップがオンのとき。オン:オリジナルと同じく画面が暗転し、次の部屋がフェードインします。オフ:次の部屋がすぐに表示されます",
-      "开启跳过开门过场时。开：像原版一样画面渐暗，下一个房间渐显。关：下一个房间立即出现",
-      "Con le transizioni delle porte saltate. Sì: lo schermo sfuma al nero e la stanza successiva appare in dissolvenza, come nell'originale. No: la stanza successiva appare subito",
-      "عند تخطي مشاهد الأبواب. تشغيل: تظلم الشاشة ثم تظهر الغرفة التالية تدريجيا، كما في الأصل. إيقاف: تظهر الغرفة التالية فورا" },
     /* 07.12: пропуск двери нажатием кнопки пропуска (Door Skip Button) */
     { "Door Skip Button", "Пропуск дверей кнопкой", "Tür per Taste überspringen", "Omitir puertas con botón",
       "Passer les portes par touche", "Pular portas com botão", "ボタンでドア演出スキップ", "按键跳过开门过场",
       "Salta porte con tasto", "تخطي الأبواب بزر" },
-    { "With Door Transitions Skip off. On: during a door-opening scene, press Space or Pause (Start on a gamepad) and the next room loads right away. Off: the scene plays to the end",
-      "При выключенном пропуске сцен дверей. Вкл - во время сцены открытия двери нажми Пробел или паузу (Start на геймпаде), и следующая комната загрузится сразу. Выкл - сцена идёт до конца",
-      "Bei abgeschaltetem Überspringen der Türsequenzen. An: Während einer Türöffnungsszene Leertaste oder Pause drücken (Start am Gamepad), und der nächste Raum lädt sofort. Aus: Die Szene läuft bis zum Ende",
-      "Con las transiciones de puertas sin omitir. Sí: durante una escena de puerta, pulsa Espacio o Pausa (Start en el mando) y la siguiente sala carga al instante. No: la escena se reproduce hasta el final",
-      "Avec les transitions des portes non passées. Oui : pendant une scène d'ouverture de porte, appuyez sur Espace ou Pause (Start sur la manette) et la pièce suivante se charge aussitôt. Non : la scène se joue jusqu'au bout",
-      "Com as transições de portas sem pular. Sim: durante uma cena de abrir porta, aperte Espaço ou Pausa (Start no controle) e a próxima sala carrega na hora. Não: a cena é exibida até o fim",
-      "ドア演出スキップがオフのとき。オン:ドアを開ける演出中にスペースかポーズ(ゲームパッドはStart)を押すと、次の部屋をすぐ読み込みます。オフ:演出を最後まで再生します",
-      "关闭跳过开门过场时。开：开门过场中按空格或暂停键（手柄为Start），立即载入下一个房间。关：过场播放到结束",
-      "Con le transizioni delle porte non saltate. Sì: durante una scena di apertura porta, premi Spazio o Pausa (Start sul controller) e la stanza successiva si carica subito. No: la scena viene riprodotta fino alla fine",
-      "عند إيقاف تخطي مشاهد الأبواب. تشغيل: أثناء مشهد فتح الباب اضغط المسافة أو الإيقاف المؤقت (Start في يد التحكم) فتحمل الغرفة التالية فورا. إيقاف: يعرض المشهد حتى نهايته" },
     { "Crosshair", "Прицел", "Fadenkreuz", "Retícula", "Réticule", "Mira", "照準", "准星", "Mirino", "علامة التصويب" },
     /* 23.09: вид предметов (вкладка GAME) */
-    { "Item View", "Вид предметов", "Gegenstände", "Vista de objetos", "Affichage des objets", "Exibição de itens",
-      "アイテム表示", "道具显示", "Vista degli oggetti", "عرض الأغراض" },
     { "Modern: pickups lie still on the floor. Original: they spin and sit where the original game puts them",
       "Современный - предметы лежат неподвижно на полу. Оригинальный - крутятся и стоят там, где их ставит оригинальная игра",
       "Modern: Gegenstände liegen ruhig auf dem Boden. Original: Sie drehen sich und stehen dort, wo das Originalspiel sie platziert",
@@ -694,6 +1239,19 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "现代：道具静止地放在地面上。原版：像原版游戏一样旋转并放在原来的位置",
       "Moderno: gli oggetti restano fermi sul pavimento. Originale: ruotano e stanno dove li mette il gioco originale",
       "حديث: تبقى الأغراض ساكنة على الأرض. أصلي: تدور وتوجد حيث تضعها اللعبة الأصلية" },
+    /* 29.12.2026: how a picked item is shown (вкладка GAME) */
+    { "Item Pickup", "Подбор предметов", "Gegenstand aufheben", "Recogida de objetos", "Ramassage des objets", "Coleta de itens",
+      "アイテム取得", "道具拾取", "Raccolta oggetti", "التقاط الأغراض" },
+    { "Modern: the item you take appears in a small window over the room. Original: the item screen of the original game opens",
+      "Современный - взятый предмет появляется в небольшом окне поверх комнаты. Оригинальный - открывается экран предметов оригинальной игры",
+      "Modern: Der genommene Gegenstand erscheint in einem kleinen Fenster über dem Raum. Original: Der Gegenstandsbildschirm des Originalspiels öffnet sich",
+      "Moderno: el objeto recogido aparece en una pequeña ventana sobre la sala. Original: se abre la pantalla de objetos del juego original",
+      "Moderne : l'objet pris apparaît dans une petite fenêtre par-dessus la salle. Original : l'écran d'objets du jeu d'origine s'ouvre",
+      "Moderno: o item pego aparece em uma pequena janela sobre a sala. Original: abre a tela de itens do jogo original",
+      "モダン:取ったアイテムが部屋の上の小さなウィンドウに表示されます。オリジナル:オリジナル版のアイテム画面が開きます",
+      "现代：拾取的道具显示在房间画面上的小窗口中。原版：打开原版游戏的道具画面",
+      "Moderno: l'oggetto preso appare in una piccola finestra sopra la stanza. Originale: si apre la schermata degli oggetti del gioco originale",
+      "حديث: يظهر الغرض الذي تأخذه في نافذة صغيرة فوق الغرفة. أصلي: تفتح شاشة الأغراض في اللعبة الأصلية" },
     /* 12.10: подсветка предметов (вкладка GAME) */
     { "Item Highlight", "Подсветка предметов", "Gegenstände hervorheben", "Resaltar objetos", "Surbrillance des objets",
       "Destacar itens", "アイテムの光", "道具高亮", "Evidenzia oggetti", "إبراز الأغراض" },
@@ -760,14 +1318,6 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "4と同じですが、歩行中は構えていない時と同じ通常のカメラです",
       "同4，但行走时使用普通镜头，而非瞄准镜头", "Come 4, e camminando la telecamera è quella normale, non quella di mira",
       "مثل 4، وأثناء المشي تكون الكاميرا العادية لا كاميرا التصويب" },
-    { "Crosshair While Walking",
-      "Перекрестие на ходу",
-      "Fadenkreuz beim Gehen",
-      "Retícula al caminar",
-      "Réticule en marchant",
-      "Mira ao andar",
-      "移動中の照準",
-      "移动时的准星", "Mirino in movimento", "علامة التصويب أثناء المشي" },
     { "On: the crosshair stays on the screen while Regina walks with the weapon raised. Off: it is hidden while she walks and comes back when she stops",
       "Вкл - перекрестие видно и когда Регина идёт с поднятым оружием. Выкл - на ходу оно скрыто и возвращается, как только она остановится",
       "An: Das Fadenkreuz bleibt sichtbar, während Regina mit erhobener Waffe geht. Aus: Beim Gehen ist es ausgeblendet und kehrt zurück, sobald sie stehen bleibt",
@@ -829,6 +1379,19 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "开：无需打开物品栏，用按键切换武器和弹药、装填。关：与原版相同",
       "Sì: armi, munizioni e ricarica sui tasti, senza l'inventario. No: come nel gioco originale",
       "تشغيل: الأسلحة والذخيرة وإعادة التلقيم بالأزرار دون فتح المخزون. إيقاف: كما في اللعبة الأصلية" },
+    /* 14.12.2026: удар ногой после оглушения (dc_kick.c; вкладка GAME, по умолчанию выкл.) */
+    { "Stun Kick", "Удар ногой", "Tritt nach Betäubung", "Patada tras aturdir", "Coup de pied", "Chute após atordoar",
+      "スタンキック", "眩晕踢击", "Calcio dopo stordimento", "ركلة بعد الصعق" },
+    { "On: a head shot, quick heavy damage or breaking free of a grab stuns a raptor; press Action near it to kick. Off: as in the original game",
+      "Вкл - выстрел в голову, быстрый сильный урон или рывок из захвата оглушают раптора; действие рядом с ним - удар ногой. Выкл - как в оригинале",
+      "An: Kopftreffer, schneller hoher Schaden oder Losreißen aus einem Griff betäuben einen Raptor, Aktion in seiner Nähe löst einen Tritt aus. Aus: wie im Original",
+      "Sí: un disparo en la cabeza, mucho daño rápido o soltarse de un agarre aturden a un raptor; Acción cerca de él da una patada. No: como en el original",
+      "Oui : tir à la tête, gros dégâts rapides ou évasion d'une prise étourdissent un raptor ; Action près de lui : coup de pied. Non : comme dans l'original",
+      "Sim: um tiro na cabeça, muito dano rápido ou escapar de um agarrão atordoam um raptor; Ação perto dele dá um chute. Não: como no original",
+      "オン:頭部への命中、短時間の大ダメージ、つかみからの脱出でラプトルがひるみ、近くでアクションを押すと蹴りを放ちます。オフ:オリジナルと同じ",
+      "开：爆头、短时间内的重创或挣脱扑抓会让迅猛龙眩晕，在它附近按行动键即可踢击。关：与原版相同",
+      "Sì: un colpo alla testa, molti danni rapidi o liberarsi da una presa stordiscono un raptor; Azione vicino a lui dà un calcio. No: come nel gioco originale",
+      "تشغيل: إصابة الرأس أو ضرر كبير سريع أو الإفلات من القبضة يصعق الرابتور؛ اضغط إجراء قربه لتركله. إيقاف: كما في اللعبة الأصلية" },
     /* 04.11.2026 (GitHub #18): скорость инвентаря (вкладка GAME) */
     { "Inventory Speed", "Скорость инвентаря", "Inventartempo", "Velocidad del inventario", "Vitesse de l'inventaire",
       "Velocidade do inventário", "インベントリの速度", "物品栏速度", "Velocità dell'inventario", "سرعة المخزون" },
@@ -864,31 +1427,37 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "房间灯光在瑞吉娜和生物身下投出的柔和阴影。关：原版游戏的圆形阴影",
       "Ombre morbide delle lampade della stanza sotto Regina e le creature. No: le macchie d'ombra rotonde del gioco originale",
       "ظلال ناعمة من مصابيح الغرفة تحت ريجينا والمخلوقات. إيقاف: بقع الظل المستديرة في اللعبة الأصلية" },
+    { "Path Tracing", "Трассировка пути", "Path Tracing", "Trazado de trayectorias", "Path tracing", "Path tracing", "パストレーシング", "路径追踪", "Path tracing", "تتبع المسار" },   /* 23.12.2026 */
+    { "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS", "NVIDIA DLSS" },   /* 24.12.2026: NVIDIA DLSS */
+    { "AMD FSR", "AMD FSR", "AMD FSR", "AMD FSR", "AMD FSR", "AMD FSR", "AMD FSR", "AMD FSR", "AMD FSR", "AMD FSR" },   /* 28.12.2026: AMD FSR */
+    { "Native AA", "Native AA", "Native AA", "Native AA", "Native AA", "Native AA", "Native AA", "Native AA", "Native AA", "Native AA" },
+    { "Drawn at 67% of the size, AMD FSR restores the full one and smooths the edges in place of Anti-Aliasing. More frames", "Рисуется 67% размера, полный восстанавливает AMD FSR, она же сглаживает края вместо пункта «Сглаживание». Кадров больше", "Gezeichnet werden 67% der Größe, AMD FSR stellt die volle wieder her und glättet die Kanten anstelle der Kantenglättung. Mehr Bilder", "Se dibuja al 67% del tamaño, AMD FSR restaura el completo y suaviza los bordes en lugar del antialiasing. Más fotogramas", "Dessinée à 67% de la taille, AMD FSR rétablit la taille complète et lisse les bords à la place de l'anticrénelage. Plus d'images", "Desenhada a 67% do tamanho, o AMD FSR restaura o completo e suaviza as bordas no lugar do anti-aliasing. Mais quadros", "サイズの67%で描画し、AMD FSRが本来のサイズに戻します。輪郭もアンチエイリアスの代わりに滑らかにします。フレーム数が増えます", "以67%的尺寸绘制，由AMD FSR还原到完整尺寸，并代替抗锯齿平滑边缘。帧数更多", "Disegnata al 67% della dimensione, AMD FSR ripristina quella piena e smussa i bordi al posto dell'antialiasing. Più fotogrammi", "تُرسم بنسبة 67% من الحجم ويعيد AMD FSR الحجم الكامل وينعّم الحواف بدلاً من تنعيم الحواف العادي. إطارات أكثر" },
+    { "Drawn at 59% of the size, AMD FSR restores the full one. More frames than Quality", "Рисуется 59% размера, полный восстанавливает AMD FSR. Кадров больше, чем на «Качестве»", "Gezeichnet werden 59% der Größe, AMD FSR stellt die volle wieder her. Mehr Bilder als bei Qualität", "Se dibuja al 59% del tamaño, AMD FSR restaura el completo. Más fotogramas que en Calidad", "Dessinée à 59% de la taille, AMD FSR rétablit la taille complète. Plus d'images qu'en Qualité", "Desenhada a 59% do tamanho, o AMD FSR restaura o completo. Mais quadros que em Qualidade", "サイズの59%で描画し、AMD FSRが本来のサイズに戻します。クオリティよりフレーム数が増えます", "以59%的尺寸绘制，由AMD FSR还原到完整尺寸。帧数比“质量”更多", "Disegnata al 59% della dimensione, AMD FSR ripristina quella piena. Più fotogrammi che in Qualità", "تُرسم بنسبة 59% من الحجم ويعيد AMD FSR الحجم الكامل. إطارات أكثر من وضع الجودة" },
+    { "Drawn at half the size, AMD FSR restores the full one. Still more frames, thin lines are a little softer", "Рисуется половина размера, полный восстанавливает AMD FSR. Кадров ещё больше, тонкие линии чуть мягче", "Gezeichnet wird die halbe Größe, AMD FSR stellt die volle wieder her. Noch mehr Bilder, dünne Linien etwas weicher", "Se dibuja a la mitad del tamaño, AMD FSR restaura el completo. Aún más fotogramas, las líneas finas algo más suaves", "Dessinée à la moitié de la taille, AMD FSR rétablit la taille complète. Encore plus d'images, les lignes fines un peu plus douces", "Desenhada à metade do tamanho, o AMD FSR restaura o completo. Ainda mais quadros, linhas finas um pouco mais suaves", "半分のサイズで描画し、AMD FSRが本来のサイズに戻します。フレーム数がさらに増え、細い線は少し柔らかくなります", "以一半的尺寸绘制，由AMD FSR还原到完整尺寸。帧数更多，细线略微柔和", "Disegnata a metà dimensione, AMD FSR ripristina quella piena. Ancora più fotogrammi, linee sottili un po' più morbide", "تُرسم بنصف الحجم ويعيد AMD FSR الحجم الكامل. إطارات أكثر، والخطوط الرفيعة أنعم قليلاً" },
+    { "Drawn at a third of the size, AMD FSR restores the full one. The most frames, made for 4K screens", "Рисуется треть размера, полный восстанавливает AMD FSR. Больше всего кадров, режим для экранов 4K", "Gezeichnet wird ein Drittel der Größe, AMD FSR stellt die volle wieder her. Die meisten Bilder, gedacht für 4K-Bildschirme", "Se dibuja a un tercio del tamaño, AMD FSR restaura el completo. El máximo de fotogramas, pensado para pantallas 4K", "Dessinée au tiers de la taille, AMD FSR rétablit la taille complète. Le plus d'images, prévu pour les écrans 4K", "Desenhada a um terço do tamanho, o AMD FSR restaura o completo. O máximo de quadros, feito para telas 4K", "3分の1のサイズで描画し、AMD FSRが本来のサイズに戻します。フレーム数は最大、4K画面向けです", "以三分之一的尺寸绘制，由AMD FSR还原到完整尺寸。帧数最多，适合4K屏幕", "Disegnata a un terzo della dimensione, AMD FSR ripristina quella piena. Il massimo dei fotogrammi, pensata per schermi 4K", "تُرسم بثلث الحجم ويعيد AMD FSR الحجم الكامل. أكثر الإطارات، مخصص لشاشات 4K" },
+    { "Drawn in its full size, AMD FSR only smooths the edges. Fewer frames", "Рисуется в полном размере, AMD FSR только сглаживает края. Кадров меньше", "Gezeichnet wird die volle Größe, AMD FSR glättet nur die Kanten. Weniger Bilder pro Sekunde", "Se dibuja a tamaño completo, AMD FSR solo suaviza los bordes. Menos fotogramas", "Dessinée en pleine taille, AMD FSR ne fait que lisser les bords. Moins d'images par seconde", "Desenhada em tamanho completo, o AMD FSR só suaviza as bordas. Menos quadros", "本来のサイズで描画し、AMD FSRは輪郭を滑らかにするだけです。フレーム数は減ります", "按完整尺寸绘制，AMD FSR只用来平滑边缘。帧数较少", "Disegnata a dimensione piena, AMD FSR smussa soltanto i bordi. Meno fotogrammi", "تُرسم بالحجم الكامل ويقتصر AMD FSR على تنعيم الحواف. إطارات أقل" },
+    { "AMD FSR is not installed. The installer of the game can add it", "AMD FSR не установлена. Её может добавить установщик игры", "AMD FSR ist nicht installiert. Das Installationsprogramm des Spiels kann es hinzufügen", "AMD FSR no está instalado. El instalador del juego puede añadirlo", "AMD FSR n'est pas installé. L'installateur du jeu peut l'ajouter", "O AMD FSR não está instalado. O instalador do jogo pode adicioná-lo", "AMD FSRがインストールされていません。ゲームのインストーラーで追加できます", "未安装AMD FSR。可由游戏的安装程序添加", "AMD FSR non è installato. Il programma di installazione del gioco può aggiungerlo", "لم يُثبَّت AMD FSR. يمكن لبرنامج تثبيت اللعبة إضافته" },
+    { "This video card or its driver cannot run AMD FSR", "Эта видеокарта или её драйвер не запускает AMD FSR", "Diese Grafikkarte oder ihr Treiber kann AMD FSR nicht ausführen", "Esta tarjeta gráfica o su controlador no puede ejecutar AMD FSR", "Cette carte graphique ou son pilote ne peut pas exécuter AMD FSR", "Esta placa de vídeo ou o driver dela não consegue executar o AMD FSR", "このビデオカードまたはドライバーではAMD FSRを実行できません", "此显卡或其驱动程序无法运行AMD FSR", "Questa scheda video o il suo driver non può eseguire AMD FSR", "بطاقة الرسومات هذه أو برنامج تشغيلها لا يستطيع تشغيل AMD FSR" },
+    { "AMD FSR did not start. A newer driver of the video card may help", "AMD FSR не запустилась. Может помочь более новый драйвер видеокарты", "AMD FSR wurde nicht gestartet. Ein neuerer Grafikkartentreiber kann helfen", "AMD FSR no se inició. Un controlador más reciente de la tarjeta gráfica puede ayudar", "AMD FSR n'a pas démarré. Un pilote plus récent de la carte graphique peut aider", "O AMD FSR não iniciou. Um driver mais recente da placa de vídeo pode ajudar", "AMD FSRが起動しませんでした。より新しいビデオカードのドライバーで解決することがあります", "AMD FSR未能启动。更新显卡驱动程序可能会有帮助", "AMD FSR non si è avviato. Un driver più recente della scheda video può aiutare", "لم يبدأ AMD FSR. قد يساعد برنامج تشغيل أحدث لبطاقة الرسومات" },
+    { "Quality", "Качество", "Qualität", "Calidad", "Qualité", "Qualidade", "クオリティ", "质量", "Qualità", "الجودة" },
+    { "Balanced", "Баланс", "Ausgewogen", "Equilibrado", "Équilibré", "Equilibrado", "バランス", "平衡", "Bilanciato", "متوازن" },
+    { "Performance", "Производительность", "Leistung", "Rendimiento", "Performance", "Desempenho", "パフォーマンス", "性能", "Prestazioni", "الأداء" },
+    { "Ultra Performance", "Ультрапроизводительность", "Ultra-Leistung", "Ultrarrendimiento", "Ultra performance", "Ultradesempenho", "ウルトラパフォーマンス", "超级性能", "Ultra prestazioni", "الأداء الفائق" },
+    { "DLAA", "DLAA", "DLAA", "DLAA", "DLAA", "DLAA", "DLAA", "DLAA", "DLAA", "DLAA" },
+    { "The picture is drawn in its full size", "Картинка рисуется в полном размере", "Das Bild wird in voller Größe gezeichnet", "La imagen se dibuja a tamaño completo", "L'image est dessinée en pleine taille", "A imagem é desenhada em tamanho completo", "映像を本来のサイズで描画します", "画面按完整尺寸绘制", "L'immagine è disegnata a dimensione piena", "تُرسم الصورة بحجمها الكامل" },
+    { "Drawn at 67% of the size, NVIDIA DLSS restores the full one and smooths the edges in place of Anti-Aliasing. More frames, just as sharp", "Рисуется 67% размера, полный восстанавливает NVIDIA DLSS, она же сглаживает края вместо пункта «Сглаживание». Кадров больше, чёткость та же", "Gezeichnet werden 67% der Größe, NVIDIA DLSS stellt die volle wieder her und glättet die Kanten anstelle der Kantenglättung. Mehr Bilder, genauso scharf", "Se dibuja al 67% del tamaño, NVIDIA DLSS restaura el completo y suaviza los bordes en lugar del antialiasing. Más fotogramas, igual de nítido", "Dessinée à 67% de la taille, NVIDIA DLSS rétablit la taille complète et lisse les bords à la place de l'anticrénelage. Plus d'images, tout aussi net", "Desenhada a 67% do tamanho, o NVIDIA DLSS restaura o completo e suaviza as bordas no lugar do anti-aliasing. Mais quadros, com a mesma nitidez", "サイズの67%で描画し、NVIDIA DLSSが本来のサイズに戻します。輪郭もアンチエイリアスの代わりに滑らかにします。フレーム数が増え、鮮明さは同じです", "以67%的尺寸绘制，由NVIDIA DLSS还原到完整尺寸，并代替抗锯齿平滑边缘。帧数更多，清晰度相同", "Disegnata al 67% della dimensione, NVIDIA DLSS ripristina quella piena e smussa i bordi al posto dell'antialiasing. Più fotogrammi, stessa nitidezza", "تُرسم بنسبة 67% من الحجم ويعيد NVIDIA DLSS الحجم الكامل وينعّم الحواف بدلاً من تنعيم الحواف العادي. إطارات أكثر وبنفس الحدة" },
+    { "Drawn at 58% of the size, NVIDIA DLSS restores the full one. More frames than Quality", "Рисуется 58% размера, полный восстанавливает NVIDIA DLSS. Кадров больше, чем на «Качестве»", "Gezeichnet werden 58% der Größe, NVIDIA DLSS stellt die volle wieder her. Mehr Bilder als bei Qualität", "Se dibuja al 58% del tamaño, NVIDIA DLSS restaura el completo. Más fotogramas que en Calidad", "Dessinée à 58% de la taille, NVIDIA DLSS rétablit la taille complète. Plus d'images qu'en Qualité", "Desenhada a 58% do tamanho, o NVIDIA DLSS restaura o completo. Mais quadros que em Qualidade", "サイズの58%で描画し、NVIDIA DLSSが本来のサイズに戻します。クオリティよりフレーム数が増えます", "以58%的尺寸绘制，由NVIDIA DLSS还原到完整尺寸。帧数比“质量”更多", "Disegnata al 58% della dimensione, NVIDIA DLSS ripristina quella piena. Più fotogrammi che in Qualità", "تُرسم بنسبة 58% من الحجم ويعيد NVIDIA DLSS الحجم الكامل. إطارات أكثر من وضع الجودة" },
+    { "Drawn at half the size, NVIDIA DLSS restores the full one. Still more frames, thin lines are a little softer", "Рисуется половина размера, полный восстанавливает NVIDIA DLSS. Кадров ещё больше, тонкие линии чуть мягче", "Gezeichnet wird die halbe Größe, NVIDIA DLSS stellt die volle wieder her. Noch mehr Bilder, dünne Linien etwas weicher", "Se dibuja a la mitad del tamaño, NVIDIA DLSS restaura el completo. Aún más fotogramas, las líneas finas algo más suaves", "Dessinée à la moitié de la taille, NVIDIA DLSS rétablit la taille complète. Encore plus d'images, les lignes fines un peu plus douces", "Desenhada à metade do tamanho, o NVIDIA DLSS restaura o completo. Ainda mais quadros, linhas finas um pouco mais suaves", "半分のサイズで描画し、NVIDIA DLSSが本来のサイズに戻します。フレーム数がさらに増え、細い線は少し柔らかくなります", "以一半的尺寸绘制，由NVIDIA DLSS还原到完整尺寸。帧数更多，细线略微柔和", "Disegnata a metà dimensione, NVIDIA DLSS ripristina quella piena. Ancora più fotogrammi, linee sottili un po' più morbide", "تُرسم بنصف الحجم ويعيد NVIDIA DLSS الحجم الكامل. إطارات أكثر، والخطوط الرفيعة أنعم قليلاً" },
+    { "Drawn at a third of the size, NVIDIA DLSS restores the full one. The most frames, made for 4K screens", "Рисуется треть размера, полный восстанавливает NVIDIA DLSS. Больше всего кадров, режим для экранов 4K", "Gezeichnet wird ein Drittel der Größe, NVIDIA DLSS stellt die volle wieder her. Die meisten Bilder, gedacht für 4K-Bildschirme", "Se dibuja a un tercio del tamaño, NVIDIA DLSS restaura el completo. El máximo de fotogramas, pensado para pantallas 4K", "Dessinée au tiers de la taille, NVIDIA DLSS rétablit la taille complète. Le plus d'images, prévu pour les écrans 4K", "Desenhada a um terço do tamanho, o NVIDIA DLSS restaura o completo. O máximo de quadros, feito para telas 4K", "3分の1のサイズで描画し、NVIDIA DLSSが本来のサイズに戻します。フレーム数は最大、4K画面向けです", "以三分之一的尺寸绘制，由NVIDIA DLSS还原到完整尺寸。帧数最多，适合4K屏幕", "Disegnata a un terzo della dimensione, NVIDIA DLSS ripristina quella piena. Il massimo dei fotogrammi, pensata per schermi 4K", "تُرسم بثلث الحجم ويعيد NVIDIA DLSS الحجم الكامل. أكثر الإطارات، مخصص لشاشات 4K" },
+    { "Drawn in its full size, NVIDIA DLSS only smooths the edges. The cleanest picture, fewer frames", "Рисуется в полном размере, NVIDIA DLSS только сглаживает края. Самая чистая картинка, кадров меньше", "Gezeichnet wird die volle Größe, NVIDIA DLSS glättet nur die Kanten. Das sauberste Bild, weniger Bilder pro Sekunde", "Se dibuja a tamaño completo, NVIDIA DLSS solo suaviza los bordes. La imagen más limpia, menos fotogramas", "Dessinée en pleine taille, NVIDIA DLSS ne fait que lisser les bords. L'image la plus propre, moins d'images par seconde", "Desenhada em tamanho completo, o NVIDIA DLSS só suaviza as bordas. A imagem mais limpa, menos quadros", "本来のサイズで描画し、NVIDIA DLSSは輪郭を滑らかにするだけです。最もきれいな映像、フレーム数は減ります", "按完整尺寸绘制，NVIDIA DLSS只用来平滑边缘。画面最干净，帧数较少", "Disegnata a dimensione piena, NVIDIA DLSS smussa soltanto i bordi. L'immagine più pulita, meno fotogrammi", "تُرسم بالحجم الكامل ويقتصر NVIDIA DLSS على تنعيم الحواف. أنقى صورة، وإطارات أقل" },
+    { "NVIDIA DLSS is not installed. The installer of the game can add it", "NVIDIA DLSS не установлена. Её может добавить установщик игры", "NVIDIA DLSS ist nicht installiert. Das Installationsprogramm des Spiels kann es hinzufügen", "NVIDIA DLSS no está instalado. El instalador del juego puede añadirlo", "NVIDIA DLSS n'est pas installé. L'installateur du jeu peut l'ajouter", "O NVIDIA DLSS não está instalado. O instalador do jogo pode adicioná-lo", "NVIDIA DLSSがインストールされていません。ゲームのインストーラーで追加できます", "未安装NVIDIA DLSS。可由游戏的安装程序添加", "NVIDIA DLSS non è installato. Il programma di installazione del gioco può aggiungerlo", "لم يُثبَّت NVIDIA DLSS. يمكن لبرنامج تثبيت اللعبة إضافته" },
+    { "Needs an NVIDIA GeForce RTX video card", "Нужна видеокарта NVIDIA GeForce RTX", "Benötigt eine Grafikkarte NVIDIA GeForce RTX", "Necesita una tarjeta gráfica NVIDIA GeForce RTX", "Nécessite une carte graphique NVIDIA GeForce RTX", "Requer uma placa de vídeo NVIDIA GeForce RTX", "NVIDIA GeForce RTXのビデオカードが必要です", "需要NVIDIA GeForce RTX显卡", "Richiede una scheda video NVIDIA GeForce RTX", "يتطلب بطاقة رسومات NVIDIA GeForce RTX" },
+    { "Needs a newer NVIDIA driver", "Нужен более новый драйвер NVIDIA", "Benötigt einen neueren NVIDIA-Treiber", "Necesita un controlador de NVIDIA más reciente", "Nécessite un pilote NVIDIA plus récent", "Requer um driver NVIDIA mais recente", "より新しいNVIDIAドライバーが必要です", "需要更新的NVIDIA驱动程序", "Richiede un driver NVIDIA più recente", "يتطلب برنامج تشغيل NVIDIA أحدث" },
     { "Materials", "Материалы", "Materialien", "Materiales", "Matériaux", "Materiais", "マテリアル", "材质", "Materiali",
       "المواد" },
-    { "Reflections on floors, highlights on metal and tile, glowing screens and lamps with their light. Off: surfaces look as in the original game",
-      "Отражения на полу, блики на металле и кафеле, светящиеся экраны и лампы с их светом. Выкл - поверхности как в оригинальной игре",
-      "Spiegelungen auf Böden, Glanzlichter auf Metall und Fliesen, leuchtende Bildschirme und Lampen mit ihrem Licht. Aus: Oberflächen wie im Originalspiel",
-      "Reflejos en el suelo, brillos en metal y azulejos, pantallas y lámparas que brillan con su luz. No: superficies como en el juego original",
-      "Reflets sur le sol, éclats sur le métal et le carrelage, écrans et lampes lumineux avec leur lumière. Non : surfaces comme dans le jeu d'origine",
-      "Reflexos no chão, brilhos em metal e azulejos, telas e lâmpadas que brilham com sua luz. Não: superfícies como no jogo original",
-      "床の反射、金属やタイルのハイライト、光る画面やライトとその光。オフ:オリジナル版と同じ見た目",
-      "地面反射、金属和瓷砖上的高光、发光的屏幕和灯及其光照。关：表面与原版游戏相同",
-      "Riflessi sui pavimenti, lucentezza su metallo e piastrelle, schermi e lampade luminosi con la loro luce. No: superfici come nel gioco originale",
-      "انعكاسات على الأرضيات، ولمعان على المعدن والبلاط، وشاشات ومصابيح متوهجة بضوئها. إيقاف: تبدو الأسطح كما في اللعبة الأصلية" },
     { "Anti-Aliasing", "Сглаживание", "Kantenglättung", "Antialiasing", "Anticrénelage", "Anti-aliasing", "アンチエイリアス", "抗锯齿",
       "Anti-aliasing", "تنعيم الحواف" },
     /* 25.10.2026: + FXAA / SMAA / CMAA2 в меню сглаживания */
-    { "Smooths jagged edges. MSAA is the cleanest and takes the most video card time; FXAA, SMAA and CMAA2 are lighter filters of the finished picture",
-      "Сглаживает ступенчатые края. MSAA - самое чистое и больше всего нагружает видеокарту; FXAA, SMAA и CMAA2 - лёгкие фильтры готовой картинки",
-      "Glättet gezackte Kanten. MSAA ist am saubersten und kostet die meiste Grafikkarten-Leistung; FXAA, SMAA und CMAA2 sind leichtere Filter des fertigen Bildes",
-      "Suaviza los bordes dentados. MSAA es el más limpio y el que más exige a la tarjeta gráfica; FXAA, SMAA y CMAA2 son filtros más ligeros sobre la imagen final",
-      "Adoucit les bords crénelés. Le MSAA est le plus net et sollicite le plus la carte graphique ; FXAA, SMAA et CMAA2 sont des filtres plus légers appliqués à l'image finale",
-      "Suaviza as bordas serrilhadas. O MSAA é o mais limpo e o que mais exige da placa de vídeo; FXAA, SMAA e CMAA2 são filtros mais leves sobre a imagem final",
-      "ギザギザの縁をなめらかにします。MSAAは最もきれいですがビデオカードの負荷が最も大きく、FXAA・SMAA・CMAA2は完成した画像にかける軽いフィルターです",
-      "平滑锯齿边缘。MSAA 效果最干净，显卡负担也最大；FXAA、SMAA 和 CMAA2 是作用于最终画面的较轻滤镜",
-      "Smussa i bordi seghettati. L'MSAA è il più pulito e impegna di più la scheda video; FXAA, SMAA e CMAA2 sono filtri più leggeri sull'immagine finale",
-      "ينعم الحواف المسننة. MSAA هو الأنقى ويأخذ أكثر وقت من بطاقة الرسومات؛ FXAA وSMAA وCMAA2 مرشحات أخف للصورة النهائية" },
     /* значения сглаживания - названия технологий, во всех языках одинаковые */
     { "MSAA 2x", "MSAA 2x", "MSAA 2x", "MSAA 2x", "MSAA 2x", "MSAA 2x", "MSAA 2x", "MSAA 2x", "MSAA 2x", "MSAA 2x" },
     { "MSAA 4x", "MSAA 4x", "MSAA 4x", "MSAA 4x", "MSAA 4x", "MSAA 4x", "MSAA 4x", "MSAA 4x", "MSAA 4x", "MSAA 4x" },
@@ -898,16 +1467,6 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
     { "CMAA2", "CMAA2", "CMAA2", "CMAA2", "CMAA2", "CMAA2", "CMAA2", "CMAA2", "CMAA2", "CMAA2" },
     { "Ambient Occlusion", "Затенение", "Umgebungsverdeckung", "Oclusión ambiental", "Occlusion ambiante", "Oclusão de ambiente",
       "アンビエントオクルージョン", "环境光遮蔽", "Occlusione ambientale", "الإطباق المحيطي" },
-    { "Soft shading in corners and where objects meet the floor (SSAO): low, medium or high strength",
-      "Мягкое затенение в углах и там, где предметы касаются пола (SSAO): слабое, среднее или сильное",
-      "Weiche Schattierung in Ecken und dort, wo Gegenstände den Boden berühren (SSAO): niedrig, mittel oder hoch",
-      "Sombreado suave en las esquinas y donde los objetos tocan el suelo (SSAO): bajo, medio o alto",
-      "Ombrage doux dans les coins et là où les objets touchent le sol (SSAO) : faible, moyen ou élevé",
-      "Sombreamento suave nos cantos e onde os objetos tocam o chão (SSAO): baixo, médio ou alto",
-      "隅や物が床に接する部分の柔らかい陰影(SSAO):弱・中・強",
-      "角落和物体接触地面处的柔和阴影（SSAO）：弱、中或强",
-      "Ombreggiatura morbida negli angoli e dove gli oggetti toccano il pavimento (SSAO): intensità bassa, media o alta",
-      "تظليل ناعم في الزوايا وحيث تلامس الأجسام الأرض (SSAO): بقوة منخفضة أو متوسطة أو عالية" },
     /* 27.09: дымка у ламп (вкладка GRAPHICS) */
     { "Lamp Haze", "Дымка у ламп", "Lampendunst", "Neblina de luces", "Brume lumineuse", "Névoa das luzes",
       "ランプのもや", "灯光雾气", "Foschia delle luci", "ضباب المصابيح" },
@@ -934,20 +1493,27 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "房间灯具的光，带有墙壁的阴影和表面反射的光。关：原版游戏绘制的光照",
       "Luce delle lampade della stanza, con le ombre dei muri e la luce riflessa dalle superfici. No: la luce dipinta del gioco originale",
       "ضوء مصابيح الغرفة مع ظلال الجدران والضوء المنعكس عن الأسطح. إيقاف: الضوء المرسوم في اللعبة الأصلية" },
+    /* 14.12.2026: свет тремя значениями (вкладка GRAPHICS, Experimental; "Original" - выше, у типа игры) */
+    { "Lighting", "Свет", "Beleuchtung", "Iluminación", "Éclairage", "Iluminação", "照明", "光照", "Illuminazione", "الإضاءة" },
+    { "Characters", "На персонажах", "Figuren", "Personajes", "Personnages", "Personagens", "キャラクター", "角色", "Personaggi",
+      "الشخصيات" },
+    { "Full", "Полный", "Voll", "Completa", "Complet", "Completa", "フル", "完整", "Completa", "كاملة" },
+    /* 29.12.2026: Lighting: Shadows Only */
+    { "Shadows Only", "Только тени", "Nur Schatten", "Solo sombras", "Ombres seules", "Só sombras", "影のみ", "仅阴影", "Solo ombre", "الظلال فقط" },
+    { "The room's lamps light the whole room, with shadows from walls and light bounced off surfaces, in place of the painted light of the original game",
+      "Лампы комнаты освещают всю комнату, с тенями от стен и светом, отражённым от поверхностей, вместо нарисованного света оригинала",
+      "Die Raumlampen beleuchten den ganzen Raum, mit Schatten von Wänden und von Flächen zurückgeworfenem Licht, statt des gemalten Lichts des Originalspiels",
+      "Las lámparas de la sala iluminan toda la sala, con sombras de las paredes y luz reflejada por las superficies, en lugar de la luz pintada del juego original",
+      "Les lampes de la pièce éclairent toute la salle, avec les ombres des murs et la lumière renvoyée par les surfaces, à la place de la lumière peinte du jeu original",
+      "As lâmpadas da sala iluminam a sala inteira, com sombras das paredes e luz refletida pelas superfícies, no lugar da luz pintada do jogo original",
+      "部屋のライトが部屋全体を照らします。壁の影と面に反射した光もつき、オリジナルの描かれた光の代わりになります",
+      "房间灯光照亮整个房间，带有墙壁的阴影和表面反射的光，取代原版游戏绘制的光照",
+      "Le lampade della stanza illuminano tutta la stanza, con le ombre dei muri e la luce riflessa dalle superfici, al posto della luce dipinta del gioco originale",
+      "تضيء مصابيح الغرفة الغرفة كلها، مع ظلال الجدران والضوء المنعكس عن الأسطح، بدلاً من الضوء المرسوم في اللعبة الأصلية" },
     /* 02.11.2026: прежний MSAA по выборкам - пунктом; фильтр текстур (только 3D); фильтр вывода (вкладка SCREEN) */
     { "MSAA Texture Smoothing", "Сглаживание текстур MSAA", "MSAA-Texturglättung", "Suavizado de texturas MSAA",
       "Lissage des textures MSAA", "Suavização de texturas MSAA", "MSAAテクスチャ平滑化", "MSAA 纹理平滑",
       "Smussatura texture MSAA", "تنعيم الخامات MSAA" },
-    { "Only when Anti-Aliasing is MSAA. Also smooths see-through edges inside textures, such as grilles and fences, and fine texture detail. Much heavier on the video card",
-      "Только когда в «Сглаживание» выбран MSAA. Сглаживает ещё и прозрачные края внутри текстур (решётки, сетки) и мелкие детали текстур. Сильно нагружает видеокарту",
-      "Nur wenn Kantenglättung auf MSAA steht. Glättet auch durchsichtige Kanten in Texturen, etwa Gitter und Zäune, und feine Texturdetails. Belastet die Grafikkarte viel stärker",
-      "Solo con Antialiasing en MSAA. También suaviza los bordes transparentes dentro de las texturas, como rejas y vallas, y los detalles finos. Exige mucho más a la tarjeta gráfica",
-      "Seulement si l'Anticrénelage est sur MSAA. Lisse aussi les bords transparents dans les textures, comme les grilles et les clôtures, et les détails fins. Sollicite bien plus la carte graphique",
-      "Só com Anti-aliasing em MSAA. Também suaviza as bordas transparentes dentro das texturas, como grades e cercas, e os detalhes finos. Exige muito mais da placa de vídeo",
-      "アンチエイリアスがMSAAのときだけ。格子や金網などテクスチャ内の透明な縁と細かな模様もなめらかにします。ビデオカードの負荷が大きく増えます",
-      "仅在抗锯齿为 MSAA 时有效。同时平滑纹理内部的透明边缘（如栅栏、铁丝网）和细小纹理细节。显卡负担大幅增加",
-      "Solo con Anti-aliasing su MSAA. Smussa anche i bordi trasparenti dentro le texture, come grate e recinzioni, e i dettagli fini. Impegna molto di più la scheda video",
-      "فقط عندما يكون تنعيم الحواف على MSAA. ينعم أيضًا الحواف الشفافة داخل الخامات، مثل الشبكات والأسوار، والتفاصيل الدقيقة. يأخذ وقتًا أكثر بكثير من بطاقة الرسومات" },
     { "Texture Filtering", "Фильтр текстур", "Texturfilterung", "Filtrado de texturas", "Filtrage des textures",
       "Filtragem de texturas", "テクスチャフィルタリング", "纹理过滤", "Filtro texture", "تصفية الخامات" },
     /* 05.11.2026: фильтр текстур - три вида (Nearest Neighbor / Bilinear / Sharp Bilinear), подсказки понятнее */
@@ -982,9 +1548,6 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
     { "Experimental", "Экспериментальные", "Experimentell", "Experimental", "Expérimental", "Experimental",
       "実験的機能", "实验性功能", "Sperimentale", "تجريبي" },
     /* степени затенения (род — по «затенение»); «2x/4x/8x» у сглаживания не переводятся */
-    { "Low", "Слабое", "Niedrig", "Bajo", "Faible", "Baixo", "弱", "弱", "Basso", "منخفض" },
-    { "Medium", "Среднее", "Mittel", "Medio", "Moyen", "Médio", "中", "中", "Medio", "متوسط" },
-    { "High", "Сильное", "Hoch", "Alto", "Élevé", "Alto", "強", "强", "Alto", "مرتفع" },
     /* 15.11.2026 (проверка кода, Q1): строка «Graphics Preset» вкладки GRAPHICS. Ключи значений - заглавными: в атласе меню
      * значения и так рисуются заглавными, а «Low / Medium / High» выше заняты силой затенения с переводом по её роду */
     { "Graphics Preset", "Уровень графики", "Grafikprofil", "Perfil gráfico", "Profil graphique", "Perfil gráfico",
@@ -993,36 +1556,6 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
     { "MEDIUM", "Средний", "Mittel", "Medio", "Moyen", "Médio", "中", "中", "Medio", "متوسط" },
     { "HIGH", "Высокий", "Hoch", "Alto", "Élevé", "Alto", "高", "高", "Alto", "مرتفع" },
     /* 15.11.2026 днём: было «For a weak video card» - в публичных текстах слов о слабых ПК нет (правило игрока 24.10) */
-    { "The lightest settings: SMAA, low Ambient Occlusion; Shadows, Materials and Lamp Haze off",
-      "Самые лёгкие настройки: SMAA, слабое затенение; тени, материалы и дымка у ламп выключены",
-      "Die leichtesten Einstellungen: SMAA, niedrige Umgebungsverdeckung; Schatten, Materialien und Lampendunst aus",
-      "Los ajustes más ligeros: SMAA, oclusión ambiental baja; sombras, materiales y neblina de luces desactivados",
-      "Les réglages les plus légers : SMAA, occlusion ambiante faible ; ombres, matériaux et brume lumineuse désactivés",
-      "As configurações mais leves: SMAA, oclusão de ambiente baixa; sombras, materiais e névoa das luzes desativados",
-      "最も軽い設定:SMAA、アンビエントオクルージョン弱、影・マテリアル・ランプのもやはオフ",
-      "最轻量的设置：SMAA，环境光遮蔽弱；阴影、材质和灯光雾气关闭",
-      "Le impostazioni più leggere: SMAA, occlusione ambientale bassa; ombre, materiali e foschia delle luci disattivati",
-      "أخف الإعدادات: SMAA، إطباق محيطي منخفض؛ الظلال والمواد وضباب المصابيح متوقفة" },
-    { "The settings the game comes with: SMAA, medium Ambient Occlusion, Shadows on; Materials and Lamp Haze off",
-      "Настройки, с которыми игра поставляется: SMAA, среднее затенение, тени включены; материалы и дымка у ламп выключены",
-      "Die Einstellungen, mit denen das Spiel ausgeliefert wird: SMAA, mittlere Umgebungsverdeckung, Schatten an; Materialien und Lampendunst aus",
-      "Los ajustes con los que viene el juego: SMAA, oclusión ambiental media, sombras activadas; materiales y neblina de luces desactivados",
-      "Les réglages d'origine du jeu : SMAA, occlusion ambiante moyenne, ombres activées ; matériaux et brume lumineuse désactivés",
-      "As configurações com que o jogo vem: SMAA, oclusão de ambiente média, sombras ativadas; materiais e névoa das luzes desativados",
-      "ゲームの初期設定:SMAA、アンビエントオクルージョン中、影はオン、マテリアルとランプのもやはオフ",
-      "游戏的默认设置：SMAA，环境光遮蔽中，阴影开启；材质和灯光雾气关闭",
-      "Le impostazioni con cui il gioco viene fornito: SMAA, occlusione ambientale media, ombre attive; materiali e foschia delle luci disattivati",
-      "الإعدادات التي تأتي بها اللعبة: SMAA، إطباق محيطي متوسط، الظلال مفعلة؛ المواد وضباب المصابيح متوقفة" },
-    { "MSAA 4x, high Ambient Occlusion, Shadows, Materials and Lamp Haze on. Needs a stronger video card",
-      "MSAA 4x, сильное затенение, тени, материалы и дымка у ламп включены. Нужна видеокарта помощнее",
-      "MSAA 4x, hohe Umgebungsverdeckung, Schatten, Materialien und Lampendunst an. Braucht eine stärkere Grafikkarte",
-      "MSAA 4x, oclusión ambiental alta, sombras, materiales y neblina de luces activados. Requiere una tarjeta gráfica más potente",
-      "MSAA 4x, occlusion ambiante élevée, ombres, matériaux et brume lumineuse activés. Demande une carte graphique plus puissante",
-      "MSAA 4x, oclusão de ambiente alta, sombras, materiais e névoa das luzes ativados. Exige uma placa de vídeo mais potente",
-      "MSAA 4x、アンビエントオクルージョン強、影・マテリアル・ランプのもやはオン。より高性能なビデオカードが必要です",
-      "MSAA 4x，环境光遮蔽强，阴影、材质和灯光雾气开启。需要性能更强的显卡",
-      "MSAA 4x, occlusione ambientale alta, ombre, materiali e foschia delle luci attivi. Richiede una scheda video più potente",
-      "MSAA 4x، إطباق محيطي مرتفع، الظلال والمواد وضباب المصابيح مفعلة. يحتاج إلى بطاقة رسومات أقوى" },
     { "Your own choice of the settings below",
       "Ваш собственный выбор настроек ниже",
       "Deine eigene Auswahl der Einstellungen unten",
@@ -1806,6 +2339,16 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "穿门追击",
       "Seguono oltre le porte",
       "اللحاق عبر الأبواب" },
+    { "Bodies Stay",
+      "Трупы остаются",
+      "Leichen bleiben",
+      "Los cuerpos se quedan",
+      "Les corps restent",
+      "Os corpos ficam",
+      "死体が残る",
+      "尸体保留",
+      "I corpi restano",
+      "الجثث تبقى" },
     { "Frozen Dinosaurs",
       "Динозавры стоят",
       "Erstarrte Dinosaurier",
@@ -2345,6 +2888,16 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "恐龙是否跟随瑞吉娜进入下一个房间。总是：所有追击她的恐龙都会穿过门",
       "Se i dinosauri seguono Regina nella stanza successiva. Sempre: ogni dinosauro che la insegue passa dalla porta",
       "هل تتبع الديناصورات ريجينا إلى الغرفة التالية. دائما: كل ديناصور يطاردها يعبر الباب" },
+    { "Killed dinosaurs stay where they fell, also when Regina comes back to the room",
+      "Убитые динозавры лежат там, где упали, и когда Регина возвращается в комнату",
+      "Getötete Dinosaurier bleiben liegen, wo sie gefallen sind, auch wenn Regina in den Raum zurückkehrt",
+      "Los dinosaurios muertos se quedan donde cayeron, también cuando Regina vuelve a la sala",
+      "Les dinosaures tués restent là où ils sont tombés, même quand Regina revient dans la pièce",
+      "Os dinossauros mortos ficam onde caíram, também quando Regina volta à sala",
+      "倒した恐竜は倒れた場所に残ります。レジーナが部屋に戻ってきても残っています",
+      "被杀死的恐龙留在倒下的地方，瑞吉娜回到房间时也一样",
+      "I dinosauri uccisi restano dove sono caduti, anche quando Regina torna nella stanza",
+      "تبقى الديناصورات المقتولة حيث سقطت، حتى عندما تعود ريجينا إلى الغرفة" },
     { "Dinosaurs stand still; shots still hurt them",
       "Динозавры стоят на месте; выстрелы их по-прежнему ранят",
       "Dinosaurier stehen still; Schüsse verletzen sie trotzdem",
@@ -2932,16 +3485,16 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "获得",
       "Ottieni",
       "منح" },
-    { "A full stack of the chosen item goes in the bag, as much as fits. Only during play",
-      "Полная стопка выбранного предмета ложится в сумку, сколько влезет. Только во время игры",
-      "Ein voller Stapel des gewählten Gegenstands kommt in die Tasche, so viel hineinpasst. Nur während des Spiels",
-      "Un lote completo del objeto elegido va a la bolsa, lo que quepa. Solo durante la partida",
-      "Une pile complète de l'objet choisi va dans le sac, autant qu'il en tient. Seulement en jeu",
-      "Uma pilha completa do item escolhido vai para a bolsa, o quanto couber. Só durante o jogo",
-      "選んだアイテムを1枠分いっぱいまでバッグに入れます。入る分だけ。プレイ中のみ",
-      "把一整组所选物品放进包里，能放多少放多少。仅限游戏中",
-      "Una pila completa dell'oggetto scelto va nella borsa, quanto ci sta. Solo durante il gioco",
-      "تدخل رزمة كاملة من العنصر المختار إلى الحقيبة بقدر ما تتسع. أثناء اللعب فقط" },
+    { "A full stack of the chosen item goes in the bag. No room - the rest lies in a box next to Regina. From the main menu - once you are in the game",
+      "Полная стопка выбранного предмета ложится в сумку. Нет места - остальное лежит в ящичке рядом с Региной. Из главного меню - когда начнётся игра",
+      "Ein voller Stapel des gewählten Gegenstands kommt in die Tasche. Kein Platz - der Rest liegt in einer Kiste neben Regina. Vom Hauptmenü aus - sobald du spielst",
+      "Un lote completo del objeto elegido va a la bolsa. Si no cabe, el resto queda en una caja junto a Regina. Desde el menú principal - cuando empieces a jugar",
+      "Une pile complète de l'objet choisi va dans le sac. Sans place, le reste est dans une boîte à côté de Regina. Depuis le menu principal - dès que vous jouez",
+      "Uma pilha completa do item escolhido vai para a bolsa. Sem espaço, o resto fica numa caixa ao lado de Regina. Do menu principal - quando você estiver no jogo",
+      "選んだアイテムを1枠分バッグに入れます。入らない分は、レジーナのそばに箱で置かれます。メインメニューからは、プレイを始めたときに入ります",
+      "把一整组所选物品放进包里。放不下的装在箱子里，放在瑞吉娜旁边。在主菜单中选择时，进入游戏后放入",
+      "Una pila completa dell'oggetto scelto va nella borsa. Se non c'è posto, il resto è in una scatola accanto a Regina. Dal menu principale - appena giochi",
+      "تدخل رزمة كاملة من العنصر المختار إلى الحقيبة. إن لم يتسع المكان يوضع الباقي في صندوق بجانب ريجينا. من القائمة الرئيسية - عند بدء اللعب" },
     { "9mm Parabellum",
       "9 мм Парабеллум",
       "9mm Parabellum",
@@ -3152,6 +3705,28 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "包里没有空位",
       "Non c'è posto nella borsa",
       "لا مكان في الحقيبة" },
+    /* 25.12.2026: Give with a full bag: the rest lies on the floor in a box */
+    { "No room in the bag: a box lies next to Regina",
+      "В сумке нет места: ящичек лежит рядом с Региной",
+      "Kein Platz in der Tasche: eine Kiste liegt neben Regina",
+      "No hay sitio en la bolsa: hay una caja junto a Regina",
+      "Plus de place dans le sac : une boîte est à côté de Regina",
+      "Não há espaço na bolsa: há uma caixa ao lado de Regina",
+      "バッグに空きがありません。レジーナのそばに箱があります",
+      "包里没有空位，箱子放在瑞吉娜旁边",
+      "Non c'è posto nella borsa: una scatola è accanto a Regina",
+      "لا مكان في الحقيبة، هناك صندوق بجانب ريجينا" },
+    /* 25.12.2026: Give in the main menu, in a scene, in a question: the item waits */
+    { "You get it once you are in the game",
+      "Появится в сумке, когда начнётся игра",
+      "Kommt in die Tasche, sobald du spielst",
+      "Lo tendrás en la bolsa cuando juegues",
+      "Il sera dans le sac dès que vous jouez",
+      "Estará na bolsa quando você jogar",
+      "プレイを始めるとバッグに入ります",
+      "进入游戏后会放进包里",
+      "Sarà nella borsa appena giochi",
+      "سيكون في الحقيبة عند بدء اللعب" },
     { "Only during play",
       "Только во время игры",
       "Nur während des Spiels",
@@ -3162,6 +3737,17 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "仅限游戏中",
       "Solo durante il gioco",
       "أثناء اللعب فقط" },
+    /* 14.12.2026: режимы игры - автор режима запер читы ("player_cheats": false) */
+    { "Cheats are locked in this mode",
+      "В этом режиме читы заперты",
+      "In diesem Modus sind Cheats gesperrt",
+      "En este modo los trucos están bloqueados",
+      "Dans ce mode, les triches sont verrouillées",
+      "Neste modo as trapaças estão bloqueadas",
+      "このモードではチートはロックされています",
+      "此模式下作弊已锁定",
+      "In questa modalità i trucchi sono bloccati",
+      "الغش مقفل في هذا الوضع" },
     { "Cheats are off",
       "Читы выключены",
       "Cheats sind aus",
@@ -3334,6 +3920,118 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "展开或收起此页的所有分组",
       "Espande o comprime tutte le sezioni di questa scheda",
       "يفتح أو يطوي كل أقسام هذا التبويب" },
+    /* 21.12.2026: CAMERA -> раздел Fine Tuning и его подзаголовки (main.cpp, строки под Camera View) */
+    { "Fine Tuning",
+      "Тонкая настройка",
+      "Feinabstimmung",
+      "Ajuste fino",
+      "Réglages fins",
+      "Ajuste fino",
+      "詳細設定",
+      "详细设置",
+      "Regolazione fine",
+      "ضبط دقيق" },
+    { "Every camera setting on its own. Distance, offsets, field of view, aim and run are kept separately for each Camera View",
+      "Каждая настройка камеры по отдельности. Дальность, смещения, угол обзора, прицел и бег хранятся отдельно для каждого вида камеры",
+      "Jede Kameraeinstellung einzeln. Abstand, Versatz, Sichtfeld, Zielen und Rennen werden für jede Kameraansicht getrennt gespeichert",
+      "Cada ajuste de la cámara por separado. Distancia, desplazamientos, campo de visión, apuntar y correr se guardan aparte para cada vista de cámara",
+      "Chaque réglage de la caméra séparément. Distance, décalages, champ de vision, visée et course sont gardés à part pour chaque vue de la caméra",
+      "Cada ajuste da câmera separadamente. Distância, deslocamentos, campo de visão, mira e corrida ficam guardados à parte para cada visão da câmera",
+      "カメラの設定を一つずつ変更できます。距離・オフセット・視野角・照準・走行はカメラ視点ごとに別々に保存されます",
+      "逐项调整镜头设置。距离、偏移、视野、瞄准和奔跑为每种镜头视角分别保存",
+      "Ogni impostazione della telecamera singolarmente. Distanza, spostamenti, campo visivo, mira e corsa sono salvati a parte per ogni visuale della telecamera",
+      "كل إعداد للكاميرا على حدة. المسافة والإزاحات ومجال الرؤية والتصويب والركض تُحفظ منفصلة لكل منظور كاميرا" },
+    { "Position",
+      "Положение",
+      "Position",
+      "Posición",
+      "Position",
+      "Posição",
+      "位置",
+      "位置",
+      "Posizione",
+      "الموضع" },
+    { "View",
+      "Обзор",
+      "Sicht",
+      "Visión",
+      "Vue",
+      "Vista",
+      "視界",
+      "画面",
+      "Vista",
+      "الرؤية" },
+    { "Aim and Run",
+      "Прицел и бег",
+      "Zielen und Rennen",
+      "Apuntar y correr",
+      "Visée et course",
+      "Mira e corrida",
+      "照準と走行",
+      "瞄准与奔跑",
+      "Mira e corsa",
+      "التصويب والركض" },
+    { "Collision",
+      "Столкновения",
+      "Kollision",
+      "Colisión",
+      "Collision",
+      "Colisão",
+      "衝突判定",
+      "碰撞",
+      "Collisione",
+      "التصادم" },
+    { "Mouse and Stick",
+      "Мышь и стик",
+      "Maus und Stick",
+      "Ratón y stick",
+      "Souris et stick",
+      "Mouse e analógico",
+      "マウスとスティック",
+      "鼠标与摇杆",
+      "Mouse e stick",
+      "الماوس والعصا" },
+    /* 21.12.2026: GAME -> Stairs Behavior, Blood View (main.cpp game.stairs, game.blood) */
+    { "Stairs Behavior",
+      "Поведение на лестницах",
+      "Treppenverhalten",
+      "Comportamiento en escaleras",
+      "Comportement dans les escaliers",
+      "Comportamento nas escadas",
+      "階段の挙動",
+      "楼梯行为",
+      "Comportamento sulle scale",
+      "السلوك على الدرج" },
+    { "Modern: holding forward at stairs climbs them, and the big staircase between the floors is climbed without a door scene. Original: stairs need the action button, and that staircase plays its door scene, as in the original game",
+      "Современное: удержание «вперёд» у лестницы поднимает по ней, а большая лестница между этажами проходится без сценки двери. Оригинальное: лестнице нужна кнопка действия, и у той лестницы сценка двери, как в оригинальной игре",
+      "Modern: Vorwärts halten an einer Treppe steigt sie hinauf, und die große Treppe zwischen den Stockwerken wird ohne Türszene begangen. Original: Treppen brauchen die Aktionstaste, und diese Treppe zeigt ihre Türszene wie im Originalspiel",
+      "Moderno: mantener adelante junto a una escalera la sube, y la gran escalera entre plantas se recorre sin escena de puerta. Original: las escaleras necesitan el botón de acción, y esa escalera muestra su escena de puerta, como en el juego original",
+      "Moderne : maintenir vers l'avant devant un escalier le fait monter, et le grand escalier entre les étages se parcourt sans scène de porte. Original : les escaliers demandent le bouton d'action, et cet escalier joue sa scène de porte, comme dans le jeu original",
+      "Moderno: segurar para frente junto a uma escada sobe por ela, e a grande escada entre os andares é percorrida sem cena de porta. Original: as escadas pedem o botão de ação, e essa escada mostra a sua cena de porta, como no jogo original",
+      "モダン: 階段の前で前進を押し続けると上り下りし、フロア間の大階段はドアのシーンなしで進みます。オリジナル: 階段はアクションボタンで上り下りし、その大階段はオリジナル版と同じくドアのシーンが入ります",
+      "现代：在楼梯前按住前进即可上下楼梯，楼层之间的大楼梯无需开门过场即可通过。原版：楼梯需按动作键，该大楼梯与原版游戏一样播放开门过场",
+      "Moderno: tenere avanti davanti a una scala la fa salire, e la grande scala tra i piani si percorre senza la scena della porta. Originale: le scale richiedono il tasto azione, e quella scala mostra la sua scena della porta, come nel gioco originale",
+      "حديث: الاستمرار بالضغط للأمام عند الدرج يصعده، والدرج الكبير بين الطوابق يُعبر دون مشهد الباب. أصلي: الدرج يحتاج زر الفعل، وذلك الدرج يعرض مشهد الباب كما في اللعبة الأصلية" },
+    { "Blood View",
+      "Вид крови",
+      "Blutdarstellung",
+      "Aspecto de la sangre",
+      "Aspect du sang",
+      "Visual do sangue",
+      "血痕の表示",
+      "血迹显示",
+      "Aspetto del sangue",
+      "مظهر الدم" },
+    { "Modern: blood stains fade softly into the floor, in one colour of blood. Original: as in the original game, with their dark edges",
+      "Современный: пятна крови мягко тают в полу, одним цветом крови. Оригинальный: как в оригинальной игре, с тёмными краями",
+      "Modern: Blutflecken gehen weich in den Boden über, in einer Blutfarbe. Original: wie im Originalspiel, mit ihren dunklen Rändern",
+      "Moderno: las manchas de sangre se funden suavemente con el suelo, en un solo color de sangre. Original: como en el juego original, con sus bordes oscuros",
+      "Moderne : les taches de sang se fondent doucement dans le sol, d'une seule couleur de sang. Original : comme dans le jeu original, avec leurs bords sombres",
+      "Moderno: as manchas de sangue se fundem suavemente ao chão, em uma só cor de sangue. Original: como no jogo original, com as bordas escuras",
+      "モダン: 血痕が一色の血の色で床に柔らかく溶け込みます。オリジナル: オリジナル版と同じく、暗い縁取りが付きます",
+      "现代：血迹以统一的血色柔和地融入地面。原版：与原版游戏一样，带有深色边缘",
+      "Moderno: le macchie di sangue sfumano dolcemente nel pavimento, con un solo colore di sangue. Originale: come nel gioco originale, con i bordi scuri",
+      "حديث: بقع الدم تذوب بنعومة في الأرض بلون دم واحد. أصلي: كما في اللعبة الأصلية، مع حوافها الداكنة" },
     { "Opens or closes this section",
       "Раскрывает или сворачивает раздел",
       "Klappt diesen Abschnitt auf oder zu",
@@ -3344,6 +4042,38 @@ static const char *const s_tr8[][DC_LANG_COUNT] = {
       "展开或收起此分组",
       "Espande o comprime questa sezione",
       "يفتح هذا القسم أو يطويه" },
+    /* 13.12.2026: RetroAchievements (main.cpp, the GAME tab; dc_ra.cpp) */
+    { "RetroAchievements", "RetroAchievements", "RetroAchievements", "RetroAchievements", "RetroAchievements", "RetroAchievements", "RetroAchievements", "RetroAchievements", "RetroAchievements", "RetroAchievements" },
+    { "On: sign in with your retroachievements.org account and earn the Dino Crisis achievements (Casual mode). Off: sign out on this PC",
+      "Вкл - войти в свой аккаунт retroachievements.org и получать достижения Dino Crisis (режим Casual). Выкл - выйти из аккаунта на этом ПК",
+      "An: mit dem retroachievements.org-Konto anmelden und die Erfolge von Dino Crisis sammeln (Casual-Modus). Aus: auf diesem PC abmelden",
+      "Sí: inicia sesión con tu cuenta de retroachievements.org y consigue los logros de Dino Crisis (modo Casual). No: cierra la sesión en este PC",
+      "Oui : connectez-vous avec votre compte retroachievements.org et obtenez les succès de Dino Crisis (mode Casual). Non : déconnexion sur ce PC",
+      "Sim: entre com sua conta do retroachievements.org e ganhe as conquistas de Dino Crisis (modo Casual). Não: sai da conta neste PC",
+      "オン:retroachievements.org のアカウントでログインし、Dino Crisis の実績を獲得します(カジュアルモード)。オフ:この PC でログアウトします",
+      "开：使用 retroachievements.org 账号登录，获得 Dino Crisis 的成就（休闲模式）。关：在这台电脑上退出登录",
+      "Sì: accedi con il tuo account retroachievements.org e ottieni gli obiettivi di Dino Crisis (modalità Casual). No: esci dall'account su questo PC",
+      "تشغيل: سجّل الدخول بحسابك على retroachievements.org واحصل على إنجازات Dino Crisis (وضع Casual). إيقاف: تسجيل الخروج على هذا الحاسوب" },
+    { "Achievement Notifications",
+      "Уведомления о достижениях",
+      "Erfolgsmeldungen",
+      "Avisos de logros",
+      "Notifications de succès",
+      "Notificações de conquistas",
+      "実績の通知",
+      "成就通知",
+      "Notifiche degli obiettivi",
+      "إشعارات الإنجازات" },
+    { "On: a card at the top left when an achievement unlocks and the progress at the bottom right. Off: no cards, the achievements still unlock",
+      "Вкл - карточка слева вверху, когда открывается достижение, и прогресс справа внизу. Выкл - без карточек, достижения всё равно открываются",
+      "An: eine Karte oben links, wenn ein Erfolg freigeschaltet wird, und der Fortschritt unten rechts. Aus: keine Karten, die Erfolge werden trotzdem freigeschaltet",
+      "Sí: una tarjeta arriba a la izquierda cuando se desbloquea un logro y el progreso abajo a la derecha. No: sin tarjetas, los logros se siguen desbloqueando",
+      "Oui : une carte en haut à gauche quand un succès se débloque et la progression en bas à droite. Non : aucune carte, les succès se débloquent quand même",
+      "Sim: um cartão no canto superior esquerdo quando uma conquista é desbloqueada e o progresso no canto inferior direito. Não: sem cartões, as conquistas continuam sendo desbloqueadas",
+      "オン:実績を解除すると左上にカード、右下に進行状況を表示します。オフ:カードを表示しません(実績は通常どおり解除されます)",
+      "开：解锁成就时左上角显示卡片，右下角显示进度。关：不显示卡片，成就照常解锁",
+      "Sì: una scheda in alto a sinistra quando si sblocca un obiettivo e l'avanzamento in basso a destra. No: nessuna scheda, gli obiettivi si sbloccano comunque",
+      "تشغيل: بطاقة أعلى اليسار عند فتح إنجاز، والتقدم أسفل اليمين. إيقاف: بلا بطاقات، وتُفتح الإنجازات كالمعتاد" },
 };
 
 /* Перевод строки меню. На английском (язык 0) возвращает её же — поиск не
@@ -3396,6 +4126,13 @@ static void utf8_pop(char *s) {
 /* 01.11.2026: строки, которые показываются не всегда (вкладка CHEATS - только то, что игра умеет); фильтр задаёт main.cpp */
 static int (*s_row_vis)(int opt);
 void dc_menu_set_row_filter(int (*visible)(int opt)) { s_row_vis = visible; }
+static int (*s_row_say)(int opt, DcRowSay *out);       /* 31.12.2026: main.cpp opt_row_say */
+void dc_menu_set_row_say(int (*say)(int opt, DcRowSay *out)) { s_row_say = say; }
+static DcRowSay row_say(int i) { DcRowSay q = { NULL, NULL, 0, -1 }; if (!s_row_say || i < 0 || i >= s_count || !s_row_say(i, &q)) { q.text = q.heavy = NULL; q.off = 0; q.shown = -1; } return q; }
+static float opt_shown(const DcOpt *o) { const DcRowSay q = row_say((int)(o - s_opts)); return q.off && q.shown >= 0 ? (float)q.shown : o->get ? o->get() : 0.0f; }      /* the value of the row as it is shown */
+static int (*s_page_lock)(int page) = NULL;            /* 14.12.2026: страница, запертая автором режима (main.cpp) */
+void dc_menu_set_page_lock(int (*locked)(int page)) { s_page_lock = locked; }
+int  dc_menu_page_locked(int page) { return s_page_lock && page >= 0 && s_page_lock(page); }
 
 /* ⭐ 03.11.2026 (игрок: «во вкладке Cheats есть типа оглавление разделов... сделай еще, чтобы их можно было складывать... ты
  * вот заходишь во вкладку Cheats, и там все закрытые разделы. И ты выбираешь открыть нужный раздел, типа враги. Кликаешь по
@@ -3429,16 +4166,21 @@ static int enum_ok_row(int i) {
     return en && s_eok_act && i >= 0 && i < s_count && s_opts[i].type == DC_OPT_ENUM && s_opts[i].set && s_opts[i].set == s_eok_set;
 }
 static int fold_page(int page) { return s_fold_page && dc_menu_fold_on() && s_fold_page(page); }
+/* 21.12.2026 (вкладка CAMERA, раздел Fine Tuning): подзаголовок внутри раздела - DC_OPT_HEADER с lo = 1: не выбирается, не
+ * складывается и раздела не делит (его строки - строки раздела над ним), сворачивается вместе с разделом */
+static int fold_sub(int i) { return i >= 0 && i < s_count && s_opts[i].type == DC_OPT_HEADER && s_opts[i].lo > 0.5f; }
 static int fold_is_head(int i) {
-    return i >= 0 && i < s_count && i < (int)sizeof s_fold_open && s_opts[i].type == DC_OPT_HEADER && fold_page(s_opts[i].page);
+    return i >= 0 && i < s_count && i < (int)sizeof s_fold_open && s_opts[i].type == DC_OPT_HEADER && !fold_sub(i) &&
+           fold_page(s_opts[i].page);
 }
 static int fold_open(int i) { return i >= 0 && i < (int)sizeof s_fold_open && s_fold_open[i]; }
 /* заголовок раздела строки i; -1 - строка вне разделов (или её заголовок не виден - тогда сворачивать нечем) */
 static int fold_head(int i) {
-    if (i < 0 || i >= s_count || s_opts[i].type == DC_OPT_HEADER || !fold_page(s_opts[i].page) || (s_fold_free && s_fold_free(i)))
+    if (i < 0 || i >= s_count || (s_opts[i].type == DC_OPT_HEADER && !fold_sub(i)) || !fold_page(s_opts[i].page) ||
+        (s_fold_free && s_fold_free(i)))
         return -1;
     for (int j = i - 1; j >= 0; j--)
-        if (s_opts[j].page == s_opts[i].page && s_opts[j].type == DC_OPT_HEADER)
+        if (s_opts[j].page == s_opts[i].page && s_opts[j].type == DC_OPT_HEADER && !fold_sub(j))
             return (fold_is_head(j) && (!s_row_vis || s_row_vis(j))) ? j : -1;
     return -1;
 }
@@ -3567,7 +4309,7 @@ static void num_text(const DcOpt *o, float v, char *out, size_t n) {
 
 /* Текст значения опции: "Вкл", "1440x1080", "1.25" и т.п. */
 static void value_text(const DcOpt *o, char *out, size_t n) {
-    float v = o->get ? o->get() : 0.0f;
+    float v = opt_shown(o);
     switch (o->type) {
     case DC_OPT_BOOL:
         snprintf(out, n, "%s", dc_tr(v >= 0.5f ? "On" : "Off"));
@@ -3629,7 +4371,7 @@ static const char *opt_hint(const DcOpt *o) {
     if (o->type == DC_OPT_ENUM && o->hints && o->get) {
         int cnt = 0;
         while (o->hints[cnt]) cnt++;
-        const int idx = (int)(o->get() + 0.5f);
+        const int idx = (int)(opt_shown(o) + 0.5f);
         if (idx >= 0 && idx < cnt) return o->hints[idx];
     }
     return o->hint;
@@ -3652,8 +4394,19 @@ static const char *opt_title(const DcOpt *o) {
     return o->title;
 }
 
+/* 14.12.2026: режимы игры - строки запертой страницы не меняются (CHEATS при "player_cheats": false), вместо этого
+ * сообщение; Expand All / Collapse All и разделы работают. Строка сообщения - та же, что в dc_menu_note_key. */
+static int opt_locked(const DcOpt *o) {
+    if (o && row_say((int)(o - s_opts)).off) return 1;     /* 31.12.2026: it does nothing now; why - the line under its description */
+    if (!o || !dc_menu_page_locked(o->page)) return 0;
+    if (o->type == DC_OPT_ACTION && s_fold_all && o->set == s_fold_all) return 0;
+    note_en("Cheats are locked in this mode");
+    return 1;
+}
+
 static void opt_adjust(const DcOpt *o, int dir) {
     if (!o->get || !o->set) return;
+    if (opt_locked(o)) return;                        /* 14.12.2026: страница заперта режимом */
     float v = o->get();
     switch (o->type) {
     case DC_OPT_BOOL:
@@ -3694,7 +4447,113 @@ static const char *cfg_path(void) { return "dc_user.cfg"; }
  * прежде "w" поверх старого стирал все настройки ещё до записи, и сбой или выход в этот миг оставлял пустой файл. */
 extern int dc_file_finish(FILE *f);
 extern int dc_replace_file(const char *tmp, const char *dst);
+
+/* ---- game modes (13.12.2026, dc_modes.c) ---------------------------------- */
+/* The player: "under each mode its own preset of settings and cheats... Any settings: you change them, and for this mode
+ * it is all kept". In a mode every row with a key is the mode's, but these - one for the game and every mode: the language,
+ * the display mode, the window size, the achievement cards, the first start check, the number of the cheats' preset. The
+ * mode's values: the player's own, then its author's mode.cfg (keys of this table), then the player's changes in this mode
+ * (saves\<id>\mode_user.cfg). What the player changes in the mode goes to that file; dc_user.cfg keeps his own game's
+ * values; the mode off - they come back. Restore Defaults in a mode - the table's defaults, then its author's values. The
+ * cheats have their own profile (dc_cheats.c). DC_MODES=0 - no modes. */
+static float *s_mg;                                   /* per row: the player's own game's value; NULL - no mode */
+static float *s_mb;                                   /* per row: the mode's value as last kept */
+static float *s_ma;                                   /* per row: its author's value, NAN - none */
+static int    s_mode_wt;                              /* changes go to the player's own values too (first start check) */
+
+static int mode_row(int i) {
+    const DcOpt *o = &s_opts[i];
+    if (!o->id || !o->get || !o->set) return 0;
+    if (o->type != DC_OPT_BOOL && o->type != DC_OPT_ENUM && o->type != DC_OPT_INT && o->type != DC_OPT_FLOAT) return 0;
+    static const char *const kGlobal[] = { "ui.lang", "scr.mode", "scr.res", "ra.notify", "gfx.autolow", "cheats.preset" };
+    for (size_t k = 0; k < sizeof kGlobal / sizeof kGlobal[0]; k++) if (!strcmp(o->id, kGlobal[k])) return 0;
+    return 1;
+}
+
+static int opt_index(const char *id) {
+    for (int i = 0; i < s_count; i++) if (s_opts[i].id && !strcmp(s_opts[i].id, id)) return i;
+    return -1;
+}
+
+static void mode_author_kv(const char *k, const char *v, void *ud) {
+    (void)ud;
+    const int i = opt_index(k);
+    if (i >= 0 && mode_row(i)) s_ma[i] = (float)atof(v);
+}
+
+static void mode_apply_kv(const char *k, const char *v, void *ud) {
+    const int i = opt_index(k);
+    if (i < 0 || !mode_row(i)) return;
+    const float f = (float)atof(v);
+    if (fabsf(s_opts[i].get() - f) > 1e-4f) s_opts[i].set(f);
+    (*(int *)ud)++;
+}
+
+/* what the player changed in the mode since the last time - to the mode's file */
+static void mode_keep_changes(void) {
+    if (!s_mg || !dc_modes_active()) return;
+    int n = 0;
+    for (int i = 0; i < s_count; i++) {
+        if (!mode_row(i)) continue;
+        const float v = s_opts[i].get();
+        if (fabsf(v - s_mb[i]) <= 1e-4f) continue;
+        char val[32];
+        snprintf(val, sizeof val, "%.4f", v);
+        dc_modes_user_set(s_opts[i].id, val);
+        s_mb[i] = v;
+        if (s_mode_wt) s_mg[i] = v;
+        n++;
+    }
+    if (n) {
+        dc_modes_user_flush();
+        fprintf(stderr, "dc_settings: mode %s - %d setting(s) changed, kept for this mode%s\n", dc_modes_active_id(), n,
+                s_mode_wt ? " and the player's own game" : "");
+    }
+}
+
+void dc_settings_mode_end(void);
+/* the mode is on (main.cpp, after dc_modes_begin) */
+void dc_settings_mode_begin(void) {
+    if (!dc_modes_active() || !s_opts || s_count <= 0) return;
+    if (s_mg) dc_settings_mode_end();
+    s_mg = (float *)malloc((size_t)s_count * sizeof *s_mg);
+    s_mb = (float *)malloc((size_t)s_count * sizeof *s_mb);
+    s_ma = (float *)malloc((size_t)s_count * sizeof *s_ma);
+    if (!s_mg || !s_mb || !s_ma) { free(s_mg); free(s_mb); free(s_ma); s_mg = s_mb = s_ma = NULL; return; }
+    for (int i = 0; i < s_count; i++) {
+        s_mg[i] = mode_row(i) ? s_opts[i].get() : 0.f;
+        s_ma[i] = NAN;
+    }
+    int na = 0, nu = 0;
+    g_dc_menu_loading = 1;
+    dc_modes_cfg_each(mode_author_kv, NULL);
+    dc_modes_cfg_each(mode_apply_kv, &na);
+    dc_modes_user_each(mode_apply_kv, &nu);
+    g_dc_menu_loading = 0;
+    for (int i = 0; i < s_count; i++) s_mb[i] = mode_row(i) ? s_opts[i].get() : 0.f;
+    fprintf(stderr, "dc_settings: mode %s - %d setting(s) of its author, %d of the player's changes in it\n", dc_modes_active_id(),
+            na, nu);
+}
+
+/* the mode goes off (main.cpp, before dc_modes_end): its changes kept, the player's own values back */
+void dc_settings_mode_end(void) {
+    if (!s_mg) return;
+    mode_keep_changes();
+    int n = 0;
+    g_dc_menu_loading = 1;
+    for (int i = 0; i < s_count; i++)
+        if (mode_row(i) && fabsf(s_opts[i].get() - s_mg[i]) > 1e-4f) { s_opts[i].set(s_mg[i]); n++; }
+    g_dc_menu_loading = 0;
+    free(s_mg); free(s_mb); free(s_ma);
+    s_mg = s_mb = s_ma = NULL;
+    fprintf(stderr, "dc_settings: the player's own settings back (%d changed)\n", n);
+}
+
+/* the first start check lowers the graphics for this PC: in a mode - for the player's own game too (main.cpp) */
+void dc_settings_mode_write_through(int on) { s_mode_wt = on; }
+
 static int menu_write(void) {
+    mode_keep_changes();                              /* 13.12.2026: in a mode - the changes to its file, dc_user.cfg keeps his own */
     char tmp[64];
     snprintf(tmp, sizeof(tmp), "%s.tmp", cfg_path());
     FILE *f = fopen(tmp, "w");
@@ -3703,7 +4562,7 @@ static int menu_write(void) {
     for (int i = 0; i < s_count; i++) {
         const DcOpt *o = &s_opts[i];
         if (!o->id || o->type == DC_OPT_HEADER || o->type == DC_OPT_ACTION || o->type == DC_OPT_BIND || !o->get) continue;
-        fprintf(f, "%s=%.4f\n", o->id, o->get());
+        fprintf(f, "%s=%.4f\n", o->id, (s_mg && mode_row(i)) ? s_mg[i] : o->get());
     }
     if (s_cfg_wr) s_cfg_wr(f);                        /* 04.10 (6): своя раскладка кнопок */
     if (!dc_file_finish(f) || !dc_replace_file(tmp, cfg_path())) { remove(tmp); return 0; }
@@ -3867,8 +4726,8 @@ int dc_menu_input(int action) {
     case DC_MENU_OK:
         if (fold_is_head(s_sel)) { fold_set(s_sel, !fold_open(s_sel), 1); break; }   /* 03.11: складной раздел */
         if (s_sel >= 0 && s_opts[s_sel].type == DC_OPT_ACTION && s_opts[s_sel].set)
-            s_opts[s_sel].set(1.0f);
-        else if (enum_ok_row(s_sel)) s_eok_act(1.0f);  /* 04.11: Give Item - выдать */
+            { if (!opt_locked(&s_opts[s_sel])) s_opts[s_sel].set(1.0f); }   /* 14.12.2026: запертая страница */
+        else if (enum_ok_row(s_sel)) { if (!opt_locked(&s_opts[s_sel])) s_eok_act(1.0f); }  /* 04.11: Give Item - выдать */
         else if (s_sel >= 0 && s_opts[s_sel].type == DC_OPT_BIND)
             bind_start(s_sel, 0);                     /* 04.10 (6): новая клавиша заменит прежние */
         else if (s_sel >= 0 && s_opts[s_sel].type != DC_OPT_HEADER)
@@ -4164,8 +5023,8 @@ int dc_menu_mouse(int x, int y, int click, int wheel) {
             if (s_cap_opt >= 0) return 1;                     /* 04.10 (6): ждём клавишу — щелчок ловит main.cpp */
             if (fold_is_head(row))             { fold_set(row, !fold_open(row), 1); return 1; }   /* 03.11 */
             if (o->type == DC_OPT_BIND)        { bind_start(row, 0); return 1; }
-            if (o->type == DC_OPT_ACTION)      { if (o->set) o->set(1.0f); }
-            else if (enum_ok_row(row) && x < s_val_x) s_eok_act(1.0f);   /* 04.11: по названию Give Item - выдать */
+            if (o->type == DC_OPT_ACTION)      { if (o->set && !opt_locked(o)) o->set(1.0f); }   /* 14.12.2026: запертая страница */
+            else if (enum_ok_row(row) && x < s_val_x) { if (!opt_locked(o)) s_eok_act(1.0f); }   /* 04.11: по названию Give Item - выдать */
             else if (x >= s_val_x2)            opt_adjust(o, +1);  /* колонка правой стрелки */
             else if (x >= s_val_x && x < s_val_x + 26) opt_adjust(o, -1);  /* колонка левой стрелки */
             else if (x > s_val_x)              opt_adjust(o, +1);  /* по самому значению — вперёд */
@@ -4199,7 +5058,9 @@ int dc_menu_rows(DcMenuRow *out, int max) {
         r->value_key = NULL; r->value_num[0] = 0; r->choices = NULL;
         r->bind_dev = 0; r->bind_n = 0; r->bind_fixed = 0; r->capturing = 0;
         r->fold = fold_is_head(i) ? 1 + fold_open(i) : 0;    /* 03.11: складной раздел */
-        const float v = o->get ? o->get() : 0.0f;
+        r->sub = fold_sub(i);                                /* 21.12.2026: подзаголовок внутри раздела */
+        { const DcRowSay q = row_say(i); r->off = q.off; r->line = q.text; r->heavy = q.heavy; }      /* 31.12.2026 */
+        const float v = opt_shown(o);
         r->num_v = v; r->num_lo = o->lo; r->num_hi = o->hi;   /* 11.10: ползунок числовой строки */
         switch (o->type) {
         case DC_OPT_DEVICE: {                                 /* 04.10 (6): «2.» цифрами атласа + подпись типа */
@@ -4250,8 +5111,25 @@ int dc_menu_rows(DcMenuRow *out, int max) {
     return n;
 }
 
+/* 31.12.2026: the port of the tests */
+int dc_menu_opt(const char *id, int set, float v, float *now) {
+    const int i = id ? opt_index(id) : -1;
+    if (i < 0 || !s_opts[i].get || !s_opts[i].set) return 0;
+    if (set) s_opts[i].set(v);
+    if (now) *now = s_opts[i].get();
+    return 1;
+}
+int dc_menu_sel_info(char *out, int n) {
+    if (n > 0) out[0] = 0;
+    if (!s_open || s_sel < 0 || s_sel >= s_count) return 0;
+    const DcOpt *o = &s_opts[s_sel]; const DcRowSay q = row_say(s_sel); char val[64]; val[0] = 0;
+    if (o->type == DC_OPT_BOOL || o->type == DC_OPT_ENUM) { const int x = (int)(opt_shown(o) + 0.5f); int c = 0; while (o->choices && o->choices[c]) c++; snprintf(val, sizeof val, "%s", o->type == DC_OPT_BOOL ? (x ? "On" : "Off") : x >= 0 && x < c ? o->choices[x] : "?"); }
+    snprintf(out, (size_t)n, "\"title\":\"%s\",\"value\":\"%s\",\"off\":%d,\"line\":\"%s\",\"heavy\":\"%s\",\"hint\":\"%s\"", opt_title(o) ? opt_title(o) : "", val, q.off, q.text ? q.text : "", q.heavy ? q.heavy : "", opt_hint(o) ? opt_hint(o) : "");
+    return 1;
+}
 const char *dc_menu_note_key(void) {
-    if (!note_live()) return NULL;
+    /* 14.12.2026: на запертой режимом странице, пока нет другого сообщения, - сообщение о замке (та же строка, что в opt_locked) */
+    if (!note_live()) return dc_menu_page_locked(s_page) ? "Cheats are locked in this mode" : NULL;
     return s_note_key;
 }
 
@@ -4269,8 +5147,8 @@ void dc_menu_click(int opt, int dir) {
     const DcOpt *o = &s_opts[opt];
     if (fold_is_head(opt)) { fold_set(opt, !fold_open(opt), 1); return; }   /* 03.11: складной раздел */
     if (o->type == DC_OPT_BIND) { bind_start(opt, 0); return; }
-    if (o->type == DC_OPT_ACTION) { if (o->set) o->set(1.0f); return; }
-    if (!dir && enum_ok_row(opt)) { s_eok_act(1.0f); return; }   /* 04.11: щелчок по названию Give Item - выдать */
+    if (o->type == DC_OPT_ACTION) { if (o->set && !opt_locked(o)) o->set(1.0f); return; }   /* 14.12.2026: запертая страница */
+    if (!dir && enum_ok_row(opt)) { if (!opt_locked(o)) s_eok_act(1.0f); return; }   /* 04.11: щелчок по названию Give Item - выдать */
     if (dir) opt_adjust(o, dir);
     else if (o->type == DC_OPT_BOOL) opt_adjust(o, +1);
 }
@@ -4282,6 +5160,7 @@ void dc_menu_set_value(int opt, float v) {
     const DcOpt *o = &s_opts[opt];
     if ((o->type != DC_OPT_INT && o->type != DC_OPT_FLOAT) || !o->get || !o->set) return;
     s_sel = opt;
+    if (opt_locked(o)) return;                        /* 14.12.2026: страница заперта режимом */
     if (o->step > 0.0f) v = o->lo + floorf((v - o->lo) / o->step + 0.5f) * o->step;
     if (v < o->lo) v = o->lo;
     if (v > o->hi) v = o->hi;
@@ -4366,6 +5245,9 @@ void dc_menu_reset_page(int page) {
         if (!o->id && strcmp(o->title, "Movement Type") == 0) { twin = "inp.move.m"; twin2 = "inp.move.o"; }
         /* 09.12.2026: «Weapon Damage» - так же, строки обоих типов игры */
         if (!o->id && strcmp(o->title, "Weapon Damage") == 0) { twin = "game.wdmg.m"; twin2 = "game.wdmg.o"; }
+        if (!o->id && strcmp(o->title, "Item View") == 0) { twin = "game.items"; twin2 = "game.items.o"; }      /* 29.12.2026 */
+        if (!o->id && strcmp(o->title, "Item Pickup") == 0) { twin = "game.pickup"; twin2 = "game.pickup.o"; }
+        if (!o->id && strcmp(o->title, "Lighting") == 0) twin = "gfx.light";
         if (!o->id && !twin) continue;
         for (int k = 0; k < 2; k++) {
             const char *tw = k ? twin2 : twin;
@@ -4377,7 +5259,8 @@ void dc_menu_reset_page(int page) {
                 if (!t) continue;
             }
             if (!t->set) continue;
-            const float v = default_of(t, t->id);
+            float v = default_of(t, t->id);
+            if (s_ma && !isnan(s_ma[t - s_opts])) v = s_ma[t - s_opts];   /* 13.12.2026: in a mode - its author's value */
             if (!t->get || fabsf(t->get() - v) > 1e-4f) { t->set(v); n++; }
         }
     }

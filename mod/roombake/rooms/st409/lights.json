@@ -1,0 +1,313 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    35,
+    36,
+    46
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    0,
+    -500,
+    -1930
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    -50,
+    -500,
+    2040
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    1870,
+    -500,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    -2010,
+    -500,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    70,
+    3500,
+    -1930
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    20,
+    3500,
+    2040
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    1940,
+    3500,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    -1940,
+    3500,
+    0
+   ],
+   "radius": 4710,
+   "ride": {
+    "at": [
+     0,
+     4000,
+     0
+    ],
+    "gp": "10001C"
+   },
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    70,
+    -500,
+    -1930
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    20,
+    -500,
+    2040
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    1940,
+    -500,
+    0
+   ],
+   "radius": 4710,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    113,
+    113,
+    113
+   ],
+   "length": 3500,
+   "on": true,
+   "pos": [
+    -1940,
+    -500,
+    0
+   ],
+   "radius": 4710,
+   "ride": {
+    "at": [
+     0,
+     0,
+     0
+    ],
+    "gp": "10001C"
+   },
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST409"
+}

@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// 23.12.2026: what the shiny surfaces show (dc_rt_refl.comp, dc_rt_blur.comp) is found at every second point of every second row; here - for the whole picture: from the
+// four nearest of them that lie on the same surface. A METAL shows it over the relief of its own texture (dc_raster.frag metalRelief, in the points buffer): where the
+// relief tilts it by an angle, it shows what lies two such angles aside - rivets, seams, dents and scratches break the picture as they do in life
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#include "dc_rt_common.glsl"
+layout(binding = 8) uniform sampler2D inR;                          // what is met, a - d / (z + d), < 0 - nothing is shown there
+layout(binding = 9, rgba16f) writeonly uniform image2D outR;        // what comes back - times the texel of the surface; a - how much of its own light goes (dc_raster.frag)
+layout(binding = 10) uniform sampler2D inD;                         // z - how much of its own light goes, w - how much of what is met comes back
+layout(binding = 11) uniform sampler2D gRel;                        // a metal of the room, a = -2 (- 4 x a number): x, y - its normal with the relief (octahedron)
+ivec2 g_px; uvec2 g_g; vec3 g_N; vec3 g_nv; vec2 g_e1; float g_e0, g_pl, g_tol;
+bool same(ivec2 qx) {                                               // does a pixel lie on the same surface
+    const uvec2 h = texelFetch(gBuf, qx, 0).xy;
+    if (((h.y >> 24) & 0x3Bu) != ((g_g.y >> 24) & 0x3Bu)) return false;
+    if (((h.y ^ g_g.y) & 0xFFFFFFu) != 0u && dot(gDec(h.y), g_N) < 0.95) return false;
+    return abs((g_e0 + dot(g_e1, vec2(qx - g_px))) * uintBitsToFloat(h.x) - g_pl) <= g_tol;
+}
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy), sz = ivec2(rt.size.xy), hs = (sz + 1) / 2;
+    if (px.x >= sz.x || px.y >= sz.y) return;
+    const uvec2 g = texelFetch(gBuf, px, 0).xy;
+    const uint bits = g.y >> 24, mat = (bits >> 3) & 7u;
+    vec4 o = vec4(0.0);
+    if ((bits & G_ON) != 0u && (bits & G_CHAR) == 0u && (mat == 1u || mat == 2u || mat == 3u || mat == 6u)) {
+        const float z = uintBitsToFloat(g.x);
+        const vec3 N = gDec(g.y); const vec3 nv = N.x * rt.f2r[0].xyz + N.y * rt.f2r[1].xyz + N.z * rt.f2r[2].xyz;
+        const vec2 at = (rt.view.xy + (vec2(px) + 0.5) * rt.size.zw * rt.view.zw - rt.wp.xy) / rt.wp.wz;
+        g_px = px; g_g = g; g_N = N; g_nv = nv; g_e1 = nv.xy * rt.size.zw * rt.view.zw / rt.wp.wz; g_e0 = dot(nv, vec3(at, 1.0)); g_pl = g_e0 * z; g_tol = 3.0 + z * 0.003;
+        const ivec2 b = px / 2, f = px & 1;
+        vec4 c = vec4(0.0); vec2 k = vec2(0.0); float ws = 0.0, cs = 0.0; bool flat_ = false;
+        for (int j = 0; j <= f.y; j++) for (int i = 0; i <= f.x; i++) {
+            const ivec2 q = min(b + ivec2(i, j), hs - 1);
+            if (!same(q * 2)) continue;
+            ws += 1.0;
+            const vec4 s = texelFetch(inR, q, 0);
+            if (s.a < 0.0) continue;
+            c += s; cs += 1.0; const vec2 zw = texelFetch(inD, q, 0).zw; k += vec2(zw.x, abs(zw.y)); flat_ = flat_ || zw.y < 0.0;
+        }
+        if (cs > 0.0) {
+            c /= cs; k /= ws;
+            const vec4 r = texelFetch(gRel, px, 0);
+            if (r.a < -0.5 && (int(0.5 - r.a) & 3) == 2 && k.x < 1.5 && !flat_) {
+                const vec3 V = normalize(gRoom(px, z) - rt.eye.xyz), D = reflect(V, octDec2(r.xy)), W = D - 2.0 * dot(D, N) * N;     // the same thing seen through the flat mirror
+                const vec3 v = W.x * rt.f2r[0].xyz + W.y * rt.f2r[1].xyz + W.z * rt.f2r[2].xyz;
+                if (v.z > 0.05) {
+                    vec2 d = (v.xy / v.z - at) * rt.wp.wz / (rt.view.zw * rt.size.zw) * c.a;          // in pixels; the nearer the thing to the surface, the less
+                    const float l = length(d); if (l > 90.0) d *= 90.0 / l;
+                    for (int tr = 0; tr < 3 && l > 1.0; tr++, d *= 0.45) {                             // past the end of the surface - a shorter one
+                        const vec2 h = (vec2(px) + d) * 0.5; const ivec2 h0 = ivec2(floor(h)); const vec2 hf = h - vec2(h0);
+                        vec3 q3 = vec3(0.0); float qw = 0.0;
+                        for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+                            const ivec2 q = h0 + ivec2(i, j); const float w = (i == 0 ? 1.0 - hf.x : hf.x) * (j == 0 ? 1.0 - hf.y : hf.y);
+                            if (w < 0.01 || q.x < 0 || q.y < 0 || q.x >= hs.x || q.y >= hs.y || !same(q * 2)) continue;
+                            const vec4 s = texelFetch(inR, q, 0);
+                            if (s.a < 0.0) continue;
+                            q3 += s.rgb * w; qw += w;
+                        }
+                        if (qw > 0.4) { c.rgb = q3 / qw; break; }
+                    }
+                }
+            }
+            o = vec4(c.rgb * k.y, k.x);
+        }
+    }
+    imageStore(outR, px, o);
+}

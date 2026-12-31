@@ -1,0 +1,154 @@
+{
+ "emissive": [
+  {
+   "clut": 32368,
+   "power": 1.08,
+   "rect": [
+    99,
+    133,
+    125,
+    190
+   ],
+   "round": 0,
+   "soft": 2.45,
+   "tpage": 133
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    32,
+    35,
+    35
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "angle": [
+    69.0,
+    68.0
+   ],
+   "area": [
+    6000,
+    4000
+   ],
+   "beam": "rect",
+   "color": [
+    85,
+    81,
+    86
+   ],
+   "on": true,
+   "pos": [
+    -2000,
+    -2990,
+    0
+   ],
+   "radius": 6870,
+   "rot": [
+    90.0,
+    90.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 2112,
+   "turn": [
+    0.0,
+    -90.0,
+    90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    80.0,
+    82.0
+   ],
+   "area": [
+    5000,
+    350
+   ],
+   "beam": "rect",
+   "color": [
+    85,
+    81,
+    86
+   ],
+   "on": true,
+   "pos": [
+    2550,
+    -2990,
+    -1500
+   ],
+   "radius": 10000,
+   "rot": [
+    90.0,
+    90.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 2048,
+   "turn": [
+    0.0,
+    -90.0,
+    90.0
+   ],
+   "type": "spot"
+  },
+  {
+   "color": [
+    108,
+    115,
+    106
+   ],
+   "length": 250,
+   "on": true,
+   "pos": [
+    2550,
+    -2100,
+    944
+   ],
+   "radius": 4820,
+   "shape": "capsule",
+   "size": 25,
+   "strength": 755,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    107,
+    118,
+    104
+   ],
+   "length": 250,
+   "on": true,
+   "pos": [
+    -4940,
+    -2100,
+    2504
+   ],
+   "radius": 5050,
+   "shape": "capsule",
+   "size": 25,
+   "strength": 755,
+   "turn": [
+    -0.5,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST406"
+}

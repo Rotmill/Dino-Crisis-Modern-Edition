@@ -1,4 +1,9 @@
 DC ME texture packs module - DC ME Studio S112, 08.12.2026
+28.12.2026 - the game (DC ME, not the studio): dcme_texpacks4 (folders of pictures from anywhere in mods; they stay
+where they are). Changed: dcme_texpacks.cpp, dcme_texpacks.h, texpacks.cpp, texpacks.h.
+16.12.2026 - the game (DC ME, not the studio): dcme_texpacks3 (the game's list of its disc: the disc taken by
+its data, any boot exe; the files its ISO directory hides), LZSS - a zero offset ends a block (README.txt).
+Changed: core.h, dat.cpp, dcme_texpacks.cpp, dcme_texpacks.h, disc.cpp, texpacks.cpp.
 
 Compile these 18 (the rest are the headers they include):
   disc.cpp dat.cpp mesh.cpp room.cpp sound.cpp content.cpp library.cpp i18n.cpp wic.cpp
@@ -12,11 +17,11 @@ Compile these 18 (the rest are the headers they include):
     27  5B6FB52A  src/convert_report.h
    336  72D07F2D  src/convert_tex.cpp   (compile)
     31  36BFEF85  src/convert_tex.h
-   261  9D445907  src/core.h
-   305  DE37CCBC  src/dat.cpp   (compile)
-    44  A46FED15  src/dcme_texpacks.cpp   (compile)
-    46  2AA3F283  src/dcme_texpacks.h
-   314  E2C70CF3  src/disc.cpp   (compile)
+   268  B3EF5F12  src/core.h
+   318  FBF6E73D  src/dat.cpp   (compile)
+    79  C77063B4  src/dcme_texpacks.cpp   (compile)
+    64  BFC1F171  src/dcme_texpacks.h
+   374  140FA947  src/disc.cpp   (compile)
     28  2EA7DB9A  src/export_log.h
   2329  43D0A44E  src/hd_import.cpp   (compile)
     85  511D53FA  src/hd_import.h
@@ -34,8 +39,8 @@ Compile these 18 (the rest are the headers they include):
    317  A0E8DB4C  src/room.cpp   (compile)
     24  D8CA14B1  src/script.h
    194  DFB21FA5  src/sound.cpp   (compile)
-   249  DE3427A0  src/texpacks.cpp   (compile)
-    36  45994462  src/texpacks.h
+   275  0801BF50  src/texpacks.cpp   (compile)
+    37  2B519CF7  src/texpacks.h
     59  6B204B05  src/wic.cpp   (compile)
     12  A94DB08D  src/wic.h
    191  C9D4DF16  src/workers.cpp   (compile)
@@ -47,5 +52,5 @@ Compile these 18 (the rest are the headers they include):
      3  A1ED56EA  deps/xxhash/NOTE.txt
   4766  56586C4D  deps/xxhash/xxhash.h
 
-Our code: 35 files, 8009 lines (the studio's src: 134742 lines). Deps: 35222 lines (json 20842, stb_image 7890,
+Our code: 35 files, 8169 lines (the studio's src: 134742 lines). Deps: 35222 lines (json 20842, stb_image 7890,
 stb_image_write 1724, xxhash 4766) - header only.

@@ -13,6 +13,8 @@
 // Выход RGBA16F: rgb — свет дымки, a — w точки из zTex (проход 2 сводит по глубине).
 #include "dc_vol_common.glsl"
 layout(binding = 0) uniform sampler2D zTex;
+layout(constant_id = 0) const int VN_TAB = 0;            // 22.12.2026: 1 - the corners of the noise from the table (DC_VOL_NOISE_TAB)
+layout(binding = 4) uniform sampler3D noiseTab;          // 32 x 32 x 32 values of hash13, repeats
 layout(location = 0) out vec4 out_v;
 
 const int bayer4[16] = int[16]( 0,  8,  2, 10,
@@ -23,6 +25,7 @@ const int bayer4[16] = int[16]( 0,  8,  2, 10,
 float vnoise(vec3 x) {
     vec3 i = floor(x), f = fract(x);
     f = f * f * (3.0 - 2.0 * f);
+    if (VN_TAB != 0) return textureLod(noiseTab, (i + f + 0.5) / 32.0, 0.0).r;   // the filter mixes the same eight corners with the same weights
     float a = hash13(i), b = hash13(i + vec3(1, 0, 0)), c = hash13(i + vec3(0, 1, 0)), d = hash13(i + vec3(1, 1, 0));
     float e = hash13(i + vec3(0, 0, 1)), g = hash13(i + vec3(1, 0, 1)), h = hash13(i + vec3(0, 1, 1)), k = hash13(i + vec3(1, 1, 1));
     return mix(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), mix(mix(e, g, f.x), mix(h, k, f.x), f.y), f.z);

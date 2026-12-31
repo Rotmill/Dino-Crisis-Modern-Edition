@@ -898,6 +898,71 @@
    ],
    "t": "q",
    "value": 2.0
+  },
+  {
+   "by": {
+    "gp": "114930",
+    "i": 0,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "114930",
+   "i": 112,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "114930",
+    "i": 1,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "114930",
+   "i": 116,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "114930",
+    "i": 2,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "114930",
+   "i": 119,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "114930",
+    "i": 3,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "114930",
+   "i": 123,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "114930",
+    "i": 4,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "114930",
+   "i": 127,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
   }
  ],
  "orig_cut": [],

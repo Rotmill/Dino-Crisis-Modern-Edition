@@ -510,6 +510,80 @@ static const char *ar_vis(const char *s, char *buf)
 
 /* ---- загрузка ------------------------------------------------------------- */
 
+/* 13.12.2026 (Linux, with the port of PR 27): fonts of the Linux system instead of %WINDIR%\Fonts - what fontconfig picks
+ * for the pattern (fc-match), then the usual places on Debian/Ubuntu, Arch/SteamOS, Fedora and openSUSE. 1 - out names a
+ * readable font file. The Windows build under Wine: a Wine prefix has no font files in its Fonts folder (Wine serves its
+ * fonts itself) - the same places through drive Z:, the Linux root in Wine and Proton; only when the Windows font folder
+ * holds none of Arial, Segoe UI, Tahoma (a real Windows always has Arial - drive Z: is never touched there). */
+#ifndef _WIN32
+#include <strings.h>
+#endif
+static const char *const k_linux_ui[] = {
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    NULL };
+static const char *const k_linux_ar[] = {
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf", "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf", NULL };
+static const char *const k_linux_cjk[] = {
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", NULL };
+#ifdef _WIN32
+static int dc_wine_fonts(void)   /* 1 - no Arial, Segoe UI or Tahoma in the Windows font folder: a Wine prefix */
+{
+    static int s = -1;
+    if (s < 0) {
+        static const char *const n3[] = { "arial.ttf", "segoeui.ttf", "tahoma.ttf" };
+        const char *win = getenv("WINDIR");
+        char p[512];
+        s = 1;
+        for (int i = 0; i < 3 && s; i++) {
+            snprintf(p, sizeof p, "%s/Fonts/%s", (win && *win) ? win : "C:/Windows", n3[i]);
+            FILE *f = fopen(p, "rb");
+            if (f) { fclose(f); s = 0; }
+        }
+    }
+    return s;
+}
+#endif
+static int dc_linux_font(const char *pattern, const char *const *paths, char *out, size_t n)
+{
+#ifdef _WIN32
+    (void)pattern;
+    if (!dc_wine_fonts()) return 0;
+    for (; paths && *paths; paths++) {
+        snprintf(out, n, "Z:%s", *paths);
+        FILE *f = fopen(out, "rb");
+        if (f) { fclose(f); return 1; }
+    }
+    return 0;
+#else
+    char cmd[160];
+    snprintf(cmd, sizeof cmd, "fc-match -f '%%{file}' '%s' 2>/dev/null", pattern);
+    FILE *p = popen(cmd, "r");
+    if (p) {
+        const size_t k = fread(out, 1, n - 1, p);
+        out[k] = 0;
+        pclose(p);
+        const size_t l = strlen(out);
+        if (l > 4 && (!strcasecmp(out + l - 4, ".ttf") || !strcasecmp(out + l - 4, ".otf") || !strcasecmp(out + l - 4, ".ttc"))) {
+            FILE *f = fopen(out, "rb");
+            if (f) { fclose(f); return 1; }
+        }
+    }
+    for (; paths && *paths; paths++) {
+        FILE *f = fopen(*paths, "rb");
+        if (f) { fclose(f); snprintf(out, n, "%s", *paths); return 1; }
+    }
+    return 0;
+#endif
+}
+
 static int try_load(const char *path)
 {
     if (!path || !*path) return 0;
@@ -561,7 +635,8 @@ static int try_load(const char *path)
 /* ME (17.09.2026): the interface font is the system Bahnschrift (Windows 10
  * and 11), read straight from the Windows font folder - nothing is copied next
  * to the game, and it is a Microsoft font that cannot travel with the mod
- * anyway. Segoe UI, then Arial, on a Windows without it. 0 when none is there. */
+ * anyway. Segoe UI, then Arial, on a Windows without it. Linux and Wine: the
+ * system's sans font (dc_linux_font). 0 when none is there. */
 static int sys_ui_font(char *out, size_t n)
 {
     static const char *const names[] = { "bahnschrift.ttf", "segoeui.ttf", "arial.ttf" };
@@ -571,8 +646,12 @@ static int sys_ui_font(char *out, size_t n)
         FILE *f = fopen(out, "rb");
         if (f) { fclose(f); return 1; }
     }
+    if (dc_linux_font("sans", k_linux_ui, out, n)) return 1;   /* 13.12.2026: Linux, Wine - the system's sans font (dc_font.c) */
     return 0;
 }
+
+/* 13.12.2026: the OSD lines of the release (dc_reticle.c) take the same font on Linux and under Wine */
+int dc_font_linux_ui(char *out, size_t n) { return dc_linux_font("sans", k_linux_ui, out, n); }
 
 int dc_font_init(void)
 {
@@ -767,6 +846,8 @@ static int cjk_load_for_lang(int lang, int clear)
         snprintf(cj, sizeof cj, "%s/Fonts/%s", (win && *win) ? win : "C:/Windows", names[i]);
         got = (strcmp(cj, s_path_cjk) == 0) || try_load_cjk(cj, clear);
     }
+    if (!got && dc_linux_font(lang == 6 ? "sans:lang=ja" : "sans:lang=zh-cn", k_linux_cjk, cj, sizeof cj))   /* 13.12.2026: Linux, Wine */
+        got = (strcmp(cj, s_path_cjk) == 0) || try_load_cjk(cj, clear);
     fprintf(stderr, "dc_font: CJK glyphs -> %s\n", got ? s_path_cjk : "no system font");
     return got;
 }
@@ -855,9 +936,21 @@ static int ar_font(void)
     const char *env = getenv("DC_FONT_AR");
     const char *win = getenv("WINDIR");
     char path[512];
+#ifndef _WIN32
+    char lin[512];   /* 13.12.2026 (Linux): the system's font with Arabic letters, tried first like DC_FONT_AR */
+    if ((!env || !*env) && dc_linux_font("sans:lang=ar", k_linux_ar, lin, sizeof lin)) env = lin;
+#endif
     s_ready_ar = -1;
-    for (int i = -1; i < (int)(sizeof names / sizeof names[0]) && s_ready_ar < 0; i++) {
+    const int nn = (int)(sizeof names / sizeof names[0]);
+    for (int i = -1; i <= nn && s_ready_ar < 0; i++) {
         if (i < 0) { if (!env || !*env) continue; snprintf(path, sizeof path, "%s", env); }
+        else if (i == nn) {   /* 13.12.2026: the Windows build under Wine - the Linux system's font through drive Z: */
+#ifdef _WIN32
+            if (!dc_linux_font("sans:lang=ar", k_linux_ar, path, sizeof path)) continue;
+#else
+            continue;
+#endif
+        }
         else snprintf(path, sizeof path, "%s/Fonts/%s", (win && *win) ? win : "C:/Windows", names[i]);
         FILE *f = fopen(path, "rb");
         if (!f) continue;
@@ -1567,4 +1660,75 @@ void dc_ui_rect(int x, int y, int w, int h, uint32_t rgba)
         }
     }
     s_ui_dirty = 1;
+}
+
+/* 13.12.2026 (dc_ra.cpp - the RetroAchievements windows, the way emulators show an unlock: the badge, the name, the text,
+ * the points): one line of text into the coverage buffer cov (w x h floats 0..1; where glyphs overlap the larger value stays)
+ * at the em size px of the interface font, with its own scale and WITHOUT the glyph cache - the game's own sizes and caches
+ * (dc_font_set_size) stay as they are. Glyphs on fractional positions (stbtt subpixel) with kerning; a glyph the font lacks
+ * comes from the fallback font, then the CJK one. cov NULL - only the width. Returns the advance width in pixels. */
+float dc_font_line_cov(const char *utf8, float px, float x0, int baseline, float *cov, int w, int h)
+{
+    if (!s_ready || !utf8 || px <= 0.0f) return 0.0f;
+    const float sc0 = stbtt_ScaleForMappingEmToPixels(&s_info, px);
+    float pen = x0;
+    int prev = 0;
+    const stbtt_fontinfo *prev_fi = NULL;
+    const char *p = utf8;
+    int cp;
+    while (*p) {
+        p = utf8_next(p, &cp);
+        if (cp == '\n') break;
+        const stbtt_fontinfo *fi = &s_info;
+        int gi = stbtt_FindGlyphIndex(fi, cp);
+        if (!gi && cp != ' ') {
+            if (s_ready_fb && (gi = stbtt_FindGlyphIndex(&s_info_fb, cp)) != 0) fi = &s_info_fb;
+            else if (s_ready_cjk && (gi = stbtt_FindGlyphIndex(&s_info_cjk, cp)) != 0) fi = &s_info_cjk;
+            else { fi = &s_info; gi = 0; }
+        }
+        const float sc = (fi == &s_info) ? sc0 : stbtt_ScaleForMappingEmToPixels(fi, px);
+        if (prev && prev_fi == fi) pen += sc * (float)stbtt_GetGlyphKernAdvance(fi, prev, gi);
+        int adv = 0, lsb = 0;
+        stbtt_GetGlyphHMetrics(fi, gi, &adv, &lsb);
+        if (cov && w > 0 && h > 0) {
+            int ix = (int)pen;
+            if ((float)ix > pen) ix--;
+            const float sx = pen - (float)ix;
+            int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+            stbtt_GetGlyphBitmapBoxSubpixel(fi, gi, sc, sc, sx, 0.0f, &bx0, &by0, &bx1, &by1);
+            const int gw = bx1 - bx0, gh = by1 - by0;
+            if (gw > 0 && gh > 0 && gw < 1024 && gh < 1024) {
+                unsigned char *bm = (unsigned char *)malloc((size_t)gw * (size_t)gh);
+                if (bm) {
+                    stbtt_MakeGlyphBitmapSubpixel(fi, bm, gw, gh, gw, sc, sc, sx, 0.0f, gi);
+                    for (int y = 0; y < gh; y++) {
+                        const int ty = baseline + by0 + y;
+                        if (ty < 0 || ty >= h) continue;
+                        for (int x = 0; x < gw; x++) {
+                            const int tx = ix + bx0 + x;
+                            if (tx < 0 || tx >= w) continue;
+                            const float c = (float)bm[y * gw + x] * (1.0f / 255.0f);
+                            if (c > cov[ty * w + tx]) cov[ty * w + tx] = c;
+                        }
+                    }
+                    free(bm);
+                }
+            }
+        }
+        pen += sc * (float)adv;
+        prev = gi;
+        prev_fi = fi;
+    }
+    return pen - x0;
+}
+
+/* 13.12.2026 (dc_ra.cpp): the interface font's ascent and descent (both positive, pixels) at the em size px */
+void dc_font_vmetrics(float px, float *asc, float *desc)
+{
+    int a = 0, d = 0, g = 0;
+    if (!s_ready) { if (asc) *asc = px * 0.9f; if (desc) *desc = px * 0.25f; return; }
+    stbtt_GetFontVMetrics(&s_info, &a, &d, &g);
+    const float sc = stbtt_ScaleForMappingEmToPixels(&s_info, px);
+    if (asc) *asc = (float)a * sc;
+    if (desc) *desc = (float)(-d) * sc;
 }

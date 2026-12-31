@@ -1,0 +1,187 @@
+{
+ "emissive": [
+  {
+   "clut": 32368,
+   "power": 1,
+   "rect": [
+    41,
+    132,
+    64,
+    138
+   ],
+   "round": 0,
+   "soft": 2.09,
+   "tpage": 133
+  },
+  {
+   "clut": 32368,
+   "power": 1,
+   "rect": [
+    106,
+    133,
+    128,
+    138
+   ],
+   "round": 0,
+   "soft": 1.63,
+   "tpage": 133
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    25,
+    24,
+    21
+   ],
+   "game": "ambient",
+   "on": false,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    92,
+    120,
+    115
+   ],
+   "length": 19917,
+   "on": true,
+   "pos": [
+    1150,
+    -240,
+    -8570
+   ],
+   "radius": 5260,
+   "shape": "capsule",
+   "size": 292,
+   "strength": 1207,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    92,
+    120,
+    115
+   ],
+   "length": 19917,
+   "on": true,
+   "pos": [
+    910,
+    -170,
+    -11420
+   ],
+   "radius": 5260,
+   "shape": "capsule",
+   "size": 292,
+   "strength": 1207,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    92,
+    120,
+    115
+   ],
+   "length": 19917,
+   "on": true,
+   "pos": [
+    -10880,
+    -240,
+    -1290
+   ],
+   "radius": 5260,
+   "shape": "capsule",
+   "size": 292,
+   "strength": 1207,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    92,
+    120,
+    115
+   ],
+   "length": 19917,
+   "on": true,
+   "pos": [
+    -9060,
+    -150,
+    1400
+   ],
+   "radius": 5260,
+   "shape": "capsule",
+   "size": 292,
+   "strength": 1207,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    118,
+    114,
+    99
+   ],
+   "length": 19900,
+   "on": true,
+   "pos": [
+    950,
+    -4810,
+    -10000
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 500,
+   "strength": 1191,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    118,
+    114,
+    99
+   ],
+   "length": 19900,
+   "on": true,
+   "pos": [
+    -10100,
+    -4810,
+    1060
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 500,
+   "strength": 1191,
+   "turn": [
+    180.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST903"
+}

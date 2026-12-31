@@ -1,0 +1,59 @@
+{
+ "emissive": [
+  {
+   "clut": 32368,
+   "power": 1.05,
+   "rect": [
+    163,
+    131,
+    190,
+    189
+   ],
+   "round": 0,
+   "soft": 1.49,
+   "tpage": 133
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    76,
+    76,
+    76
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    147,
+    147,
+    147
+   ],
+   "length": 9000,
+   "on": true,
+   "pos": [
+    500,
+    -3510,
+    0
+   ],
+   "radius": 8050,
+   "shape": "capsule",
+   "size": 690,
+   "strength": 1323,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST604"
+}

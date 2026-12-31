@@ -40,6 +40,9 @@ void dc_reticle_draw(SDL_Renderer *r, const DcReticle *o);
 /* 13.10.2026: строка сообщения (квиксейвы) прежним системным шрифтом (Bahnschrift), размер и место - как в деве:
  * x, y - левый верхний угол строки в логическом пространстве рендерера, цвет 0..255 */
 void dc_osd_text(SDL_Renderer *r, float x, float y, const char *s, int cr, int cg, int cb, int ca);
+/* 28.12.2026: любым кеглем (13 - как у сообщений) и сколько она займёт в ширину - для dc_miniui.h */
+void  dc_osd_text_sized(SDL_Renderer *r, float x, float y, float size, const char *s, int cr, int cg, int cb, int ca);
+float dc_osd_text_w(float size, const char *s);
 
 #ifdef __cplusplus
 }

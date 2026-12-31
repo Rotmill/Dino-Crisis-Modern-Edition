@@ -3,6 +3,7 @@
 #ifndef DC_MODS_H
 #define DC_MODS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -47,6 +48,18 @@ void dc_mods_movie_sector(uint32_t lba, const uint8_t *user2048);
 int  dc_mods_changed(void);
 void dc_mods_reload(void);
 void dc_mods_note_read(uint32_t lba);   /* сектор прочитан: файл данных держит подхват, пока игра его читает */
+/* 13.12.2026 (game modes, dc_modes.c): every package of mods - the switched-on ones in their order, then the switched-off
+ * ones; cb(folder name, folder, its mod.json, length, on, ud), in UTF-8. Returns how many. */
+int  dc_mods_each_pack(void (*cb)(const char *folder, const char *path, const char *json, size_t n, int on, void *ud), void *ud);
+/* 13.12.2026: build the view again at the drive's next idle moment, not waiting for its quiet (a mode on or off); 0 - mods are
+ * off (DC_MODS=0). dc_mods_reload_gen() grows by one with every reload done. */
+int  dc_mods_request_view(void);
+unsigned dc_mods_reload_gen(void);
+
+/* 22.12.2026: the map screen's colors from textures\ui\map\colors.txt of the mods (the studio's ids, dc_mods.c): v - the value
+ * the game puts (0xBBGGRR, the top byte - a GPU command, stays); end 1 - the second end of a pulse. The hooks of
+ * dc_hooks_ops.json call it. DC_MAP_COLORS=0 - the game's colors. */
+uint32_t dc_mapcol(int id, int end, uint32_t v);
 
 /* 06.10.2026 (player: "the added dinosaurs have the sounds of other dinosaurs"): a sound effect of an enemy of another stage
  * plays its own place's sound (the entry and bank of its stage and room; samples from an extended sound page, spu.c).

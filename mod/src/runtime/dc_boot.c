@@ -185,6 +185,17 @@ static const LogKeep s_keep[] = {
      * imported at the start by the import built into the program (dc_mods.c texpacks_run, runtime\texpacks) - its result
      * and the totals first, so the lines of many packs do not use up their budget */
     { "texpacks: the import returned *", 1 }, { "texpacks: texture packs: *", 4 }, { "texpacks: *", 60 },
+    /* 13.12.2026: RetroAchievements (dc_ra.cpp) - ready or off, the disc known or not, the set loaded, the unlocks, the
+     * connection; not the "signed in as" line (the player's RetroAchievements name). Its failures - below. */
+    { "ra: RetroAchievements *", 4 }, { "ra: a disc the server*", 1 }, { "ra: game *", 2 }, { "ra: the game's set*", 2 }, { "ra: no *", 4 },
+    { "ra: connected again*", 4 }, { "ra: signed out*", 2 }, { "ra: a quickload*", 2 },
+    { "ra: achievement *", 30 }, { "ra: every achievement*", 1 }, { "ra: leaderboard *", 12 },
+    /* 28.12.2026 (v1.09): a lost graphics card - what it was at and the driver's own words (pt_vulkan.cpp, before the lines of
+     * the failures: they must all be there); the rooms' ready data, light and shade (dc_store.cpp, gpu_vk_lampmap.inl,
+     * gpu_vk_aomap.inl); the rays, DLSS and FSR; what each movie of the mods was taken for (dc_movie.cpp); faces in HD textures */
+    { "lost: *", 64 }, { "store: *", 4 }, { "lampmap: ST*", 4 }, { "aobake: ST*", 6 },
+    { "rt: rays for what is alive*", 1 }, { "rt full: all the light*", 1 }, { "rt: ST*", 4 }, { "rt full: ST*", 4 },
+    { "dlss: *", 8 }, { "fsr: for this card*", 4 }, { "fsr: *", 24 }, { "mods: movie *", 24 }, { "mods: *dcme_av.dll*", 3 }, { "mods: a movie*", 8 }, { "mods: Media Foundation*", 1 }, { "facehd: *", 6 },
     /* failures, wherever they come from */
     { "*FAILED*", 16 }, { "*failed*", 16 }, { "*VK_ERROR*", 8 }, { "*device lost*", 4 }, { "*not found*", 8 },
     { "*cannot *", 8 }, { "* error*", 8 }, { "*ERROR*", 8 },
@@ -597,6 +608,22 @@ void dc_boot_init(void)
                 SetCurrentDirectoryA(exe);
         }
     }
+#else
+    /* 17.11.2026: Linux - the same: data/ next to the executable, else its own folder (the .desktop entry or a
+     * terminal may start it from anywhere) */
+    char exe[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            char data[MAX_PATH + 8];
+            snprintf(data, sizeof data, "%s/data", exe);
+            struct stat st;
+            if (!(stat(data, &st) == 0 && S_ISDIR(st.st_mode) && chdir(data) == 0) && chdir(exe) != 0)
+                fprintf(stderr, "boot: cannot enter the game folder %s\n", exe);
+        }
+    }
 #endif
 
     read_env_builtin("dc_env.cfg");
@@ -607,12 +634,14 @@ void dc_boot_init(void)
      * before. _IONBF, not _IOLBF: MSVC's ucrtbase rejects a line-buffered
      * stream with a NULL buffer through the invalid-parameter handler, and that
      * kills the process before main() runs. */
+#ifdef _WIN32
     FILE *r = freopen("NUL", "w", stderr);
     FILE *r2 = freopen("NUL", "w", stdout);
     (void)r; (void)r2;
-#ifdef _WIN32
     log_open();
 #endif
+    /* 17.11.2026: Linux keeps its stderr - a terminal shows it, the launcher (linux/native/dinocrisis-me) writes it to
+     * DinoCrisisME_log.txt; "NUL" would be an ordinary file there */
     setvbuf(stderr, NULL, _IONBF, 0);
     setvbuf(stdout, NULL, _IONBF, 0);
 }

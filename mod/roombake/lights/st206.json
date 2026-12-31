@@ -1,0 +1,303 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    74,
+    91,
+    70
+   ],
+   "game": 0,
+   "length": 430,
+   "on": true,
+   "pos": [
+    7790,
+    -2237,
+    2000
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    63.0,
+    30.0
+   ],
+   "area": [
+    0,
+    0
+   ],
+   "beam": "round",
+   "color": [
+    128,
+    128,
+    67
+   ],
+   "game": 2,
+   "on": true,
+   "pos": [
+    -3450,
+    -3690,
+    -2990
+   ],
+   "radius": 5540,
+   "rot": [
+    90.0,
+    0.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 1093,
+   "turn": [
+    0.0,
+    -90.0,
+    0.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    63.0,
+    30.0
+   ],
+   "area": [
+    0,
+    0
+   ],
+   "beam": "round",
+   "color": [
+    128,
+    128,
+    67
+   ],
+   "game": 3,
+   "on": true,
+   "pos": [
+    3650,
+    -3700,
+    -2970
+   ],
+   "radius": 5540,
+   "rot": [
+    90.0,
+    0.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 1093,
+   "turn": [
+    0.0,
+    -90.0,
+    0.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    79.0,
+    79.0
+   ],
+   "area": [
+    5530,
+    2690
+   ],
+   "beam": "rect",
+   "color": [
+    128,
+    116,
+    115
+   ],
+   "game": 12,
+   "on": true,
+   "pos": [
+    -220,
+    -5240,
+    4720
+   ],
+   "radius": 15000,
+   "rot": [
+    90.0,
+    0.0,
+    0.0
+   ],
+   "soft": 23.0,
+   "strength": 1187,
+   "turn": [
+    0.0,
+    -90.0,
+    0.0
+   ],
+   "type": "spot"
+  },
+  {
+   "color": [
+    71,
+    85,
+    94
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    11,
+    14,
+    11
+   ],
+   "length": 430,
+   "on": true,
+   "pos": [
+    2,
+    -3156,
+    7209
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 883,
+   "turn": [
+    90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    67,
+    81,
+    62
+   ],
+   "length": 430,
+   "on": true,
+   "pos": [
+    -7797,
+    -2231,
+    2500
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    98,
+    120,
+    92
+   ],
+   "length": 430,
+   "on": true,
+   "pos": [
+    -5797,
+    -6448,
+    -3016
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "angle": [
+    79.0,
+    79.0
+   ],
+   "area": [
+    9180,
+    290
+   ],
+   "beam": "rect",
+   "color": [
+    123,
+    117,
+    116
+   ],
+   "on": true,
+   "pos": [
+    640,
+    -6680,
+    -3850
+   ],
+   "radius": 15000,
+   "rot": [
+    58.0,
+    0.0,
+    0.0
+   ],
+   "soft": 23.0,
+   "strength": 1187,
+   "turn": [
+    0.0,
+    -58.0,
+    0.0
+   ],
+   "type": "spot"
+  },
+  {
+   "angle": [
+    63.0,
+    30.0
+   ],
+   "area": [
+    0,
+    0
+   ],
+   "beam": "round",
+   "color": [
+    128,
+    128,
+    67
+   ],
+   "on": true,
+   "pos": [
+    -20,
+    -3690,
+    70
+   ],
+   "radius": 5540,
+   "rot": [
+    90.0,
+    0.0,
+    0.0
+   ],
+   "soft": 5.0,
+   "strength": 1093,
+   "turn": [
+    0.0,
+    -90.0,
+    0.0
+   ],
+   "type": "spot"
+  }
+ ],
+ "look": {
+  "painted": 0.5,
+  "v": 2
+ },
+ "made": "2026-12-20 18:56:46",
+ "made_by": "DinoCrisisME Studio",
+ "room": "ST206"
+}

@@ -11,6 +11,8 @@ layout(location = 3) in vec4 in_info;
 layout(location = 4) in float in_w;
 // 04.11.2026 (слот 19): кость её вершины / узел актёра (второй буфер вершин, как у dc_raster.vert)
 layout(location = 5) in vec4 in_rep;
+// 21.12.2026 (6): метка куска (третий буфер вершин, как у dc_raster.vert) - пары кусков кадра с камерой игры (wt.w > 2.5)
+layout(location = 6) in uint in_pair;
 
 layout(push_constant) uniform PC {
     vec4 view;
@@ -36,7 +38,8 @@ layout(binding = 4, std140) uniform ShadowUBO {
     vec4 hc;          // xyz - точка на её оси, w > 0.5 - доворот есть
     vec4 bq[16];      // кости: кватернион
     vec4 bt[16];      // xyz - перенос, w > 0.5 - есть
-    vec4 pq;          // x > 0.5 - пары кусков (сюда не доходят), w > 0.5 - строки актёров в pr[]
+    vec4 pq;          // x > 0.5 - пары кусков (21.12.2026: доходят при wt.w = 3; w < -0.5 - пара тела комнаты, -(номер + 1)),
+                      // w > 0.5 - строки актёров в pr[]
     vec4 pr[768];
     // 27.11.2026 (слот 64): слои карты 4..7 - хвост блока за 16 КБ (gpu_vk_raster.cpp SH_UBO_L4 = 4096)
     vec4 pad3740_[89];
@@ -48,6 +51,12 @@ layout(binding = 4, std140) uniform ShadowUBO {
 mat4 shVP(int i) { return (i < 4) ? sh.vp[clamp(i, 0, 3)] : sh.vp4[clamp(i - 4, 0, 3)]; }
 
 vec3 qrot(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+// 21.12.2026 (6): точка кадра с парами - назад в вид кадра A неподвижного мира парой тела комнаты rp (её доля пути - доля пути камеры)
+vec3 pairBack(int rp, vec3 p) {
+    const int r = rp * 3;
+    const mat3 M = transpose(mat3(sh.pr[r].xyz, sh.pr[r + 1].xyz, sh.pr[r + 2].xyz));
+    return inverse(M) * (p - vec3(sh.pr[r].w, sh.pr[r + 1].w, sh.pr[r + 2].w));
+}
 
 void main() {
     // Окклюдер здесь только ПОДВИЖНОЕ: свет комнаты уже запечён в её вершинах,
@@ -79,7 +88,20 @@ void main() {
     // виде кадра A - карта лампы снята в нём, точку пола туда возвращает dc_raster.frag shadowViewPoint. Её вершины: кости, доворот,
     // пивот (в прицеле - за камерой кадра), враги и NPC - строки актёров. Вершины без буфера кости (метка u = -1000) - без костей и
     // строк. DC_SHADOW_WARP=0 - как было.
-    if (pc.wt.w > 0.5) {
+    if (pc.wt.w > 2.5) {
+        // ⭐ 21.12.2026 (6) (игрок, слот 11, ST202: «тени дрожат, когда камера начинает поворачиваться... почти в начале сцены»). ПАРЫ
+        // КУСКОВ (сцена с камерой игры): кадр между тактами ведёт каждый кусок долей пути его пары (dc_raster.vert), а карта лампы была
+        // такта - тень стояла такт и прыгала на кадре такта. Теперь заслонивший идёт той же долей пути своей пары и возвращается в вид
+        // кадра A неподвижного мира парой тела комнаты (матрицы ламп - кадра A). Вершина без своей пары стоит. DC_SHADOW_PAIRS=0 - как было
+        const int idx = int(in_pair & 0x1FFFu) - 1;
+        if (idx >= 0 && int((in_pair & 0xFFFFu) >> 13) == int(sh.pq.y + 0.5) && idx < int(sh.pq.z + 0.5)) {
+            const int r = idx * 3;
+            p = vec3(dot(sh.pr[r].xyz, p) + sh.pr[r].w, dot(sh.pr[r + 1].xyz, p) + sh.pr[r + 1].w,
+                     dot(sh.pr[r + 2].xyz, p) + sh.pr[r + 2].w);
+            const int rp = int(-sh.pq.w + 0.5) - 1;
+            if (rp >= 0 && rp != idx && rp < int(sh.pq.z + 0.5)) p = pairBack(rp, p);
+        }
+    } else if (pc.wt.w > 0.5) {
         const bool actor = (fl & 16) != 0;
         if (actor) {
             if (!vsp && in_rep.w < -0.5) {

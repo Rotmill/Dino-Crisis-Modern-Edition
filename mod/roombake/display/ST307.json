@@ -20,7 +20,7 @@
    "sig": "85BEAA10"
   }
  },
- "made": "2026-11-13 22:52:28",
+ "made": "2026-12-26 15:28:32",
  "made_by": "DinoCrisisME Studio",
  "marks": [
   {
@@ -682,6 +682,51 @@
    ],
    "t": "q",
    "value": 2.0
+  },
+  {
+   "gp": "10001C",
+   "i": 36,
+   "mark": "keep",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 0,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 1,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 0,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 2,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 0,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 3,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
   }
  ],
  "orig_cut": [],

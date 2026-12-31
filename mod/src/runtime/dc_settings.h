@@ -22,7 +22,7 @@ typedef enum {
     DC_OPT_INT,      /* целое с шагом */
     DC_OPT_FLOAT,    /* дробное с шагом */
     DC_OPT_ACTION,   /* строка-кнопка: подтверждение вызывает set(1) */
-    DC_OPT_HEADER,   /* заголовок группы, не выбирается */
+    DC_OPT_HEADER,   /* заголовок группы, не выбирается; 21.12.2026: lo = 1 - подзаголовок внутри складного раздела */
     DC_OPT_BIND,     /* 04.10 (6): назначение действия (dc_binds.h): lo — действие DCB_*, hi — устройство DCB_KB/DCB_PAD;
                       * подтверждение — ждать новую клавишу/кнопку (она заменит прежние), добавить, очистить */
     DC_OPT_DEVICE    /* 04.10 (6): выбор геймпада: 0 — Auto, 1..n — подключённые (число и подписи — dc_menu_set_dev_hooks);
@@ -71,6 +71,10 @@ void dc_menu_load(void);
 extern int g_dc_menu_loading;   /* 13.10.2026: 1 - пока dc_menu_load применяет dc_user.cfg */
 void dc_menu_save(void);
 void dc_menu_save_quiet(void);   /* без строки «Настройки сохранены» в меню */
+/* 13.12.2026 (game modes, dc_modes.c): the settings of the active mode - dc_settings.c, "game modes" */
+void dc_settings_mode_begin(void);
+void dc_settings_mode_end(void);
+void dc_settings_mode_write_through(int on);
 int  dc_settings_dump(char *out, int cap);   /* 02.11.2026: scr.*, gfx.*, game.* одной строкой - запись скорости (главный поток) */
 
 /* Состояние меню. */
@@ -104,6 +108,17 @@ void dc_menu_set_cfg_ext(int (*read)(const char *key, const char *val), void (*w
 void dc_menu_set_dev_hooks(int (*count)(void), const char *(*label)(int slot));
 /* 01.11.2026: видна ли строка opt (индекс в таблице) сейчас; NULL - все. Вкладка CHEATS - только ключи, которые игра умеет */
 void dc_menu_set_row_filter(int (*visible)(int opt));
+/* 31.12.2026: what is said of a row under its description in a colour of its own. text - the English key (the atlas has it as a hint: it stands in some list of hints of the table); heavy - a line of its own in red; off - the row is dimmed and does not change
+ * now; shown - the value shown in place of its own (Off of what does nothing now), -1 - its own. Returns 0 - nothing is said */
+typedef struct { const char *text, *heavy; int off, shown; } DcRowSay;      /* text - in amber, heavy - in red, either may be NULL */
+void dc_menu_set_row_say(int (*say)(int opt, DcRowSay *out));
+int  dc_menu_opt(const char *id, int set, float v, float *now);      /* the port of the tests: a setting by its key */
+int  dc_menu_sel_info(char *out, int n);                             /* ... the chosen row: its title, value, whether it is off, its line */
+/* 14.12.2026: game modes - locked(page): the page's rows do not change (the mode's author set "player_cheats": false -
+ * CHEATS); a change shows the note "Cheats are locked in this mode", the note stays in the panel while the page is open;
+ * the sections still open and close. dc_splash.cpp draws a lock on its tab and dims its rows. NULL - nothing locked */
+void dc_menu_set_page_lock(int (*locked)(int page));
+int  dc_menu_page_locked(int page);
 /* 03.11.2026: складные разделы (вкладка CHEATS): page_folds(page) - складная ли страница, row_free(opt) - строка вне разделов
  * (видна всегда), all_set - set строки «Expand All» (все раскрыты - «Collapse All»); DC_MENU_FOLD=0 - как было */
 void dc_menu_set_fold(int (*page_folds)(int page), int (*row_free)(int opt), void (*all_set)(float v));
@@ -146,6 +161,9 @@ typedef struct {
     int          capturing;     /* BIND: эта строка ждёт новую клавишу/кнопку */
     float        num_v, num_lo, num_hi;   /* 11.10: INT/FLOAT - значение и пределы для ползунка */
     int          fold;          /* 03.11: заголовок складного раздела - 1 свёрнут, 2 раскрыт; 0 - не складной */
+    int          sub;           /* 21.12.2026: подзаголовок внутри раздела (DC_OPT_HEADER с lo = 1) - с отступом строк */
+    int          off;           /* 31.12.2026: dimmed, does not change now (dc_menu_set_row_say) */
+    const char  *line, *heavy;  /* ... what is said of it in amber and in red, NULL - nothing */
 } DcMenuRow;
 int  dc_menu_page(void);
 int  dc_menu_page_count(void);

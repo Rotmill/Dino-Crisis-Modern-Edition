@@ -87,7 +87,7 @@
   "114D44": 1,
   "12F8B8": 1
  },
- "made": "2026-12-11 13:13:13",
+ "made": "2026-12-27 18:26:55",
  "made_by": "DinoCrisisME Studio",
  "marks": [
   {
@@ -12207,6 +12207,36 @@
    "value": 2.0
   },
   {
+   "gp": "10FFA0",
+   "i": 72,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FFA0",
+   "i": 132,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FFA0",
+   "i": 174,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FFA0",
+   "i": 263,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
+   "gp": "10FFA0",
+   "i": 268,
+   "mark": "one_sided",
+   "t": "q"
+  },
+  {
    "from": "DC_ZF_CONSOLE",
    "gp": "131F94",
    "i": 0,
@@ -14996,6 +15026,253 @@
    "mark": "hide",
    "modes": "both",
    "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 71,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 97,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 72,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 98,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 74,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 99,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 79,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 100,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 80,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 101,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 89,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 102,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 91,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 103,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 92,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 104,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 105,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 123,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "129F68",
+    "i": 5,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "129F68",
+   "i": 6,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 22,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 70,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 23,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 71,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 25,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 76,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 30,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 81,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 35,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 109,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 36,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 110,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 1,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 8,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 3,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 9,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
+  },
+  {
+   "by": {
+    "gp": "1362C4",
+    "i": 7,
+    "t": "t"
+   },
+   "from": "double",
+   "gp": "1362C4",
+   "i": 10,
+   "mark": "hide",
+   "modes": "both",
+   "t": "t"
   }
  ],
  "orig_cut": [
@@ -16391,7 +16668,7 @@
        "cut": "18A0",
        "hide": false,
        "one_sided": true,
-       "tick": 0
+       "tick": 766
       }
      ],
      "name": "Group 1",
@@ -16424,7 +16701,7 @@
      ]
     }
    ],
-   "id": "S18A0"
+   "id": "S15D0"
   },
   {
    "groups": [

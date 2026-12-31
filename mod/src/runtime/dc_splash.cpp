@@ -41,6 +41,7 @@
 #include "dc_splash_layout.h"     /* прямоугольники, места подписей, коды языков — сгенерированы render.py */
 #include "dc_menu_atlas.h"        /* атлас строк меню настроек — тоже render.py */
 #include "dc_binds.h"             /* 04.10 (6): назначения кнопок — строки подстраниц и своя раскладка на вкладке клавиатуры */
+#include "dc_png.h"
 
 #include <SDL.h>
 
@@ -140,9 +141,9 @@ static bool png_decode(const unsigned char *data, size_t n, std::vector<unsigned
     return ok;
 }
 #else
-static bool png_decode(const unsigned char *, size_t, std::vector<unsigned char> &, int *, int *)
+static bool png_decode(const unsigned char *data, size_t size, std::vector<unsigned char> &pixels, int *w, int *h)
 {
-    return false;   /* декодер — компонент Windows; на других системах экраны просто не показываются */
+    return dc_png_decode_memory(data, size, pixels, w, h, true);
 }
 #endif
 
@@ -869,6 +870,7 @@ extern "C" void dc_splash_shader_present(SDL_Renderer *r, int lw, int lh, int la
  * цифрами экрана подготовки (ui_shader_digits.png: в клетке 14x40 цифра - строки 13..27) в бирюзе дизайна на тёмной
  * подложке, в пиксели окна: на 1080p цифра 20 пикселей. Считает main.cpp (dbg_present: показы за полсекунды). */
 static const int FPS_DIG_Y = 11, FPS_DIG_H = 19;         /* строки клетки с цифрой и по пикселю сверху и снизу */
+static int s_fps_dig = 3;                                /* 31.12.2026: the most digits shown so far, 3 or 4 (dc_splash_fps_box) */
 extern "C" void dc_splash_fps_present(SDL_Renderer *r, int fps)
 {
     if (!r || fps < 0) return;
@@ -880,8 +882,8 @@ extern "C" void dc_splash_fps_present(SDL_Renderer *r, int fps)
     if (f.lw >= 0) { int iw = 0, ih = 0; SDL_GetRendererOutputSize(r, &iw, &ih); if (ih > 0) oh = (float)ih; }
     const float k = oh / 1080.0f * 1.35f;
     char num[8];
-    std::snprintf(num, sizeof num, "%d", fps > 999 ? 999 : fps);
-    const int n = (int)std::strlen(num);
+    std::snprintf(num, sizeof num, "%d", fps > 9999 ? 9999 : fps);      /* 31.12.2026, his words: "I set the limit of 2000 in the game, and the screen shows 999" - it was held at three digits; Frame Rate goes to 2000 since 22.12 */
+    const int n = (int)std::strlen(num); if (n > s_fps_dig) s_fps_dig = n;
     const float dw = std::floor((float)SH_DIG_W * k + 0.5f), dh = std::floor((float)FPS_DIG_H * k + 0.5f);
     const float m = std::floor(12.0f * oh / 1080.0f + 0.5f), px = std::floor(6.0f * oh / 1080.0f + 0.5f);
     const SDL_FRect bg = { m, m, dw * (float)n + px * 2.0f, dh + px };
@@ -906,7 +908,7 @@ extern "C" void dc_splash_fps_box(int oh, float *x1, float *y1)
     const float q = (oh > 0 ? (float)oh : 1080.0f) / 1080.0f, k = q * 1.35f;
     const float dw = std::floor((float)SH_DIG_W * k + 0.5f), dh = std::floor((float)FPS_DIG_H * k + 0.5f);
     const float m = std::floor(12.0f * q + 0.5f), px = std::floor(6.0f * q + 0.5f);
-    *x1 = m + dw * 3.0f + px * 2.0f;
+    *x1 = m + dw * (float)s_fps_dig + px * 2.0f;
     *y1 = m + dh + px;
 }
 
@@ -1011,6 +1013,7 @@ static_assert(DC_MT_LANGS == DC_SPLASH_LANGS, "the languages of the menu atlas a
 enum {
     M_TABS_Y = 40,                        /* лента вкладок: верх рамки (как в ctrl.html) */
     M_LIST_Y = 172, M_ROW_H = 56,         /* 12.11.2026: край и ширина списка, место плашки пояснения - MGeo ниже */
+    M_LOCK_W = 28,                        /* 14.12.2026: замок за названием запертой вкладки: зазор 10 + значок 18 */
 };
 /* ⭐ 12.11.2026 вечер (панель Modern Options, игрок: «левая сторона больше половины левой стороны занимает, собственно,
  * настройки... Правая верхняя сторона - это игра... в уменьшенном таком виде... А справа снизу как раз-таки описание и
@@ -1047,7 +1050,7 @@ extern "C" void dc_menu_frame_note(SDL_Texture *t, const SDL_Rect *dst)
 }
 /* есть ли окошко с игрой (новая раскладка): без него и игра под меню стоит, как было (main.cpp dc_menu_live_now) */
 extern "C" int dc_menu_preview_on(void) { return mgeo().prev; }
-extern float g_opt_brightness;           /* main.cpp: яркость картинки - и в окошке, как поверх кадра (dc_bright_fill) */
+extern "C" void dc_tone_over(SDL_Renderer* r, const SDL_FRect* d);      /* main.cpp: яркость картинки - и в окошке, как поверх кадра (dc_bright_fill) */
 struct Rgba { Uint8 r, g, b, a; };
 static const Rgba C_TEXT = { 242, 245, 246, 255 };   /* #f2f5f6 */
 static const Rgba C_ON   = { 185, 242, 234, 255 };   /* #b9f2ea — выбранное */
@@ -1113,6 +1116,8 @@ static int mt_page_ok(int L, const DcMenuRow *rows, int n)
         if (mt_find(DC_MT_HDR, r.title) < 0) return miss(r.title);
         if (r.type != DC_OPT_HEADER && mt_find(DC_MT_LBL, r.title) < 0) return miss(r.title);
         if (r.hint && mt_find(DC_MT_HINT, r.hint) < 0) return miss(r.hint);
+        if (r.line && mt_find(DC_MT_HINT, r.line) < 0) return miss(r.line);      /* 31.12.2026 */
+        if (r.heavy && mt_find(DC_MT_HINT, r.heavy) < 0) return miss(r.heavy);
         if (r.value_key && mt_find(DC_MT_VAL, r.value_key) < 0) return miss(r.value_key);
         if (r.value_num[0] && mt_num_width(L, r.value_num) < 0.0f) return miss(r.value_num);
         if (r.choices)
@@ -1351,6 +1356,15 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
         fill(x0, y0 + 1.0f, 1.0f, y1 - y0 - 2.0f, bd);
         fill(x1 - 1.0f, y0 + 1.0f, 1.0f, y1 - y0 - 2.0f, bd);
     };
+    /* 14.12.2026: замок запертой режимом вкладки - дужка и корпус, 18x22, cy - середина по высоте */
+    auto lock_icon = [&](float x0, float cy, Rgba c) {
+        const float y0 = std::floor(cy - 11.0f + 0.5f);
+        x0 = std::floor(x0 + 0.5f);
+        fill(x0 + 3.0f, y0, 12.0f, 3.0f, c);
+        fill(x0 + 3.0f, y0 + 3.0f, 3.0f, 7.0f, c);
+        fill(x0 + 12.0f, y0 + 3.0f, 3.0f, 7.0f, c);
+        fill(x0, y0 + 10.0f, 18.0f, 12.0f, c);
+    };
     auto text = [&](int idx, float x, float y, Rgba c) {
         SDL_SetTextureColorMod(ta, c.r, c.g, c.b);
         SDL_SetTextureAlphaMod(ta, c.a);
@@ -1370,6 +1384,7 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
     for (int p = 0; p < np; p++) {
         ti[p] = mt_find(DC_MT_TAB, dc_menu_page_key(p));
         tw += k_mt_rect[L][ti[p]][2] + 54.0f;        /* текст + поля 26+26 + рамка 1+1 */
+        if (dc_menu_page_locked(p)) tw += (float)M_LOCK_W;   /* 14.12.2026: замок */
         th = std::fmax(th, k_mt_rect[L][ti[p]][3]);
     }
     const float bw = tw + 8.0f * (float)(np - 1) + 14.0f, bh = th + 22.0f + 14.0f;
@@ -1378,9 +1393,11 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
     float x = bx + 7.0f;
     s_mtabs = np;
     for (int p = 0; p < np; p++) {
-        const float w = k_mt_rect[L][ti[p]][2] + 54.0f, y = (float)M_TABS_Y + 7.0f, h = th + 22.0f;
+        const float lk = dc_menu_page_locked(p) ? (float)M_LOCK_W : 0.0f;   /* 14.12.2026: вкладку запер режим */
+        const float w = k_mt_rect[L][ti[p]][2] + 54.0f + lk, y = (float)M_TABS_Y + 7.0f, h = th + 22.0f;
         if (p == cur) box(x, y, w, h, Rgba{ 127, 227, 214, 36 }, C_TEAL);
         text(ti[p], x + 27.0f, y + 11.0f, p == cur ? C_ON : Rgba{ 242, 245, 246, 140 });
+        if (lk > 0.0f) lock_icon(x + 27.0f + k_mt_rect[L][ti[p]][2] + 10.0f, y + h * 0.5f, p == cur ? C_ON : Rgba{ 242, 245, 246, 140 });
         s_mtab[p][0] = x; s_mtab[p][1] = y; s_mtab[p][2] = w; s_mtab[p][3] = h;
         x += w + 8.0f;
     }
@@ -1389,6 +1406,7 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
      * под самое широкое значение вкладки, чтобы стрелки не прыгали */
     DcMenuRow rows[96];
     const int n = dc_menu_rows(rows, 96), sel = dc_menu_sel_opt();
+    const int lockp = dc_menu_page_locked(curp);                 /* 14.12.2026: строки запертой вкладки - приглушённые */
     if (curp != s_mpage) { s_mpage = curp; s_mscroll = 0; s_msel_seen = -1; s_msb_drag = 0; }
     /* 04.10 (6): заголовок подстраницы назначений над списком; справа — для какого типа игры и какой шаблон */
     if (sub) {
@@ -1445,7 +1463,8 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
     for (int i = 0; i < n; i++) if (rows[i].opt == sel) sel_k = i;
     if (sb_old() || sel != s_msel_seen) {                         /* 20.10: догонять выбор - только когда он сменился */
         s_msel_seen = sel;
-        if (sel_k < s_mscroll) s_mscroll = sel_k;
+        int top_k = sel_k; while (top_k > 0 && rows[top_k - 1].type == DC_OPT_HEADER) top_k--;      /* 31.12.2026: the heading over the chosen row is in sight with it */
+        if (top_k < s_mscroll) s_mscroll = top_k;
         if (sel_k >= s_mscroll + fit_rows) s_mscroll = sel_k - fit_rows + 1;
     }
     {   /* 03.11.2026: раскрытый щелчком или OK раздел - его заголовок наверх списка, чтобы видны были его строки */
@@ -1465,6 +1484,13 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
         const int on = (rw.opt == sel);
         if (rw.type == DC_OPT_HEADER) {             /* заголовок группы — как разделы вкладки клавиатуры */
             const int ih = mt_find(DC_MT_HDR, rw.title);
+            /* 21.12.2026 (CAMERA, раздел Fine Tuning): подзаголовок внутри раздела - с отступом подписей строк и бледнее
+             * заголовка раздела, черта - от отступа; не выбирается */
+            if (rw.sub) {
+                text(ih, G.list_x + 23.0f, y + (float)M_ROW_H - 13.0f - k_mt_rect[L][ih][3], Rgba{ 127, 227, 214, 165 });
+                fill(G.list_x + 23.0f, y + (float)M_ROW_H - 1.0f, G.list_w - 23.0f, 1.0f, Rgba{ 127, 227, 214, 50 });
+                continue;
+            }
             /* 03.11.2026: складной раздел (CHEATS) выбирается, как строка; справа стрелка: вправо - свёрнут, вниз - раскрыт */
             const int hon = rw.fold && on;
             if (hon) box(G.list_x, y, G.list_w, (float)M_ROW_H, Rgba{ 127, 227, 214, 36 }, C_TEAL);
@@ -1483,7 +1509,8 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
         if (on) box(G.list_x, y, G.list_w, (float)M_ROW_H, Rgba{ 127, 227, 214, 36 }, C_TEAL);
         else    fill(G.list_x, y + (float)M_ROW_H - 1.0f, G.list_w, 1.0f, Rgba{ 242, 245, 246, 23 });
         const int il = mt_find(DC_MT_LBL, rw.title);
-        text(il, G.list_x + 23.0f, y + 1.0f + (54.0f - k_mt_rect[L][il][3]) * 0.5f, on ? C_ON : C_TEXT);
+        text(il, G.list_x + 23.0f, y + 1.0f + (54.0f - k_mt_rect[L][il][3]) * 0.5f,
+             (lockp || rw.off) ? Rgba{ 242, 245, 246, (Uint8)(on ? 150 : 100) } : (on ? C_ON : C_TEXT));
 
         const float xr = G.list_x + G.list_w - 21.0f;             /* правый край группы значения */
         const float cy = y + 28.0f;                               /* середина строки */
@@ -1493,7 +1520,7 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
         hh.lx0 = hh.lx1 = chr_x;
         hh.slider = 0;
         if (rw.type == DC_OPT_ACTION) {                           /* строка-кнопка: одна стрелка «открыть» */
-            text(ichr, chr_x + 5.5f - 12.5f, cy - 12.5f, on ? C_ON : Rgba{ 242, 245, 246, 112 });
+            text(ichr, chr_x + 5.5f - 12.5f, cy - 12.5f, lockp ? Rgba{ 242, 245, 246, 60 } : (on ? C_ON : Rgba{ 242, 245, 246, 112 }));
             continue;
         }
         if (rw.type == DC_OPT_BIND) {                             /* 04.10 (6): назначения — по правому краю */
@@ -1511,7 +1538,7 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
         const float tx = colx + (cw - vw) * 0.5f;
         const float vh = (iv >= 0) ? k_mt_rect[L][iv][3] : k_mt_rect[L][i0][3];
         const float ty = y + 1.0f + (54.0f - vh) * 0.5f;
-        const Rgba vc = on ? C_ON : Rgba{ 242, 245, 246, 204 };
+        const Rgba vc = (lockp || rw.off) ? Rgba{ 242, 245, 246, (Uint8)(on ? 150 : 100) } : (on ? C_ON : Rgba{ 242, 245, 246, 204 });
         if (iv >= 0 && pre > 0.0f) {
             float px = tx;
             const float dy = y + 1.0f + (54.0f - k_mt_rect[L][i0][3]) * 0.5f;
@@ -1534,7 +1561,7 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
             }
         }
         const float chl_x = colx - 18.0f - 11.0f;                 /* рамка левой стрелки */
-        if (on) {
+        if (on && !lockp && !rw.off) {                            /* 14.12.2026: на запертой вкладке стрелок нет; 31.12.2026: nor by a row that does nothing now */
             text(ichl, chl_x + 5.5f - 12.5f, cy - 12.5f, C_ON);
             text(ichr, chr_x + 5.5f - 12.5f, cy - 12.5f, C_ON);
         }
@@ -1549,8 +1576,9 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
                 const float kx = at(rw.num_v), zx = (lo < 0.0f && hi > 0.0f) ? at(0.0f) : x0;
                 fill(x0, cy - 2.0f, x1 - x0, 4.0f, Rgba{ 242, 245, 246, 46 });
                 if (zx != x0) fill(zx - 1.0f, cy - 9.0f, 2.0f, 18.0f, Rgba{ 242, 245, 246, 90 });
-                fill(std::fmin(zx, kx), cy - 2.0f, std::fabs(kx - zx), 4.0f, on ? C_TEAL : Rgba{ 127, 227, 214, 150 });
-                fill(kx - 6.0f, cy - 13.0f, 12.0f, 26.0f, on ? C_ON : Rgba{ 242, 245, 246, 210 });
+                fill(std::fmin(zx, kx), cy - 2.0f, std::fabs(kx - zx), 4.0f,
+                     lockp ? Rgba{ 127, 227, 214, 70 } : (on ? C_TEAL : Rgba{ 127, 227, 214, 150 }));
+                fill(kx - 6.0f, cy - 13.0f, 12.0f, 26.0f, lockp ? Rgba{ 242, 245, 246, 100 } : (on ? C_ON : Rgba{ 242, 245, 246, 210 }));
                 hh.slider = 1; hh.tx0 = x0; hh.tx1 = x1; hh.lo = lo; hh.hi = hi;
             }
         }
@@ -1587,13 +1615,7 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
             SDL_SetTextureColorMod(pv_tex, 255, 255, 255);
             SDL_SetTextureAlphaMod(pv_tex, 255);
             SDL_RenderCopyF(r, pv_tex, nullptr, &d);
-            const float b = g_opt_brightness;
-            if (b < 0.995f || b > 1.005f) {
-                if (b < 1.0f) { SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND); SDL_SetRenderDrawColor(r, 0, 0, 0, (Uint8)((1.0f - b) * 255.0f)); }
-                else          { SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_ADD);   SDL_SetRenderDrawColor(r, 255, 255, 255, (Uint8)((b - 1.0f) * 120.0f)); }
-                SDL_RenderFillRectF(r, &d);
-                SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-            }
+            dc_tone_over(r, &d);                                  /* 31.12.2026: Brightness, Exposure, Contrast */
         }
     }
 
@@ -1602,11 +1624,13 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
     for (int i = 0; i < n; i++) if (rows[i].opt == sel) sr = &rows[i];
     const int sr_h = sr ? mt_find(DC_MT_HDR, sr->title) : -1, sr_p = (sr && sr->hint) ? mt_find(DC_MT_HINT, sr->hint) : -1;
     const int in = mt_find(DC_MT_NOTE, dc_menu_note_key());
+    const int sr_x[2] = { (sr && sr->heavy) ? mt_find(DC_MT_HINT, sr->heavy) : -1, (sr && sr->line) ? mt_find(DC_MT_HINT, sr->line) : -1 };      /* 31.12.2026: heavy on the video card - in red; why it does nothing now - in amber */
     float pan_h = G.pan_h;
     if (!G.prev) {                                                /* 12.11.2026: прежняя раскладка - плашка растёт под подсказку */
         float need = 21.0f + 20.0f;
         if (sr_h >= 0) need += k_mt_rect[L][sr_h][3] + 12.0f;
         if (sr_p >= 0) need += k_mt_rect[L][sr_p][3];
+        for (int x : sr_x) if (x >= 0) need += 10.0f + k_mt_rect[L][x][3];
         if (in >= 0) need += 6.0f + k_mt_rect[L][in][3];
         pan_h = std::fmax(pan_h, std::ceil(need));
     }
@@ -1624,6 +1648,10 @@ extern "C" void dc_menu_ui_present(SDL_Renderer *r, int lw, int lh)
         if (sr_p >= 0) {
             text(sr_p, px(sr_p), py, C_TEXT);
             py += k_mt_rect[L][sr_p][3];
+        }
+        for (int k = 0; k < 2; k++) if (sr_x[k] >= 0) {           /* 31.12.2026 */
+            text(sr_x[k], px(sr_x[k]), py + 10.0f, k == 0 ? Rgba{ 255, 122, 98, 255 } : Rgba{ 255, 203, 112, 255 });
+            py += 10.0f + k_mt_rect[L][sr_x[k]][3];
         }
     }
     if (in >= 0) text(in, px(in), py + 6.0f, C_TEAL);

@@ -1162,6 +1162,45 @@
    "shots": [],
    "t": "q",
    "value": 2.0
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 371,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 571,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 197,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 573,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
+  },
+  {
+   "by": {
+    "gp": "10001C",
+    "i": 196,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "10001C",
+   "i": 582,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
   }
  ],
  "one_sided_tex": [

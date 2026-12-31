@@ -1,0 +1,91 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+// 23.12.2026 (r82): FULL, the light of the picture from a quarter of its points (dc_rt_scale.glsl). pc.b.y - what is done, on the cells of 2 x 2:
+//  1 the mean of the counted points of the 4 x 4 cells round it that lie on its flat (dc_rt_full.comp has counted one point of every cell);
+//  2 does this mean bend (pc.b.z - by how much, 1 - a texture as it is): the edge of a shadow. All the means hold all the sets of rays - what differs between them is the light, not the noise;
+//  3 the points that need rays of their own: all of those two cells round a step, and the ones no cell can tell about (a thin thing) - a list for dc_rt_full.comp;
+//  4 how many groups of 64 the list is
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#define DC_RT_LAMPS
+#include "dc_rt_common.glsl"
+#include "dc_rt_lamps.glsl"
+#include "dc_rt_full.glsl"
+#include "dc_rt_scale.glsl"
+layout(binding = 40) uniform sampler2D c0;                           // the cells: the lamps' light; a - how open to the thrown light
+layout(binding = 42) uniform usampler2D c1;                          // ... what goes with it (dc_rt_full.comp raw1)
+layout(binding = 30, rgba16f) writeonly uniform image2D oM;          // the mean; a < 0 - no point of the room in the cell
+layout(binding = 31) uniform sampler2D iM;
+layout(binding = 32, rgba16f) writeonly uniform image2D oT;          // ... what comes from the room to a thing without a patch; a - 1 + how open, 0 - it has a patch
+layout(binding = 34, rgba8) writeonly uniform image2D oS;            // 1 - a step
+layout(binding = 35) uniform sampler2D iS;
+layout(binding = 36, std430) buffer LI { uint n, gx, gy, gz; uint at[]; } li;
+shared uint gN, gBase;
+bool room(uvec2 g) { return ((g.y >> 24) & (G_ON | G_CHAR)) == G_ON; }
+bool in_(ivec2 c) { return all(greaterThanEqual(c, ivec2(0))) && all(lessThan(c, cellN())); }
+void mean(ivec2 c) {
+    const uvec2 g = texelFetch(cG, c, 0).xy; vec4 m = vec4(0.0, 0.0, 0.0, -1.0), t = vec4(0.0);
+    if (g.y != 0u) {
+        const Flat f = flatAt(cellPx(c), g); float ws = 0.0, tw = 0.0; m = vec4(0.0); const bool thing = texelFetch(c1, c, 0).w != 0u;
+        for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+            const ivec2 d = c + ivec2(x, y); if (!in_(d)) continue;
+            if ((x != 0 || y != 0) && !onFlat(f, cellPx(d), texelFetch(cG, d, 0).xy)) continue;
+            const float w = (abs(x) == 2 ? 0.5 : 1.0) * (abs(y) == 2 ? 0.5 : 1.0);
+            m += texelFetch(c0, d, 0) * w; ws += w;
+            if (thing) { const uvec2 r = texelFetch(c1, d, 0).zw; if (r.y != 0u) { t += vec4(unpackHalf2x16(r.x), unpackHalf2x16(r.y)) * w; tw += w; } }
+        }
+        m /= ws; if (tw > 0.0) t /= tw;
+    }
+    imageStore(oM, c, m); imageStore(oT, c, t);
+}
+vec3 look(vec4 m) { return toGame(m.rgb + tn[FILL_AT + 1u].rgb * (0.5 * m.a)) * tn[FILL_AT].x; }      // about as the picture will show it: the numbers of the game, 1 - the texture as it is
+void steps(ivec2 c) {
+    float s = 0.0; const vec4 m = texelFetch(iM, c, 0);
+    if (m.a >= 0.0) {
+        const Flat f = flatAt(cellPx(c), texelFetch(cG, c, 0).xy); const vec3 L = look(m);
+        for (int k = 0; k < 2; k++) {                                // along the rows, along the columns: a bend of the light, not its slope - near a lamp it falls off evenly, and four cells tell that exactly
+            const ivec2 dir = ivec2(1 - k, k); vec3 o[2]; bool on[2];
+            for (int i = 0; i < 2; i++) { const ivec2 d = c + dir * (i * 4 - 2); on[i] = in_(d); if (on[i]) { const uvec2 h = texelFetch(cG, d, 0).xy; on[i] = h.y != 0u && onFlat(f, cellPx(d), h); if (on[i]) o[i] = look(texelFetch(iM, d, 0)); } }
+            vec3 e = vec3(0.0);
+            if (on[0] && on[1]) e = abs(o[0] + o[1] - 2.0 * L);
+            else if (on[0] || on[1]) e = abs(o[on[0] ? 0 : 1] - L);   // at the end of the flat: a step aside
+            else for (int i = 0; i < 2; i++) { const ivec2 d = c + dir * (i * 2 - 1); if (!in_(d)) continue; const uvec2 h = texelFetch(cG, d, 0).xy; if (h.y != 0u && onFlat(f, cellPx(d), h)) e = max(e, 2.0 * abs(look(texelFetch(iM, d, 0)) - L)); }
+            s = max(s, max(e.r, max(e.g, e.b)));
+        }
+    }
+    imageStore(oS, c, vec4(s > pc.b.z ? 1.0 : 0.0, 0.0, 0.0, 0.0));
+}
+bool told(ivec2 px, uvec2 g) {                                       // is there a cell round a pixel that lies on its flat (dc_rt_fullc.comp takes the same ones)
+    const Flat f = flatAt(px, g); const ivec2 b = (px - 1) >> 1;
+    for (int k = 0; k < 16; k++) { const ivec2 d = b + NEAR[k]; if (in_(d) && onFlat(f, cellPx(d), texelFetch(cG, d, 0).xy)) return true; }
+    return false;
+}
+void list(ivec2 c) {
+    uint my[4]; uint n = 0u; const ivec2 sz = ivec2(rt.size.xy);
+    if (gl_LocalInvocationIndex == 0u) gN = 0u;
+    memoryBarrierShared(); barrier();
+    if (all(lessThan(c * 2, sz))) {
+        bool every = false; const ivec2 cs = cellN() - 1;
+        for (int k = 0; k < 25 && !every; k++) every = texelFetch(iS, clamp(c + ivec2(k % 5, k / 5) - 2, ivec2(0), cs), 0).r > 0.5;
+        const ivec2 has = cellPx(c);
+        for (int k = 0; k < 4; k++) {
+            const ivec2 px = c * 2 + ivec2(k & 1, k >> 1); if (px == has || any(greaterThanEqual(px, sz))) continue;
+            const uvec2 g = texelFetch(gBuf, px, 0).xy; if (!room(g) || (!every && told(px, g))) continue;
+            my[n++] = uint(px.x) | (uint(px.y) << 16);
+        }
+    }
+    const uint i0 = n > 0u ? atomicAdd(gN, n) : 0u;
+    memoryBarrierShared(); barrier();
+    if (gl_LocalInvocationIndex == 0u) gBase = gN > 0u ? atomicAdd(li.n, gN) : 0u;
+    memoryBarrierShared(); barrier();
+    for (uint i = 0u; i < n; i++) li.at[gBase + i0 + i] = my[i];
+}
+void main() {
+    const int what = int(pc.b.y + 0.5); const ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (what == 3) { list(c); return; }
+    if (what == 4) { if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) li.gx = (li.n + 63u) / 64u; return; }
+    if (!in_(c)) return;
+    if (what == 1) mean(c); else steps(c);
+}

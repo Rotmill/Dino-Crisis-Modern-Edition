@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// 23.12.2026: how sharp a surface shows things (dc_rt_refl.comp): a rough one spreads what it shows the more, the further the thing stands from it - at the very feet
+// sharp, higher up softer. Two rounds, each along the rows, then along the columns: a narrow one, then a wide one whose steps are no longer than what the first has
+// smoothed; only over the same surface. An even fixed weight - no noise
+// 27.12.2026. His words (slot 14, ST300): "an artifact, like a heap of shadows of Regina's head as a reflection on the wall". The wide round took 7 points to a side, up to 20 pixels
+// apart. Points on her are left out, so along her outline one of 14 weights fell out at once, and the outline of the head stood on the metal wall once for every step. What a step may be
+// at most - pc.dir.w (2: a point of 34 falls out, nothing to see). DC_RT_BLUR_STEP=40 - as before
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#include "dc_rt_common.glsl"
+layout(binding = 8) uniform sampler2D inR;                          // what is met, a - d / (z + d), -1 - no ray here (nothing is shown there)
+layout(binding = 9, rgba16f) writeonly uniform image2D outR;
+layout(binding = 10) uniform sampler2D inD;                         // x, y - the spread of a far thing in pixels along the rows and the columns, z - how much light the surface gives back; both pictures - every second point of every second row
+layout(push_constant) uniform PC { ivec4 dir; } pc;                 // x, y - the step, z - the round
+void main() {
+    const ivec2 hp = ivec2(gl_GlobalInvocationID.xy), sz = (ivec2(rt.size.xy) + 1) / 2;
+    if (hp.x >= sz.x || hp.y >= sz.y) return;
+    const vec4 c0 = texelFetch(inR, hp, 0);
+    if (c0.a < 0.0) { imageStore(outR, hp, c0); return; }
+    const vec2 D = texelFetch(inD, hp, 0).xy;
+    const float full = min((pc.dir.y != 0 ? D.y : D.x) * c0.a, 40.0), R0 = min(0.4 * full, 6.0), R = pc.dir.z == 0 ? R0 : sqrt(max(full * full - R0 * R0, 0.0));
+    vec4 o = c0;
+    if (R > 0.25) {
+        const ivec2 px = hp * 2;
+        const uvec2 g = texelFetch(gBuf, px, 0).xy;
+        const float z = uintBitsToFloat(g.x);
+        const vec3 N = gDec(g.y), nv = N.x * rt.f2r[0].xyz + N.y * rt.f2r[1].xyz + N.z * rt.f2r[2].xyz;
+        // the plane of the surface in the view: dot(nv, ray) * depth is the same all over it, and dot(nv, ray) grows evenly along the step
+        const vec2 at = (rt.view.xy + (vec2(px) + 0.5) * rt.size.zw * rt.view.zw - rt.wp.xy) / rt.wp.wz;
+        const float e0 = dot(nv, vec3(at, 1.0)), c = e0 * z, e1 = 2.0 * dot(nv.xy, vec2(pc.dir.xy) * rt.size.zw * rt.view.zw / rt.wp.wz), tol = 2.0 + z * 0.002;
+        const float st = clamp(R * 1.7 / 7.0, 1.0, max(float(pc.dir.w), 1.0)); const int n = int(ceil(R * 1.7 / st));
+        float ws = 1.0;
+        for (int k = -n; k <= n; k++) {
+            if (k == 0) continue;
+            const int f = int(round(float(k) * st)); const ivec2 q = hp + pc.dir.xy * f;
+            if (q.x < 0 || q.y < 0 || q.x >= sz.x || q.y >= sz.y) continue;
+            const vec4 s = texelFetch(inR, q, 0);
+            if (s.a < 0.0) continue;
+            const uvec2 h = texelFetch(gBuf, q * 2, 0).xy;
+            if (((h.y >> 24) & 0x3Bu) != ((g.y >> 24) & 0x3Bu)) continue;                            // the same material, not a character
+            if (((h.y ^ g.y) & 0xFFFFFFu) != 0u && dot(gDec(h.y), N) < 0.95) continue;
+            if (abs((e0 + e1 * float(f)) * uintBitsToFloat(h.x) - c) > tol) continue;
+            // a thing nearer to the surface than what this point shows keeps its own narrower spread: no glow round it
+            const float w0 = float(f) / max(R * min(s.a / max(c0.a, 1e-3), 1.0), 0.4), w = exp(-0.5 * w0 * w0);
+            o += s * w; ws += w;
+        }
+        o /= ws;
+    }
+    imageStore(outR, hp, o);
+}

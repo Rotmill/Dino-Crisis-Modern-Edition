@@ -62,7 +62,7 @@
    "sig": "70E7347D"
   }
  },
- "made": "2026-12-10 21:15:24",
+ "made": "2026-12-24 18:30:27",
  "made_by": "DinoCrisisME Studio",
  "marks": [
   {
@@ -833,21 +833,6 @@
    "t": "q"
   },
   {
-   "from": "DC_ZF_CONSOLE",
-   "gp": "11161C",
-   "i": 18,
-   "mark": "pull",
-   "modes": "both",
-   "move": [
-    0.0,
-    -6.1,
-    -0.0
-   ],
-   "shots": [],
-   "t": "q",
-   "value": 6.1
-  },
-  {
    "gp": "11161C",
    "i": 19,
    "mark": "pull",
@@ -870,6 +855,33 @@
    ],
    "t": "q",
    "value": 8.0
+  },
+  {
+   "gp": "10001C",
+   "i": 418,
+   "mark": "hide",
+   "t": "q"
+  },
+  {
+   "gp": "11161C",
+   "i": 152,
+   "mark": "keep",
+   "t": "q"
+  },
+  {
+   "from": "DC_ZF_CONSOLE",
+   "gp": "11161C",
+   "i": 18,
+   "mark": "pull",
+   "modes": "both",
+   "move": [
+    0.0,
+    -6.1,
+    -0.0
+   ],
+   "shots": [],
+   "t": "q",
+   "value": 6.1
   },
   {
    "from": "DC_ZF_CONSOLE",

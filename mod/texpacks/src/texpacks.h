@@ -31,6 +31,7 @@ using TexPackArchive = std::function<void(Disc& d, const Library& lib, const fs:
 // the disc read (the textures' catalog, then the index the pictures are placed by: one for all the packs, read by the first
 // with pictures; a pack after it - done = total), 0 of 0 while the image opens
 int texpacks_run(const fs::path& image, const fs::path& mods, const std::function<void(const std::string&)>& line,
-                 const TexPackArchive& archive = nullptr, Progress* progress = nullptr);
+                 const TexPackArchive& archive = nullptr, Progress* progress = nullptr,
+                 const std::vector<fs::path>* folders = nullptr);   // 28.12.2026 (the game): the packs of pictures it has found in mods - these alone; one outside the packs' folder stays where it is
 
 }  // namespace dc

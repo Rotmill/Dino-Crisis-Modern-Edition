@@ -205,6 +205,19 @@
    "i": 14,
    "mark": "two_sided",
    "t": "q"
+  },
+  {
+   "by": {
+    "gp": "104890",
+    "i": 419,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "104890",
+   "i": 573,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
   }
  ],
  "orig_cut": [

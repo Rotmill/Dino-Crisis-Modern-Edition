@@ -84,6 +84,38 @@ Entry - src\dcme_texpacks.h
   thread); at most one in about 30 ms (from the end of the call before), but a new stage and
   done = total always; done never goes back in a stage. Nothing new: no call at all. name:
   UTF-8, valid during the call only.
+  16.12.2026 - the game (DC ME, not the studio): the same with the game's list of its disc:
+  extern "C" int dcme_texpacks3(const char* image_utf8, const char* mods_utf8,
+                                const char* files_tsv,
+                                void (*line)(const char* utf8, void* ud),
+                                void (*progress)(int stage, int done, int total,
+                                                 const char* name_utf8, void* ud),
+                                void* ud);
+  files_tsv    NULL - as dcme_texpacks2: only USA's disc (boot exe SLUS_009.22 or the file
+               /SLUS_009.22) with ST100.DAT and CORE.DAT in its ISO directory; any other
+               image: "texture packs: the image is not Dino Crisis", nothing taken.
+               Not NULL - the game vouches for the disc (its setup recognised the image):
+               the files the game reads, a line each, "path<TAB>first sector<TAB>bytes"
+               ("" - none). The disc is taken by its data alone (ST100.DAT and CORE.DAT, any
+               boot exe: PAL, Japan, the translations), and a file of the list the ISO
+               directory does not show is added (the Brazilian Portuguese translation hides
+               them). The line "texture packs: the game's disc, boot exe X" says so, with
+               ", N of its files from the game's list (its directory does not show them)".
+               The list is kept only for the call.
+  The game (runtime\src\dc_mods.c texpacks_run) passes the files it took from the disc;
+  DC_TEXPACKS_GAME_DISC=0 there - NULL, as 1.08.
+  28.12.2026 - the game (DC ME, not the studio): the same with folders that lie elsewhere in mods:
+  extern "C" int dcme_texpacks4(const char* image_utf8, const char* mods_utf8,
+                                const char* files_tsv, const char* folders_utf8,
+                                line, progress, ud - as in dcme_texpacks3);
+  folders_utf8 NULL or "" - as dcme_texpacks3. Else folders with pictures named the way HD packs name them, full paths, a line
+               each. Each is a pack like the ones in Third-Party Texture Packs, but its folder is never moved: it stays where
+               it is and is written into .packs\skip.txt as ..\<folder>|bytes|time|taken, so the next start takes it as done.
+  The game (runtime\src\dc_mods.c tpl_find, DC_MODS_ANY=0 - off) finds them: a folder of the mods itself, an emulator's
+  textures\SLUS-00922 tree, loose pictures (gathered into Third-Party Texture Packs\Pictures).
+  dat.cpp, the same day: a reference with offset 0 ends an LZSS block. The translations pad a
+  re-packed room with zeros up to its old size; S112 threw such a room away (the Russian VIT:
+  47 textures of 1432). DC_TEXPACKS_LZSS_END=0 - an error again, as S112.
 
   The time of the stages - the CLI's "texpacks" (the same code) with the progress on; the
   start of the process before the first call counted in stage 0; i9-13900KF, 32 processors,
@@ -146,7 +178,8 @@ Inside
   on 32 processors (the player's pack in 300 MB: 488-504 MB against 478; stage 0 on one thread:
   476/474 MB, but 6.6 s instead of 1.3; HeapOptimizeResources gives nothing back); on 1-4
   processors -1..+11 MB.
-  One environment variable: DC_HD_DEBUG (the studio's debug lines; not set in the game).
+  Environment: DC_HD_DEBUG (the studio's debug lines; not set in the game);
+  DC_TEXPACKS_LZSS_END=0 (16.12.2026, the game: a zero LZSS offset an error, as S112).
 
 Checked (S112 stage: eq_s112.py, 59 checks, on each build of it)
   The module of S112 = S111's, every file of mods and every line: one pack; two (S111 read the

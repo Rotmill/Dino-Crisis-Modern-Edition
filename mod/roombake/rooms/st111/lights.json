@@ -1,0 +1,138 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "game": 3,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -10560,
+    100,
+    7480
+   ],
+   "radius": 4620,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 841,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    128,
+    128
+   ],
+   "game": 4,
+   "length": 0,
+   "on": true,
+   "pos": [
+    10530,
+    80,
+    7510
+   ],
+   "radius": 10000,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 710,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    59,
+    50,
+    53
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -1560,
+    300
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    100,
+    79,
+    113
+   ],
+   "length": 2470,
+   "on": true,
+   "pos": [
+    -7440,
+    -1970,
+    580
+   ],
+   "radius": 7970,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 598,
+   "turn": [
+    -90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    100,
+    79,
+    113
+   ],
+   "length": 2470,
+   "on": true,
+   "pos": [
+    2190,
+    -1970,
+    580
+   ],
+   "radius": 7970,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 598,
+   "turn": [
+    -90.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    100,
+    79,
+    113
+   ],
+   "length": 2470,
+   "on": true,
+   "pos": [
+    10260,
+    -1970,
+    580
+   ],
+   "radius": 7970,
+   "shape": "capsule",
+   "size": 110,
+   "strength": 598,
+   "turn": [
+    -90.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST111"
+}

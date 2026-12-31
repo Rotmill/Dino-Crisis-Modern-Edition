@@ -2755,6 +2755,19 @@
    "modes": "both",
    "shots": [],
    "t": "q"
+  },
+  {
+   "by": {
+    "gp": "105AE8",
+    "i": 192,
+    "t": "q"
+   },
+   "from": "double",
+   "gp": "105AE8",
+   "i": 193,
+   "mark": "hide",
+   "modes": "both",
+   "t": "q"
   }
  ],
  "orig_cut": [],

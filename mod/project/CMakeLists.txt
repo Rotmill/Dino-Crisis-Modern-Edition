@@ -91,7 +91,7 @@ if(MSVC)
     string(APPEND DCME_RC "DCME_DATA RCDATA \"${DCME_PAK_RC}\"\n")
     file(WRITE "${CMAKE_BINARY_DIR}/dc_icon.rc" "${DCME_RC}")
     target_sources(DinoCrisisME PRIVATE "${CMAKE_BINARY_DIR}/dc_icon.rc")
-else()
+elseif(WIN32)
     # 10.10.2026: тот же ресурс под MinGW (Clang) - его собирает windres из llvm-mingw; пути прямыми слэшами
     enable_language(RC)
     # 11.10.2026: пути в .rc - от каталога сборки (компилятор ресурсов ищет их от своей рабочей папки - это он и есть), чтобы в
@@ -112,6 +112,14 @@ else()
     endif()
     file(WRITE "${CMAKE_BINARY_DIR}/dc_icon.rc" "${DCME_RC}")
     target_sources(DinoCrisisME PRIVATE "${CMAKE_BINARY_DIR}/dc_icon.rc")
+else()
+    # 13.12.2026 (Linux, from PR 27 by ariusxi): there are no PE resources - the data pack lies next to the program
+    # (installer/dcme_install_linux.py copies it there); runtime/src/dc_pak.c reads it once and keeps it in memory.
+    target_compile_definitions(DinoCrisisME PRIVATE DCME_DATA_PAK_PATH="dcme_data.pak")
+    add_custom_command(TARGET DinoCrisisME POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${DCME_PAK}" "$<TARGET_FILE_DIR:DinoCrisisME>/dcme_data.pak"
+        VERBATIM)
 endif()
 
 # Релиз без отладки (17.09.2026, игрок: «это релиз мода, тут не должно быть ни дебага, ни отладочных файлов»; из клавиш
@@ -134,7 +142,7 @@ if(MSVC)
     target_link_options(DinoCrisisME PRIVATE
         $<$<CONFIG:RelWithDebInfo>:/SUBSYSTEM:WINDOWS>
         $<$<CONFIG:RelWithDebInfo>:/ENTRY:mainCRTStartup>)
-else()
+elseif(WIN32)
     # 10.10.2026: MinGW (Clang). То же самое его средствами: оконная подсистема без консоли (-mwindows, точка входа
     # остаётся main), SDL_MAIN_HANDLED (каркас ставит его только для MSVC), FMT_CONSTEVAL= - {fmt} 9.1 каркаса с
     # consteval нового Clang в C++20 не собирается (config_loader.cpp).
@@ -151,4 +159,30 @@ else()
     if(DC_BUILD_NOAUTOIMPORT)
         target_compile_options(DinoCrisisME PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-fno-auto-import>")
     endif()
+else()
+    # 13.12.2026 (Linux, from PR 27 by ariusxi): the native build with the system's compiler and libraries.
+    # SDL_MAIN_HANDLED - main() is psxrecomp's; FMT_CONSTEVAL= and -include exception as for MinGW; _GNU_SOURCE - dladdr,
+    # sched_getaffinity, SIGSTKSZ. dc_win32_posix.c: the Win32 calls of the mod runtime over POSIX; dc_png.cpp: libpng
+    # instead of WIC (splash screens, PNG from mods); FFmpeg instead of Media Foundation (MP4 from mods, dc_movie.cpp).
+    target_compile_definitions(DinoCrisisME PRIVATE SDL_MAIN_HANDLED "FMT_CONSTEVAL=" _GNU_SOURCE)
+    target_compile_options(DinoCrisisME PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include exception>")
+    target_sources(DinoCrisisME PRIVATE "${PSXRECOMP_ROOT}/runtime/src/dc_win32_posix.c"
+                                        "${PSXRECOMP_ROOT}/runtime/src/dc_png.cpp")
+    # the studio's HD texture pack import (runtime/texpacks, built as the studio gives it): its few Win32 calls come from
+    # runtime/include/dc_texpacks_posix.h - forced into its sources, and a stand-in <windows.h> written here includes it;
+    # wic.cpp (the decoders of Windows: WEBP, DDS, JPEG XL, TIFF, AVIF) is not built - dc_png.cpp answers wic_decode "cannot"
+    set(DCME_POSIX_INC "${CMAKE_BINARY_DIR}/posix_compat")
+    file(WRITE "${DCME_POSIX_INC}/windows.h" "#pragma once\n#include \"dc_texpacks_posix.h\"\n")
+    set_property(SOURCE ${PSXRECOMP_TEXPACKS_SOURCES} APPEND PROPERTY INCLUDE_DIRECTORIES "${DCME_POSIX_INC}")
+    set_property(SOURCE ${PSXRECOMP_TEXPACKS_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -include dc_texpacks_posix.h)
+    set_source_files_properties("${PSXRECOMP_ROOT}/runtime/texpacks/src/wic.cpp" PROPERTIES HEADER_FILE_ONLY TRUE)
+    find_package(Vulkan REQUIRED)
+    find_package(PNG REQUIRED)
+    find_package(Threads REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(DCME_FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+    target_link_libraries(DinoCrisisME PRIVATE Vulkan::Vulkan PNG::PNG PkgConfig::DCME_FFMPEG Threads::Threads
+                          ${CMAKE_DL_LIBS})
+    # the game runs from the folder of the executable, as on Windows (dcme_data.pak, data/, mods/ next to it)
+    set_target_properties(DinoCrisisME PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()

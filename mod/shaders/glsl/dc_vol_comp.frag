@@ -8,6 +8,7 @@
 layout(binding = 0) uniform sampler2D zTex;
 layout(binding = 3) uniform sampler2D volTex;
 layout(location = 0) out vec4 out_color;
+layout(constant_id = 0) const int NO_HAZE = 0;           // 22.12.2026: 1 - no lamp reaches this part of the picture: only the alpha (DC_VOL_WHERE)
 
 // точка видового пространства кадра A -> пиксель этой цели (кадр B — своим поворотом); z <= 0 — за камерой
 vec3 toPix(vec3 pA) {
@@ -18,6 +19,7 @@ vec3 toPix(vec3 pA) {
 }
 
 void main() {
+    if (NO_HAZE != 0) { out_color = vec4(0.0, 0.0, 0.0, 1.0); return; }
     ivec2 ip = ivec2(gl_FragCoord.xy);
     float zc = texelFetch(zTex, ip, 0).r;
     vec3 c = vec3(0.0);

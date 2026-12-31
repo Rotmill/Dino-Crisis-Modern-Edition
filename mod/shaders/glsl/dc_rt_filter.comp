@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// 23.12.2026: the second half of the shadows by rays (dc_rt_shadow.comp): every pixel gets all the places of the 4 x 4 square back - the middle of 5 x 5 pixels with
+// halves at the edges (each of the 16 parts weighs the same whatever the pixel), only from the same surface: its plane, its side, a body from a body
+layout(local_size_x = 8, local_size_y = 8) in;
+#define DC_RT_FRAME
+#define DC_RT_GBUF
+#include "dc_rt_common.glsl"
+layout(binding = 8) uniform sampler2D raw0;
+layout(binding = 9) uniform sampler2D raw1;
+layout(binding = 10, std430) readonly buffer TL { uint tl[]; };
+layout(binding = 11, rgba8) writeonly uniform image2DArray res;
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy), sz = ivec2(rt.size.xy);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+    const ivec2 tn = (sz + 7) / 8, tc = px / 8;
+    uint any = 0u;
+    for (int y = max(tc.y - 1, 0); y <= min(tc.y + 1, tn.y - 1); y++)
+        for (int x = max(tc.x - 1, 0); x <= min(tc.x + 1, tn.x - 1); x++) any |= tl[y * tn.x + x];
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+    if (any != 0u) {
+        const uvec2 g = texelFetch(gBuf, px, 0).xy;
+        const uint bits = g.y >> 24;
+        if ((bits & G_ON) != 0u) {
+            const float z = uintBitsToFloat(g.x);
+            const vec3 P = gRoom(px, z), N = gDec(g.y);
+            const bool chr = (bits & G_CHAR) != 0u;                       // a body is round: its neighbour points lie off the plane of this one
+            const float tol = chr ? 10.0 + z * 0.006 : 1.5 + z * 0.0015, nk = chr ? 0.6 : 0.9;
+            float ws = 0.0;
+            for (int y = -2; y <= 2; y++)
+                for (int x = -2; x <= 2; x++) {
+                    const ivec2 q = px + ivec2(x, y);
+                    if (q.x < 0 || q.y < 0 || q.x >= sz.x || q.y >= sz.y) continue;
+                    const uvec2 h = texelFetch(gBuf, q, 0).xy;
+                    const uint hb = h.y >> 24;
+                    if ((hb & G_ON) == 0u || ((hb ^ bits) & G_CHAR) != 0u) continue;
+                    if (h.y != g.y && dot(gDec(h.y), N) < nk) continue;
+                    if (abs(dot(gRoom(q, uintBitsToFloat(h.x)) - P, N)) > tol) continue;
+                    const float w = (abs(x) == 2 ? 0.5 : 1.0) * (abs(y) == 2 ? 0.5 : 1.0);
+                    a0 += texelFetch(raw0, q, 0) * w; a1 += texelFetch(raw1, q, 0) * w; ws += w;
+                }
+            if (ws > 0.0) { a0 /= ws; a1 /= ws; }
+        }
+    }
+    imageStore(res, ivec3(px, 0), a0);
+    imageStore(res, ivec3(px, 1), a1);
+}

@@ -39,6 +39,24 @@ int dcme_texpacks(const char* image_utf8, const char* mods_utf8, void (*line)(co
 int dcme_texpacks2(const char* image_utf8, const char* mods_utf8, void (*line)(const char* utf8, void* ud),
                    void (*progress)(int stage, int done, int total, const char* name_utf8, void* ud), void* ud);
 
+/* ⭐ 16.12.2026 (the game; the player: the packs on every disc version the game is installed from): the same with the game's
+   own list of its disc's files - files_tsv, "path<TAB>first sector<TAB>bytes" lines (UTF-8; dc_mods.c builds it from the files
+   it reads, the directory's or the version's list). The files the ISO directory does not show are taken from it, and the disc
+   is Dino Crisis by its data (ST100.DAT and CORE.DAT) whatever its boot exe is called - PAL, Japanese, translations. files_tsv
+   NULL - as dcme_texpacks2. */
+int dcme_texpacks3(const char* image_utf8, const char* mods_utf8, const char* files_tsv,
+                   void (*line)(const char* utf8, void* ud),
+                   void (*progress)(int stage, int done, int total, const char* name_utf8, void* ud), void* ud);
+
+/* 28.12.2026 (the game; the player: what people put into mods is to be told by what it is, wherever it lies): the same with the
+   folders of pictures the game has found, folders_utf8 - full paths, UTF-8, a line each: these are the packs of the run. One in
+   DCME_TEXPACKS_DIR moves into .packs when it is taken, as ever; one elsewhere in mods stays where it is and is listed in
+   .packs\skip.txt as taken ("..\<folder>|bytes|time|taken, it stays where it is") - taken again when it changes. Archives are
+   still looked for in DCME_TEXPACKS_DIR. folders_utf8 NULL - as dcme_texpacks3. */
+int dcme_texpacks4(const char* image_utf8, const char* mods_utf8, const char* files_tsv, const char* folders_utf8,
+                   void (*line)(const char* utf8, void* ud),
+                   void (*progress)(int stage, int done, int total, const char* name_utf8, void* ud), void* ud);
+
 #ifdef __cplusplus
 }
 #endif

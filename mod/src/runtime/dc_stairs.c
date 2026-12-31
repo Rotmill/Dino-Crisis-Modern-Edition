@@ -77,6 +77,14 @@ static const char *const k_act_name[6] = { "none", "up 1 (foot -> landing)", "up
                                            "down 2 (top -> landing)", "landing (one arc)" };
 
 static int s_on = -1;                          /* ключ и сверка кода */
+/* ⭐ 21.12.2026 (игрок: «вывести в опцию автоподъем по лестницам... в комнате ST206, ST107 есть вот эта вот двойная лестница...
+ * тоже переключить на оригинальное, на старое поведение... Stairs behavior... original и modern. Original - это когда нужно
+ * нажимать кнопку, чтобы Регина забиралась по лестницам. И когда вот в комнате ST107, ST206 будет переход, как в оригинале»):
+ * GAME -> Stairs Behavior (main.cpp game.stairs). Original: лестница ST107 / ST206 - родные сценки дверей (наши хуки её не
+ * трогают, как DC_ST107_STAIRS=0), «вперёд» у лестниц не запускает ход (только ✕, как DC_STAIRS_HOLD=0 и DC_STAIRS_HOLD_ANY=0).
+ * Наш ход по лестницам игры (DC_STAIRS_GAME_WALK - как идёт сам подъём) - в обоих. Смена - только когда акта нет (st_live) */
+int g_dc_stairs_modern = 1;
+static int s_live = -1;
 static int s_busy = 0;                         /* наш вызов кода игры */
 static int s_act = ST_NONE, s_inj = 0, s_k = 0, s_t = 0;
 static int s_dbg = -1, s_dbg_watch = 0, s_zc = 0;  /* DC_ST107_DBG=1: тактов наблюдения после акта, входов проверки зон */
@@ -432,6 +440,37 @@ static int st_room(uint8_t *r, int room) {
                 room == R107 ? s_rec107 : s_rec206, room == R107 ? (st_zone6(r) ? ", foot zone 6 on" : ", foot zone 6 off") : "");
     }
     return 1;
+}
+
+/* 21.12.2026 (Stairs Behavior Original; прогон st_orig на копии слота 38): сейв, сделанный под Modern (или смена опции в самой
+ * комнате), держит в RAM нашу правку коллизии ST107 / ST206 и выключенную зону родной сценки-двери (её байт «вкл» в данных скрипта
+ * комнаты) - с Original лестница оставалась без сценки: ✕ у верха ST206 ничего не делал. Пока идёт Original, наша правка коллизии
+ * комнаты уходит назад к загруженной игрой, а зона двери, которую зарегистрировал скрипт комнаты, снова включается (байт файла
+ * комнаты - 1) - только если наша правка там стоит, то есть зону выключили мы. Новая загрузка комнаты и так приходит без правок */
+static void st_orig_room(uint8_t *r) {
+    const int room = ru16(r, ST_ROOM);
+    if ((room != R107 && room != R206) || ru16(r, ST_SCREEN) != 3) return;
+    const uint32_t v = rd32(r, ST_G + 0x154u);
+    const uint32_t c = ((v & 0xFFE00000u) == 0x80000000u) ? (v & 0x1FFFFFu) : 0;
+    if (c < 0x10000u || c + 0x300u >= 0x200000u || !st_clips_ok(r)) return;
+    const int st = room == R107 ? c107_state(r, c) : c206_state(r, c);
+    if (st < 2 || (room == R206 && st != 3)) return;
+    const uint32_t r5 = c + C_ROW(5), r11 = c + C_ROW(11);
+    if (room == R107) {                                /* как c107_set с сейвом версии 1: всё - к состоянию 1 */
+        memcpy(r + c + ST_F1, k_floor1, 20);
+        r[r11] = 3; wr32(r, r11 + 4, 0x14u);
+        r[r5] = 0; r[r5 + 1] = 0; wr32(r, r5 + 4, 0x14u); wr32(r, r5 + 8, 0xF0u);
+        r[c + ST_B8 + 3] = 0;
+        s_c107 = 0;
+    } else {
+        r[r11 + 1] = 7; wr32(r, r11 + 8, 0xE0u);
+        s_c206 = 0;
+    }
+    const uint32_t rec = room == R107 ? st_door_rec(r, 9, k_z7_op) : st_door_rec(r, 6, k_z2_op);
+    int zon = 0;
+    if (rec && rd32(r, room == R107 ? ST_ZONE(7) : ST_ZONE(2)) == (0x80000000u | rec) && !r[rec + 0x13]) { r[rec + 0x13] = 1; zon = 1; }
+    fprintf(stderr, "stairs: Stairs Behavior Original - ST%03X back as the game loaded it: our collision patch undone%s (state %d)\n",
+            room, zon ? ", the stairs door scene zone on again" : "", st);
 }
 
 /* ---- вызов кода игры: оба входа - на входе функции (её кадра ещё нет), так что место под sp свободно; главный такт идёт на
@@ -840,6 +879,18 @@ static void st_frozen_tick(CPUState *cpu, uint8_t *r) {
 enum { PL_NONE = 0, PL_UP, PL_DOWN };
 static int s_play_on = -1;
 static int s_pl = PL_NONE;                     /* акт версии 3: весь подъём / весь спуск; PL_NONE - акта нет */
+/* 21.12.2026: Stairs Behavior - сейчас ли наша лестница ST107 / ST206 (g_dc_stairs_modern); новое значение - только без акта */
+static int st_live(void) {
+    const int want = g_dc_stairs_modern ? 1 : 0;
+    if (want != s_live && s_act == ST_NONE && s_pend == ST_NONE && s_pre == ST_NONE && !s_frozen && s_tail <= 0 && s_pl == PL_NONE) {
+        if (s_live >= 0 || !want)
+            fprintf(stderr, "stairs: Stairs Behavior %s - %s\n", want ? "Modern" : "Original",
+                    want ? "the ST107/ST206 staircase in play, forward held at stairs starts the walk"
+                         : "the ST107/ST206 staircase plays the game's door scenes, stairs start only by the Cross");
+        s_live = want;
+    }
+    return s_live == 1;
+}
 static int32_t s_pl_v = 0;                     /* скорость на площадке, 1/256 за такт */
 static int s_pl_brake = 0, s_pl_tt = 0, s_pl_h = 0, s_pl_f3f = 0;   /* торможение; тактов на ступенях; курс; такт до сброса +0x3F */
 static float s_pl_th = 0.f, s_pl_ax = 0.f, s_pl_az = 0.f;           /* площадка: угол и полуоси эллипса с центром (3000, 0) */
@@ -1897,7 +1948,7 @@ static int s_sw_n = 0;
 static uint32_t s_sw_z = 0;
 static int s_sw_px = 0, s_sw_pz = 0;                      /* 02.12: её место на прошлом такте счёта (край) */
 static void sw_zone_entry(uint8_t *r) {
-    if (!sw_on(r)) return;
+    if (!sw_on(r) || !g_dc_stairs_modern) return;      /* 21.12.2026: Stairs Behavior Original - только ✕ */
     (void)sw_edge_on();                                  /* 02.12: строка ключа - в начале журнала */
     if (s_gw) { s_sw_n = 0; return; }                  /* 30.11: ход по лестнице уже идёт (DC_STAIRS_GAME_WALK) */
     const int need = st_hold_ticks();
@@ -2241,8 +2292,9 @@ void dc_stairs_entry(CPUState *cpu, uint32_t fn) {
     if (!r) return;
     if (fn == 0x8001A8ACu) sw_zone_entry(r);           /* 30.11: лестницы игры по «вперёд» (DC_STAIRS_HOLD_ANY) */
     if (!st_ready(r)) return;
-    if (fn == 0x800644F4u) { if (cpu->gpr[4] == ST_PV) st_floor_entry(r); }
-    else if (fn == 0x80046C74u || fn == 0x8007A4B8u || fn == 0x8007A6C8u) st_fast_entry(cpu, r, fn);
-    else if (fn == 0x8004A378u) { st_task_entry(cpu, r); gw_task_entry(cpu, r); }   /* 30.11: и ход по лестницам игры */
-    else if (fn == 0x8001A8ACu) { gw_zone_entry(r); st_zone_entry(cpu, r); }
+    const int live = st_live();                        /* 21.12.2026: Stairs Behavior Original - лестница ST107 / ST206 игры */
+    if (fn == 0x800644F4u) { if (live && cpu->gpr[4] == ST_PV) st_floor_entry(r); }
+    else if (fn == 0x80046C74u || fn == 0x8007A4B8u || fn == 0x8007A6C8u) { if (live) st_fast_entry(cpu, r, fn); }
+    else if (fn == 0x8004A378u) { if (live) st_task_entry(cpu, r); else st_orig_room(r); gw_task_entry(cpu, r); }   /* 30.11: и ход по лестницам игры */
+    else if (fn == 0x8001A8ACu) { gw_zone_entry(r); if (live) st_zone_entry(cpu, r); }
 }

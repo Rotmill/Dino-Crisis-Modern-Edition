@@ -1,0 +1,117 @@
+{
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    98,
+    120,
+    92
+   ],
+   "game": 0,
+   "length": 430,
+   "on": true,
+   "pos": [
+    10790,
+    -2430,
+    1500
+   ],
+   "radius": 7550,
+   "shape": "capsule",
+   "size": 100,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    124,
+    118
+   ],
+   "game": 1,
+   "length": 0,
+   "on": true,
+   "pos": [
+    -1350,
+    -2700,
+    -6920
+   ],
+   "radius": 4550,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 1080,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    22,
+    42,
+    49
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    128,
+    124,
+    118
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    -1160,
+    -2780,
+    -1990
+   ],
+   "radius": 4550,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 1080,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    128,
+    124,
+    118
+   ],
+   "length": 0,
+   "on": true,
+   "pos": [
+    1980,
+    -2780,
+    1470
+   ],
+   "radius": 4550,
+   "shape": "sphere",
+   "size": 150,
+   "strength": 1080,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "made": "2026-12-14 18:19:12",
+ "made_by": "DinoCrisisME Studio",
+ "room": "ST102"
+}

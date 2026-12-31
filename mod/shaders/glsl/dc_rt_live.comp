@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// 23.12.2026: what is alive in the room, for the rays: the triangles that throw shadows (the same as in the shadow maps, dc_shadow.vert) - where they stand in THIS
+// frame, between the ticks too (her bones, her turn, the nodes of the enemies, the pairs of pieces) - in the room's axes. So a shadow and a reflection never lag
+// behind the one who throws them. Keep the way of a point here and in dc_shadow.vert the same.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer VB { float vb[]; };      // 13 numbers a vertex
+layout(binding = 1, std430) readonly buffer RV { vec4 rv[]; };
+layout(binding = 2, std430) readonly buffer PV { uint pv[]; };
+layout(binding = 3, std430) writeonly buffer OP { float op[]; };     // 9 numbers a triangle
+layout(binding = 5, std430) writeonly buffer OT { uint ot[]; };      // 4 numbers a triangle: its first vertex in the stream, the smooth normals of its corners (0 - none)
+#include "dc_rt_common.glsl"
+layout(push_constant) uniform PC { vec4 wq, wt, wd, wp; uvec4 run; } pc;   // as dc_shadow.vert; run: the first vertex, triangles, the first triangle to write
+
+vec3 octV(uint e) { return octDec2((vec2(float(e & 255u), float((e >> 8u) & 255u)) - 1.0) / 127.0 - 1.0); }   // dc_raster.vert octDec
+bool place(uint i, out vec3 p, out uint no) {
+    const uint o = i * 13u;
+    const int fl = int(round(vb[o + 11u]));
+    const float in_w = vb[o + 12u];
+    const bool vsp = vb[o + 2u] < -500.0;
+    p = vec3(0.0); no = 0u;
+    if ((fl & (16 | 8388608)) == 0 || (fl & 2) != 0 || (!vsp && in_w < 1.5)) return false;
+    const float w = max(in_w, 1e-6);
+    p = vsp ? vec3(vb[o], vb[o + 1u], in_w) : vec3((vb[o] - pc.wp.x) * w / pc.wp.w, (vb[o + 1u] - pc.wp.y) * w / pc.wp.z, w);
+    const uint tag = pv[i];
+    const bool hasN = !vsp && (tag >> 16u) != 0u;
+    vec3 n = hasN ? octV(tag >> 16u) : vec3(0.0, 0.0, 1.0);
+    const float rep = rv[i].w;
+    const vec4 pq = sh.u[U_PQ];
+    if (pc.wt.w > 2.5) {
+        const int idx = int(tag & 0x1FFFu) - 1;
+        if (idx >= 0 && int((tag & 0xFFFFu) >> 13) == int(pq.y + 0.5) && idx < int(pq.z + 0.5)) {
+            const int r = U_PR + idx * 3;
+            p = vec3(dot(sh.u[r].xyz, p) + sh.u[r].w, dot(sh.u[r + 1].xyz, p) + sh.u[r + 1].w, dot(sh.u[r + 2].xyz, p) + sh.u[r + 2].w);
+            n = vec3(dot(sh.u[r].xyz, n), dot(sh.u[r + 1].xyz, n), dot(sh.u[r + 2].xyz, n));
+            const int rp = int(-pq.w + 0.5) - 1;
+            if (rp >= 0 && rp != idx && rp < int(pq.z + 0.5)) {
+                const int b = U_PR + rp * 3;
+                const mat3 M = inverse(transpose(mat3(sh.u[b].xyz, sh.u[b + 1].xyz, sh.u[b + 2].xyz)));
+                p = M * (p - vec3(sh.u[b].w, sh.u[b + 1].w, sh.u[b + 2].w)); n = M * n;
+            }
+        }
+    } else if (pc.wt.w > 0.5) {
+        if ((fl & 16) != 0) {
+            if (!vsp && rep < -0.5) {
+                const int bi = int(-rep + 0.5) - 1;
+                if (bi >= 0 && bi < 16 && sh.u[U_BT + bi].w > 0.5) { p = qrot(sh.u[U_BQ + bi], p) + sh.u[U_BT + bi].xyz; n = qrot(sh.u[U_BQ + bi], n); }
+            }
+            if (pc.wt.w > 1.5) { p = qrot(vec4(-pc.wq.xyz, pc.wq.w), p - pc.wt.xyz); n = qrot(vec4(-pc.wq.xyz, pc.wq.w), n); }
+            else {
+                if (sh.u[U_HC].w > 0.5) { p = sh.u[U_HC].xyz + qrot(sh.u[U_HQ], p - sh.u[U_HC].xyz); n = qrot(sh.u[U_HQ], n); }
+                p += pc.wd.xyz;
+            }
+        } else if (!vsp && pq.w > 0.5 && rep < -64.5) {
+            const int ar = int(-rep + 0.5) - 65;
+            if (ar >= 0 && ar < 276 && sh.u[U_PR + ar * 2 + 1].w > 0.5) { p = qrot(sh.u[U_PR + ar * 2], p) + sh.u[U_PR + ar * 2 + 1].xyz; n = qrot(sh.u[U_PR + ar * 2], n); }
+        }
+    }
+    p = v2room(p);
+    if (hasN) no = octEnc(v2roomN(n), 32767.0, 16) + 1u;
+    return true;
+}
+void main() {
+    const uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.run.y) return;
+    const uint f = pc.run.x + t * 3u, o = (pc.run.z + t) * 9u, q = (pc.run.z + t) * 4u;
+    vec3 a, b, c; uint na, nb, nc;
+    const bool ka = place(f, a, na), kb = place(f + 1u, b, nb), kc = place(f + 2u, c, nc);
+    if (!(ka && kb && kc)) a.x = uintBitsToFloat(0x7FC00000u);        // no triangle here (the first corner is not a number: the builder leaves it out)
+    op[o] = a.x; op[o + 1u] = a.y; op[o + 2u] = a.z;
+    op[o + 3u] = b.x; op[o + 4u] = b.y; op[o + 5u] = b.z;
+    op[o + 6u] = c.x; op[o + 7u] = c.y; op[o + 8u] = c.z;
+    ot[q] = (ka && kb && kc) ? f : 0xFFFFFFFFu; ot[q + 1u] = na; ot[q + 2u] = nb; ot[q + 3u] = nc;
+}

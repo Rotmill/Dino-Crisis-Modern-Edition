@@ -1,0 +1,160 @@
+{
+ "emissive": [
+  {
+   "clut": 32368,
+   "power": 0.56,
+   "rect": [
+    99,
+    195,
+    139,
+    252
+   ],
+   "round": 0,
+   "soft": 1.97,
+   "tpage": 133
+  }
+ ],
+ "format": "dc-lights-1",
+ "lights": [
+  {
+   "color": [
+    76,
+    72,
+    73
+   ],
+   "game": "ambient",
+   "on": true,
+   "pos": [
+    0,
+    -2200,
+    0
+   ],
+   "type": "ambient"
+  },
+  {
+   "color": [
+    125,
+    125,
+    125
+   ],
+   "length": 3367,
+   "on": true,
+   "pos": [
+    -3049,
+    -6487,
+    -6000
+   ],
+   "radius": 7550,
+   "ride": {
+    "at": [
+     0,
+     -2550,
+     0
+    ],
+    "gp": "10CA04"
+   },
+   "shape": "capsule",
+   "size": 317,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    119,
+    119,
+    119
+   ],
+   "length": 3360,
+   "on": true,
+   "pos": [
+    -4544,
+    -6492,
+    5000
+   ],
+   "radius": 7550,
+   "ride": {
+    "at": [
+     0,
+     -2550,
+     0
+    ],
+    "gp": "11AC18"
+   },
+   "shape": "capsule",
+   "size": 320,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    125,
+    125,
+    125
+   ],
+   "length": 5366,
+   "on": true,
+   "pos": [
+    3043,
+    -6492,
+    -5000
+   ],
+   "radius": 7550,
+   "ride": {
+    "at": [
+     0,
+     -2550,
+     0
+    ],
+    "gp": "10CA04"
+   },
+   "shape": "capsule",
+   "size": 317,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  },
+  {
+   "color": [
+    125,
+    125,
+    125
+   ],
+   "length": 3366,
+   "on": true,
+   "pos": [
+    3046,
+    -6495,
+    5000
+   ],
+   "radius": 7550,
+   "ride": {
+    "at": [
+     0,
+     -2550,
+     0
+    ],
+    "gp": "11AC18"
+   },
+   "shape": "capsule",
+   "size": 317,
+   "strength": 755,
+   "turn": [
+    0.0,
+    0.0
+   ],
+   "type": "point"
+  }
+ ],
+ "room": "ST611"
+}
